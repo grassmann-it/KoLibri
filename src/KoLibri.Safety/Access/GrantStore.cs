@@ -11,7 +11,7 @@ namespace KoLibri.Safety.Access;
 /// </summary>
 internal sealed class GrantStore
 {
-    private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions Format = new() { WriteIndented = true };
     private readonly string _path;
     private readonly TimeProvider _clock;
     private readonly object _gate = new();
@@ -19,8 +19,8 @@ internal sealed class GrantStore
     public GrantStore(string? path = null, TimeProvider? clock = null)
     {
         _clock = clock ?? TimeProvider.System;
-        _path = path ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoLibri", "grants.json");
+        _path = Path.GetFullPath(path ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoLibri", "grants.json"));
     }
 
     public static string HashToken(string token)
@@ -52,6 +52,7 @@ internal sealed class GrantStore
         };
         lock (_gate)
         {
+            using var fileLock = Json.Lock(_path);
             var all = Load();
             all.Add(grant);
             Save(all);
@@ -83,6 +84,7 @@ internal sealed class GrantStore
     {
         lock (_gate)
         {
+            using var fileLock = Json.Lock(_path);
             var all = Load();
             var index = all.FindIndex(g => g.Id == id && g.RevokedAt is null);
             if (index < 0) return false;
@@ -106,22 +108,7 @@ internal sealed class GrantStore
     private static string Base64Url(byte[] bytes)
         => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-    private List<Grant> Load()
-    {
-        try
-        {
-            return File.Exists(_path)
-                ? JsonSerializer.Deserialize<List<Grant>>(File.ReadAllText(_path)) ?? new()
-                : new();
-        }
-        catch (Exception ex) when (ex is IOException or JsonException) { return new(); }
-    }
+    private List<Grant> Load() => Json.ReadList<Grant>(_path, Format);
 
-    private void Save(List<Grant> all)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-        var temp = _path + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(all, Json));
-        File.Move(temp, _path, overwrite: true);
-    }
+    private void Save(List<Grant> all) => Json.WriteAtomic(_path, JsonSerializer.Serialize(all, Format));
 }

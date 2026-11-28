@@ -21,7 +21,8 @@ public static class ItemArbitrageService
 {
     public static async Task<ItemArbitragePlan> PlanAsync(
         KolibriSession session, int itemId, ItemArbitrageSettings? settings = null, long? meatAvailable = null,
-        IReadOnlySet<string>? ownStoreNames = null, bool refresh = false, CancellationToken cancellationToken = default)
+        IReadOnlySet<string>? ownStoreNames = null, bool refresh = false, CancellationToken cancellationToken = default,
+        IReadOnlySet<string>? ownStoreIds = null)
     {
         ArgumentNullException.ThrowIfNull(session);
         settings ??= new ItemArbitrageSettings();
@@ -49,6 +50,11 @@ public static class ItemArbitrageService
             if (median is null) notes.Add("Pricegun has too few sales for a median.");
         }
 
+        var account = session.Account;
+        var names = new HashSet<string>((IEnumerable<string>?)ownStoreNames ?? [], StringComparer.OrdinalIgnoreCase) { account.PlayerName };
+        var ids = new HashSet<string>((IEnumerable<string>?)ownStoreIds ?? [], StringComparer.Ordinal);
+        if (account.PlayerId is { } playerId) ids.Add(playerId.ToString(CultureInfo.InvariantCulture));
+
         var plan = ItemArbitragePlanner.Plan(new ItemArbitrageInputs
         {
             ItemId = itemId,
@@ -57,7 +63,8 @@ public static class ItemArbitrageService
             OwnShopPrice = own,
             PricegunMedian = median,
             MeatAvailable = meatAvailable,
-            OwnStoreNames = ownStoreNames ?? new HashSet<string>()
+            OwnStoreNames = names,
+            OwnStoreIds = ids
         }, settings);
         return plan with { Notes = notes.Concat(plan.Notes).ToArray() };
     }
@@ -195,13 +202,24 @@ public sealed class ItemArbitrageExecutor
             new[] { new MallListing(storeId, step.StoreName ?? step.StoreId, itemId, step.UnitPrice, step.Quantity, step.DailyLimit) },
             step.Total, DateTimeOffset.UtcNow) { PlannedQuantity = step.Quantity };
         PurchaseResult result;
+        var mayHaveSent = false;
         try
         {
-            result = await _session.Mall.BuyAsync(quote, ct).ConfigureAwait(false);
+            result = await _session.Mall.BuyAsync(quote, _ =>
+            {
+                mayHaveSent = true;
+                return ValueTask.FromResult(GuardDecision.Allow);
+            }, ct).ConfigureAwait(false);
+        }
+        catch (KolibriException exception) when (!mayHaveSent && exception is ActionDeniedException or SessionExpiredException)
+        {
+            _ledger.Release(reservation);
+            return new(step, ArbitrageStepStatus.NotSent, 0, 0, exception.Message, new[] { exception.GetType().Name });
         }
         catch
         {
-            _ledger.MarkUnclear(reservation);   // unknown whether the POST went out
+            if (mayHaveSent) _ledger.MarkUnclear(reservation);
+            else _ledger.Release(reservation);
             throw;
         }
 

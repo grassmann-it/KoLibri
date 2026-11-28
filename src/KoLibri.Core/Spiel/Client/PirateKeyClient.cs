@@ -247,7 +247,8 @@ public sealed class PirateKeyClient
 
             Page page;
             try { page = await GetAsync(route, followOnce: true, cancellationToken).ConfigureAwait(false); }
-            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException)
+            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException
+                && KoLHtmlResponseClassifier.IsActionFailure(e, cancellationToken))
             {
                 problem = $"Request {i} got no usable answer ({e.Message}); it may have happened. Check the inventory before repeating.";
                 unclear = true;
@@ -256,7 +257,8 @@ public sealed class PirateKeyClient
             KoLInventorySnapshot after;
             try { after = await ReadInventoryAsync(cancellationToken).ConfigureAwait(false); }
             catch (Exception e) when (e is HttpRequestException or InvalidOperationException or TaskCanceledException
-                or IOException or System.Text.Json.JsonException)
+                or IOException or System.Text.Json.JsonException
+                && KoLHtmlResponseClassifier.IsActionFailure(e, cancellationToken))
             {
                 problem = $"Request {i} was sent but the inventory could not be read back ({e.Message}). Check it before repeating.";
                 unclear = true;
@@ -300,19 +302,18 @@ public sealed class PirateKeyClient
             using var response = await _http.GetAsync(uri, cancellationToken).ConfigureAwait(false);
             _security.EnsureResponseUri(uri, response.RequestMessage?.RequestUri);
             var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            KoLHtmlResponseClassifier.ThrowIfLoginPage(response, body);
             if ((int)response.StatusCode is >= 300 and < 400)
             {
                 var location = response.Headers.Location;
                 if (!followOnce || hop > 0 || location is null) return new Page(response.StatusCode, body, uri);
                 var next = location.IsAbsoluteUri ? location : new Uri(uri, location);
                 if (!string.Equals(next.Host, uri.Host, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("KoL redirected to another host; not followed.");
+                    throw new KoLSecurityException("KoL redirected to another host; not followed.");
                 uri = next;
                 continue;
             }
             response.EnsureSuccessStatusCode();
-            if (KoLHtmlResponseClassifier.Classify(body) == KoLHtmlResponseKind.LoginPage)
-                throw new KoLHtmlResponseException(KoLHtmlResponseKind.LoginPage, "KoL returned a login page.");
             return new Page(response.StatusCode, body, uri);
         }
     }

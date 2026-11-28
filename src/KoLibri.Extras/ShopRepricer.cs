@@ -8,7 +8,7 @@ public sealed record ShopRepricerOptions
     public long MinPrice { get; init; } = 100;
     /// <summary>Bremse für Ausreißer: größter erlaubter Aufschlag in Prozent. Null = aus.</summary>
     public double? MaxRaisePercent { get; init; }
-    /// <summary>Fallback, wenn eine Store-ID unbekannt ist: Store-Name == eigener Charaktername (ohne Groß/Klein).</summary>
+    /// <summary>Fallback, wenn eine Store-ID unbekannt ist: Verkäufername == eigener Charaktername (ohne Groß/Klein).</summary>
     public IReadOnlySet<string> OwnStoreNames { get; init; } = new HashSet<string>();
 }
 
@@ -34,7 +34,7 @@ public static class ShopRepricer
 
         var live = offers.Listings.Where(l => l.Quantity > 0).ToArray();
         bool IsOwn(MallListing l) => ownStoreIds.Contains(l.StoreId)
-            || options.OwnStoreNames.Any(n => string.Equals(n, l.StoreName, StringComparison.OrdinalIgnoreCase));
+            || options.OwnStoreNames.Any(n => string.Equals(n, l.SellerName ?? l.StoreName, StringComparison.OrdinalIgnoreCase));
         var excluded = live.Count(IsOwn);
         var competitors = live.Where(l => !IsOwn(l)).ToArray();
         var median = history is null ? null : PriceRule.Median(history.Points.Select(p => p.Price).ToArray());

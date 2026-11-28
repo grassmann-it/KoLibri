@@ -28,16 +28,15 @@ public sealed class JsonFileAccountStore : IAccountStore
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!File.Exists(_path))
-                return new AccountConfiguration();
-
             await using var stream = File.OpenRead(_path);
             var value = await JsonSerializer.DeserializeAsync<AccountConfiguration>(stream, _jsonOptions, cancellationToken)
                 .ConfigureAwait(false);
-            var configuration = value ?? new AccountConfiguration();
+            var configuration = value ?? throw new JsonException("The account configuration is missing.");
             Validate(configuration);
             return configuration;
         }
+        catch (FileNotFoundException) { return new AccountConfiguration(); }
+        catch (DirectoryNotFoundException) { return new AccountConfiguration(); }
         catch (JsonException exception)
         {
             throw new AccountConfigurationException($"The account file '{_path}' is not valid JSON: {exception.Message}");

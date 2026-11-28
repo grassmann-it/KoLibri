@@ -152,7 +152,7 @@ public sealed class KoLAccountReadClient : IAccountReadClient
             return snapshot;
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
-            && exception is not KoLHtmlResponseException { Kind: KoLHtmlResponseKind.LoginPage })
+            && KoLHtmlResponseClassifier.IsActionFailure(exception, cancellationToken))
         {
             lock (_cacheGate)
             {
@@ -185,7 +185,8 @@ public sealed class KoLAccountReadClient : IAccountReadClient
                 _charsheetSkillsAt = now;
             }
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested) { }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested
+            && KoLHtmlResponseClassifier.IsActionFailure(exception, cancellationToken)) { }
         return _charsheetSkills;
     }
 
@@ -206,7 +207,7 @@ public sealed class KoLAccountReadClient : IAccountReadClient
             return snapshot;
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
-            && exception is not KoLHtmlResponseException { Kind: KoLHtmlResponseKind.LoginPage })
+            && KoLHtmlResponseClassifier.IsActionFailure(exception, cancellationToken))
         {
             lock (_cacheGate)
             {
@@ -673,7 +674,9 @@ public sealed class KoLAccountReadClient : IAccountReadClient
         _security.EnsureResponseUri(uri, response.RequestMessage?.RequestUri);
         RejectLoginRedirect(uri, response);
         response.EnsureSuccessStatusCode();
-        return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        KoLHtmlResponseClassifier.ThrowIfLoginPage(response, body);
+        return body;
     }
 
     private void RejectLoginRedirect(Uri uri, HttpResponseMessage response)

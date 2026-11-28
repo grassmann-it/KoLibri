@@ -39,6 +39,8 @@ KoLibri.AccountRegistry.ListAsync(System.Threading.CancellationToken cancellatio
 KoLibri.AccountRegistry.LogoutAsync(KoLibri.AccountId id, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 KoLibri.AccountRegistry.RemoveAsync(KoLibri.AccountId id, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 KoLibri.AccountRegistry.SetLabelAsync(KoLibri.AccountId id, string? label, System.Collections.Generic.IReadOnlyList<string!>? tags = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.Account!>!
+KoLibri.AccountRecord.UserAgent.get -> string?
+KoLibri.AccountRecord.UserAgent.init -> void
 KoLibri.ActionDeniedException
 KoLibri.ActionDeniedException.Action.get -> KoLibri.GuardedAction!
 KoLibri.ActionDeniedException.ActionDeniedException(KoLibri.GuardedAction! action, string! reason) -> void
@@ -590,6 +592,8 @@ KoLibri.MallListing.LimitPerDay.init -> void
 KoLibri.MallListing.MallListing(int StoreId, string! StoreName, KoLibri.ItemRef Item, long UnitPrice, int Quantity, int? LimitPerDay) -> void
 KoLibri.MallListing.Quantity.get -> int
 KoLibri.MallListing.Quantity.init -> void
+KoLibri.MallListing.SellerName.get -> string?
+KoLibri.MallListing.SellerName.init -> void
 KoLibri.MallListing.StoreId.get -> int
 KoLibri.MallListing.StoreId.init -> void
 KoLibri.MallListing.StoreName.get -> string!

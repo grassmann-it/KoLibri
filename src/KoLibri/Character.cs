@@ -94,8 +94,15 @@ namespace KoLibri
             {
                 var actions = await OpenAsync(cancellationToken).ConfigureAwait(false);
                 // One cast per request, so the confirmed count is real.
-                var outcome = await _session.ActAsync(() => actions.CastAsync(skill.Id, times, cancellationToken)).ConfigureAwait(false);
-                return Result(outcome.ConfirmedCount, times, outcome.Problem, outcome.Before, outcome.After, ItemSource.Other);
+                try
+                {
+                    var outcome = await _session.ActAsync(() => actions.CastAsync(skill.Id, times, cancellationToken)).ConfigureAwait(false);
+                    return Result(outcome.ConfirmedCount, times, outcome.Problem, outcome.Before, outcome.After, ItemSource.Other);
+                }
+                catch (CoreSpiel.CharacterActionOutcomeUnknownException unknown)
+                {
+                    return new ActionResult(ActionStatus.Unclear, 0, unknown.Message, null);
+                }
             }, Succeeded, cancellationToken);
         }
 

@@ -39,12 +39,20 @@ internal static class SessionPipeline
     public static CoreBasis.KoLSecurityPolicy CreatePolicy(Uri baseUri)
     {
         ArgumentNullException.ThrowIfNull(baseUri);
-        var officialHosts = CoreBasis.KoLHostAllowlist.OfficialHosts;
-        IReadOnlyCollection<string> hosts = officialHosts.Contains(baseUri.Host) ? officialHosts : [baseUri.Host];
-        var policy = new CoreBasis.KoLSecurityPolicy { AllowedHosts = hosts };
-        policy.Validate();
-        policy.EnsureAllowed(baseUri, "KoLibri base");
-        return policy;
+        ArgumentException.ThrowIfNullOrWhiteSpace(baseUri.IsAbsoluteUri ? baseUri.Host : null, nameof(baseUri));
+        try
+        {
+            var officialHosts = CoreBasis.KoLHostAllowlist.OfficialHosts;
+            IReadOnlyCollection<string> hosts = officialHosts.Contains(baseUri.Host) ? officialHosts : [baseUri.Host];
+            var policy = new CoreBasis.KoLSecurityPolicy { AllowedHosts = hosts };
+            policy.Validate();
+            policy.EnsureAllowed(baseUri, "KoLibri base");
+            return policy;
+        }
+        catch (CoreBasis.KoLSecurityException exception)
+        {
+            throw new KolibriException(exception.Message, exception);
+        }
     }
 
     public static CoreBasis.KoLRateLimiter CreateLimiter(KolibriOptions options)
@@ -64,6 +72,7 @@ internal static class SessionPipeline
     /// <summary>Handler chain for login.php: the cookie jar captures the session cookie, the limiter still applies.</summary>
     public static Func<CookieContainer, HttpMessageHandler> LoginHandlerFactory(KolibriClient client) => jar =>
     {
+        CoreBasis.KoLAllowlistHandler.EnsureNoAutoRedirect(client.Options.HttpHandler);
         HttpMessageHandler transport = client.Options.HttpHandler is { } custom
             ? new CookieCaptureHandler(jar, new ForwardingHandler(custom))
             : new HttpClientHandler
@@ -81,7 +90,8 @@ internal static class SessionPipeline
         HttpMessageHandler transport;
         if (client.Options.HttpHandler is { } custom)
         {
-            CoreBasis.KoLAllowlistHandler.EnsureNoAutoRedirect(custom);
+            try { CoreBasis.KoLAllowlistHandler.EnsureNoAutoRedirect(custom); }
+            catch (CoreBasis.KoLSecurityException exception) { throw new KolibriException(exception.Message, exception); }
             transport = new ForwardingHandler(custom);
         }
         else

@@ -157,7 +157,7 @@ public sealed class KoLLoginClient
             if (KoLHtmlResponseClassifier.Classify(loginPage) == KoLHtmlResponseKind.Empty)
                 throw new KoLLoginException(KoLLoginFailureReason.InvalidResponse, "KoL returned an empty login page.");
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             throw new KoLLoginException(KoLLoginFailureReason.Network, "KoL login page could not be reached.", exception);
         }
@@ -190,17 +190,18 @@ public sealed class KoLLoginClient
             form["secure"] = "0";
         }
 
-        HttpResponseMessage loginResponse;
+        HttpResponseMessage response;
         try
         {
             using var content = new FormUrlEncodedContent(form);
-            loginResponse = await PostFollowingRedirectsAsync(client, loginUri, content, cancellationToken).ConfigureAwait(false);
+            response = await PostFollowingRedirectsAsync(client, loginUri, content, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             throw new KoLLoginException(KoLLoginFailureReason.Network, "KoL login request failed.", exception);
         }
 
+        using var loginResponse = response;
         var finalUri = loginResponse.RequestMessage?.RequestUri ?? loginUri;
         _options.Security.EnsureResponseUri(loginUri, finalUri);
         var finalPath = finalUri.AbsolutePath;
@@ -212,9 +213,8 @@ public sealed class KoLLoginClient
         {
             loginBody = await loginResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
-            loginResponse.Dispose();
             throw new KoLLoginException(KoLLoginFailureReason.Network, "KoL login response could not be read.", exception);
         }
 
@@ -225,10 +225,6 @@ public sealed class KoLLoginClient
         catch (HttpRequestException exception)
         {
             throw new KoLLoginException(KoLLoginFailureReason.InvalidResponse, "KoL returned an unexpected login response.", exception);
-        }
-        finally
-        {
-            loginResponse.Dispose();
         }
 
         if (KoLHtmlResponseClassifier.Classify(loginBody) == KoLHtmlResponseKind.Empty)

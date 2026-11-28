@@ -40,7 +40,7 @@ if [[ "${REGEN:-}" == 1 ]]; then
   done
 fi
 echo "== Stub (docs/lib-api-0.5/KoLibri.Api.cs)"
-(cd "$work/KoLibri.Safety" && dotnet build -warnaserror:RS0016,RS0017,RS0026 -nologo -v q)
+(cd "$work/KoLibri.Safety" && dotnet build -m:1 -warnaserror:RS0016,RS0017,RS0026 -nologo -v q)
 echo "== Implementierung (src/KoLibri, src/KoLibri.Safety, src/KoLibri.Daily)"
-dotnet build "$repo/src/KoLibri.Safety/KoLibri.Safety.csproj" -nologo -v q
-dotnet build "$repo/src/KoLibri.Daily/KoLibri.Daily.csproj" -nologo -v q
+dotnet build -m:1 "$repo/src/KoLibri.Safety/KoLibri.Safety.csproj" -nologo -v q
+dotnet build -m:1 "$repo/src/KoLibri.Daily/KoLibri.Daily.csproj" -nologo -v q

@@ -186,13 +186,13 @@ public sealed class ClientAndSessionTests
         Assert.Equal(new Uri("https://kol.test/sendmessage.php"), recipientUri);
         var requests = kol.Requests.Count;
 
-        var error = await Assert.ThrowsAnyAsync<InvalidOperationException>(
+        var error = await Assert.ThrowsAsync<KolibriException>(
             () => session.GetPageAsync("https://kingdomofloathing.com/main.php"));
         Assert.Contains("outside the KoL host allowlist", error.Message);
         Assert.Equal(requests, kol.Requests.Count);
 
         kol.On("POST sendmessage.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/sendmessage.php"));
-        var mailError = await Assert.ThrowsAnyAsync<InvalidOperationException>(
+        var mailError = await Assert.ThrowsAsync<KolibriException>(
             () => session.Mail.SendAsync(new MailMessage("Other", "hello again")));
         Assert.Contains("outside the KoL host allowlist", mailError.Message);
         Assert.Equal(2, kol.Count("POST", "sendmessage.php"));

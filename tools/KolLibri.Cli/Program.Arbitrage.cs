@@ -88,7 +88,11 @@ internal static partial class KolibriCli
         await using var _ = client;
         await using var __ = session;
         var meat = await FreshMeatAsync(session, CancellationToken.None);
-        var plan = await ItemArbitrageService.PlanAsync(session, itemId, settings, meat, refresh: refresh);
+        var accounts = await client.Accounts.ListAsync();
+        var ownNames = accounts.Select(a => a.PlayerName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var ownIds = accounts.Where(a => a.PlayerId.HasValue)
+            .Select(a => a.PlayerId!.Value.ToString(CultureInfo.InvariantCulture)).ToHashSet(StringComparer.Ordinal);
+        var plan = await ItemArbitrageService.PlanAsync(session, itemId, settings, meat, ownNames, refresh, ownStoreIds: ownIds);
         if (!buy)
         {
             WriteJson(new { command = "arbitrage plan", readOnly = true, role = role.ToString(), meat, settings, plan });
