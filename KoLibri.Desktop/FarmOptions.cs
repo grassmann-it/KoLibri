@@ -22,6 +22,12 @@ public sealed record FarmOptions
 
     public UpkeepRule? Upkeep { get; init; }
 
+    /// <summary>
+    /// Adventures paid rests may cost over the whole batch (on top of the turns). 0 (default): only rests KoL shows
+    /// as free are sent, as in the CLI (<c>--max-recovery-adventures</c>).
+    /// </summary>
+    public int MaxRecoveryAdventures { get; init; }
+
     /// <summary>Stop after the turn that showed this monster; null = off.</summary>
     public string? StopOnMonster { get; init; }
 
