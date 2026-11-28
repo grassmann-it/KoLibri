@@ -164,7 +164,7 @@ public partial class MainWindow
         {
             if (_daily.SessionStale || !_daily.HasPlan || await _live.SessionAsync(role, cancellationToken) is not { } session)
             {
-                ReportDailyStep("Für dieses Konto liegt kein aktuelles Daily-Briefing vor. Bitte anmelden und das Briefing neu laden.", error: true);
+                ReportDailyStep("Sign in and refresh the daily briefing for this account.", error: true);
                 return;
             }
             var hermitClovers = (int)(this.FindControl<NumericUpDown>("DailyHermitClovers")?.Value ?? 0);
@@ -172,7 +172,7 @@ public partial class MainWindow
             var maxBaconPrice = (long)(this.FindControl<NumericUpDown>("DailyBaconMaxPrice")?.Value ?? 1500);
             if (_dailyView?.ApplyItemSettings() is { } itemError)
             {
-                ReportDailyStep(itemError + " Es wurde nichts gesendet.", error: true);
+                ReportDailyStep(itemError + " Nothing was sent.", error: true);
                 return;
             }
             _dailyNote = string.Empty;
@@ -210,7 +210,7 @@ public partial class MainWindow
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            _log.Error($"Daily-Optionen konnten nicht gespeichert werden: {exception.Message}");
+            _log.Error($"Could not save the daily settings: {exception.Message}");
         }
         return null;
     }
@@ -219,15 +219,16 @@ public partial class MainWindow
     {
         if (mode != "list") return null;
         if (string.IsNullOrWhiteSpace(pocketText))
-            return "Gib für „Liste“ mindestens eine Taschennummer ein oder wähle „Nach Wert“ oder „aus“.";
+            return "Enter at least one pocket number for List, or choose By value or Off.";
+        const string invalidPockets = "Enter valid pocket numbers from 1 to 666, separated by commas.";
         try
         {
             var pockets = CargoPockets.Parse(pocketText);
-            if (pockets.Count == 0) return "Gib gültige Taschennummern von 1 bis 666 ein, getrennt durch Kommas.";
+            if (pockets.Count == 0) return invalidPockets;
             var fight = pockets.FirstOrDefault(CargoPockets.StartsFight);
-            return fight == 0 ? null : $"Tasche {CargoPockets.Describe(fight)} startet einen Kampf. Die Daily-Routine leert nur Taschen ohne Kampf.";
+            return fight == 0 ? null : $"Pocket {fight} starts a fight with {CargoPockets.FightPockets[fight]}. Choose a pocket without a fight.";
         }
-        catch (FormatException) { return "Gib gültige Taschennummern von 1 bis 666 ein, getrennt durch Kommas."; }
+        catch (FormatException) { return invalidPockets; }
     }
 
     /// <summary>

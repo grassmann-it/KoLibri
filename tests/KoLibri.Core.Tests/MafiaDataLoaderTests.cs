@@ -63,7 +63,7 @@ public sealed class MafiaDataLoaderTests
         var town = catalog.Zones.FirstOrDefault(z => z.Id == "Town");
         Assert.NotNull(town);
         Assert.Equal("Seaside Town", town!.Name);
-        Assert.Equal("Town", town.Type);
+        Assert.Equal("Town", town.ParentZoneId);
     }
 
     [Fact]

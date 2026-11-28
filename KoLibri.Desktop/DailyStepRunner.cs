@@ -142,7 +142,7 @@ public static class DailyRunReport
         if (result is null) return "The daily routine could not be completed.";
         var failed = result.FailedSteps.Count == 0 ? "" : " Failed: " + string.Join("; ", result.FailedSteps) + ".";
         var gains = result.Steps.SelectMany(s => s.Gains).ToArray();
-        var got = gains.Length == 0 ? "" : " Erhalten: " + string.Join(", ", gains) + ".";
+        var got = gains.Length == 0 ? "" : " Received " + string.Join(", ", gains) + ".";
         return result.Completeness switch
         {
             global::KoLibri.Daily.DailyRunCompleteness.None

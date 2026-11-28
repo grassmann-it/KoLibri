@@ -252,7 +252,7 @@ public sealed class CargoValueTests
 
         var result = await DailyRun.ExecuteAsync(session, steps);
         Assert.Equal(new[] { "toast", "cheap sunglasses" }, result.Steps.SelectMany(s => s.Gains));
-        Assert.Contains("Erhalten: toast, cheap sunglasses", DailyRunReport.Describe(result));
+        Assert.Contains("Received toast, cheap sunglasses", DailyRunReport.Describe(result));
     }
 
     [Fact]
@@ -266,12 +266,12 @@ public sealed class CargoValueTests
         Assert.Equal(CargoPocketMode.Off, DailyItems.CargoModeOf(off));
 
         var chosen = new CargoCandidate(4, "onyx knight", 1, 25_000, 25_000, "Pricegun", false);
-        var ranking = new CargoRanking(new[] { chosen, new CargoCandidate(621, "917 Meat", 917, 1, 917, "Meat (fest)", true) }, chosen, true, 3, null);
+        var ranking = new CargoRanking(new[] { chosen, new CargoCandidate(621, "917 Meat", 917, 1, 917, "fixed Meat", true) }, chosen, true, 3, null);
         var rows = DailyBriefingViewModel.CargoRows(ranking with { PocketsSource = "cache 2026-11-26" }).ToArray();
         Assert.Equal(3, rows.Length);
         Assert.Equal("cache 2026-11-26", rows[0].Detail);
         Assert.Equal("chosen", rows[1].State);
-        Assert.Contains("Tasche 4: onyx knight", rows[1].Description);
+        Assert.Contains("Pocket 4: onyx knight", rows[1].Description);
         Assert.Contains("1 × 25,000 = 25,000 Meat (Pricegun)", rows[1].Detail);
         Assert.Equal("candidate", rows[2].State);
     }

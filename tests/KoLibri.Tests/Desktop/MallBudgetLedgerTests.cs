@@ -192,7 +192,7 @@ public sealed class MallBudgetLedgerTests
         await queue.WhenIdleAsync();
 
         Assert.Equal(MallBuyState.NotSent, ticket.State);
-        Assert.Contains("Limit geändert", ticket.Message);
+        Assert.Contains("Limit changed", ticket.Message);
         Assert.Empty(MallKit.Purchases(kol));
         Assert.Equal(otherReservation, ledger.CountedToday("Mallbot"));
         Assert.True(ticket.Reservation.IsEmpty);

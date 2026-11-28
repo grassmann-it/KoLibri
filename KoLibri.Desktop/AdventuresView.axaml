@@ -18,14 +18,10 @@
   <Border Classes="card">
     <StackPanel Spacing="14">
       <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-        <StackPanel Spacing="3">
-          <TextBlock Text="Adventure &amp; Farm" Classes="h2" />
-          <TextBlock Text="Fresh status and inventory read plus the bounded daily plan; execution stays separately gated."
-                     Classes="muted" TextWrapping="Wrap" FontSize="12" />
-        </StackPanel>
-        <Button Grid.Column="1" Content="⟳  Refresh plan"
-                Click="RefreshClick" Classes="primary"
-                AutomationProperties.Name="Adventure-Refresh plan" />
+        <TextBlock Text="Adventure" Classes="h2" />
+        <Button Grid.Column="1" Content="⟳  Refresh"
+                Click="RefreshClick" Classes="secondary"
+                AutomationProperties.Name="Refresh adventures" />
       </Grid>
       <!-- Primary task first: pick a place, set turns, start. Everything else follows or folds away. -->
       <Border Classes="panel-subtle">
@@ -33,13 +29,13 @@
           <TextBlock Text="Manual adventures" Classes="h3" />
           <Grid ColumnDefinitions="*,*" ColumnSpacing="14" x:Name="AdventureTopGrid">
             <StackPanel Spacing="6">
-              <!-- Location picker: type to search, arrows to move, Enter to choose; Favorites and Recent on top, then zones. -->
+              <!-- Favorites and Recent sit above the root areas. -->
               <Grid ColumnDefinitions="Auto,*" ColumnSpacing="6">
                 <TextBlock Text="Location" Classes="muted" />
                 <TextBlock Grid.Column="1" x:Name="LocationPickerSelected" Classes="muted" FontSize="11"
                            TextTrimming="CharacterEllipsis" HorizontalAlignment="Right" MaxWidth="260" />
               </Grid>
-              <TextBox x:Name="EncounterFilterBox" Watermark="Search location, zone or number (e.g. skel, 439)"
+              <TextBox x:Name="EncounterFilterBox" Watermark="Search by name, zone or number"
                        AutomationProperties.Name="Search locations" />
               <TextBlock x:Name="LocationPickerEmpty" Classes="muted" FontSize="12" IsVisible="False" TextWrapping="Wrap" />
               <ListBox x:Name="EncounterLocationsGrid" MinHeight="150" MaxHeight="260" AutomationProperties.Name="Locations">
@@ -61,12 +57,11 @@
                         <TextBlock Grid.Column="2" Text="{Binding CountText}" Classes="muted" FontSize="11" VerticalAlignment="Center" />
                       </Grid>
                       <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding IsLocation}" Opacity="{Binding RowOpacity}" Margin="14,0,0,0">
-                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6" VerticalAlignment="Center">
+                        <StackPanel VerticalAlignment="Center">
                           <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                                      ToolTip.Tip="{Binding AccessibleName}" />
-                          <TextBlock Grid.Column="1" Text="{Binding Detail}" Classes="muted" FontSize="11" VerticalAlignment="Center"
-                                     MaxWidth="112" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Detail}" />
-                        </Grid>
+                          <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="11" TextWrapping="Wrap" />
+                        </StackPanel>
                         <Button Grid.Column="1" Classes="location-star" Content="{Binding Star}" Tag="{Binding}"
                                 ToolTip.Tip="{Binding StarTip}" AutomationProperties.Name="{Binding StarTip}"
                                 Focusable="False" />
@@ -75,18 +70,27 @@
                   </DataTemplate>
                 </ListBox.ItemTemplate>
               </ListBox>
-              <TextBlock Text="↑↓ move · Enter choose / toggle zone · Ctrl+D favorite" Classes="muted" FontSize="11" TextWrapping="Wrap" />
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6" x:Name="LocationPickerOptions" x:DataType="local:LocationPickerViewModel">
+                <TextBlock Text="{Binding LocationCountText}" Classes="muted" FontSize="11"
+                           VerticalAlignment="Center" TextWrapping="Wrap" />
+                <CheckBox Grid.Column="1" x:Name="LocationPickerShowAll" IsChecked="{Binding ShowAllLocations, Mode=TwoWay}"
+                          Content="Show all (including archive)" FontSize="12" />
+              </Grid>
+              <TextBlock Text="↑↓ move · Enter choose / toggle area · Ctrl+D favorite" Classes="muted" FontSize="11" TextWrapping="Wrap" />
             </StackPanel>
             <StackPanel Grid.Column="1" Spacing="6">
               <TextBlock Text="Turns" Classes="muted" />
-              <NumericUpDown x:Name="EncounterBatchTurns" Value="100" Minimum="1" Maximum="1000"
+              <NumericUpDown x:Name="EncounterBatchTurns" Minimum="1" Maximum="1000" ParsingNumberStyle="Integer"
                              HorizontalAlignment="Stretch" AutomationProperties.Name="Adventure turn budget" />
               <TextBlock Text="Stop when this item is owned (optional)" Classes="muted" TextWrapping="Wrap" />
               <TextBox x:Name="EncounterBatchItem" Watermark="Item ID" AutomationProperties.Name="Stop item" />
               <WrapPanel>
                 <Button x:Name="EncounterBatchStart" IsEnabled="False"
                         ToolTip.ShowOnDisabled="True" ToolTip.Tip="Select a location and finish any open encounter to run turns."
-                        AutomationProperties.HelpText="Select a location and finish any open encounter to run turns." Content="Run turns" Classes="primary" Margin="0,0,6,6" />
+                        AutomationProperties.HelpText="Select a location and finish any open encounter to run turns." Classes="primary" Margin="0,0,6,6"
+                        AutomationProperties.Name="{Binding Text, ElementName=EncounterBatchStartLabel}">
+                  <TextBlock x:Name="EncounterBatchStartLabel" Text="Run turns" TextWrapping="Wrap" />
+                </Button>
                 <Button x:Name="EncounterStartButton" IsEnabled="False"
                         ToolTip.ShowOnDisabled="True" ToolTip.Tip="Select a location and finish any open encounter to adventure once."
                         AutomationProperties.HelpText="Select a location and finish any open encounter to adventure once." Content="Adventure once" Classes="secondary" Margin="0,0,6,6" />

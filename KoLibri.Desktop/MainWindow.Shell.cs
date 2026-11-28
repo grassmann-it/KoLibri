@@ -98,10 +98,7 @@ public partial class MainWindow
         _isOpsDark = variant == ThemeVariant.Dark;
         UpdateThemeButton();
         if (this.FindControl<NumericUpDown>("EncounterBatchTurns") is { } turns)
-        {
-            turns.Maximum = Math.Max(turns.Maximum, (decimal)_settings.Get("turnBudget"));
             turns.Value = (decimal)_settings.Get("turnBudget");
-        }
     }
 
     /// <summary>

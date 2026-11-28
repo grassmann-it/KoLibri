@@ -11,8 +11,8 @@ public enum LocationPickerEntryKind
 }
 
 /// <summary>
-/// One row of the location picker. Headers open/close a zone; location rows carry the catalog row.
-/// <see cref="Detail"/> is the secondary text after the name ("· 439", plus the zone in Favorites and Recent).
+/// One row of the location picker. Headers open or close a section; location rows carry the catalog row
+/// and secondary text with the id, zone and access information.
 /// </summary>
 public sealed record LocationPickerEntry(
     LocationPickerEntryKind Kind,
@@ -41,30 +41,32 @@ public sealed record LocationPickerEntry(
         : $"{Label} ({Count})";
     public string? AccessibleHelp => IsHeader && Section is not LocationPickerViewModel.FavoritesSection and not LocationPickerViewModel.RecentSection
         ? (IsExpanded ? "Expanded" : "Collapsed")
-        : IsLocation ? Tip ?? StarTip : null;
+        : IsLocation ? string.Join(" ", new[] { Detail, Tip ?? StarTip }) : null;
 }
 
 /// <summary>
 /// The searchable location picker of the Adventure tab, used by "Adventure once" and the auto-combat batch
-/// ("Run turns"). It is a two-level list: Favorites and Recently used on top, then every zone of the
-/// KoLmafia catalog with its locations. Typing filters incrementally (each word a case-insensitive part of
-/// the name, the zone, or the snarfblat), arrow keys move between rows, Enter opens a zone or chooses a location.
+/// ("Run turns"). Favorites and Recently used come first, followed by the catalog's root areas.
+/// Search includes archived locations and special routes, which are hidden by default.
 /// The picker never sends a request: access is shown only when it is already known (<see cref="SetAccess"/>).
 /// </summary>
 public sealed class LocationPickerViewModel : DesktopViewModel
 {
     public const string FavoritesSection = "Favorites";
     public const string RecentSection = "Recently used";
+    public const string ArchiveSection = "Archive & special routes";
     public const int RecentLimit = 5;
     public const int FavoriteLimit = 50;
 
     private readonly IReadOnlyList<EncounterBrowserLocationRow> _all;
+    private readonly int _standardCount;
     private readonly Dictionary<string, EncounterBrowserLocationRow> _byId;
     private readonly List<string> _favorites;
     private readonly List<string> _recent;
     private readonly HashSet<string> _collapsed = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (bool Accessible, string? Reason)> _access = new(StringComparer.OrdinalIgnoreCase);
     private string _searchText = string.Empty;
+    private bool _showAllLocations;
     private LocationPickerEntry? _selected;
 
     public LocationPickerViewModel(
@@ -75,12 +77,12 @@ public sealed class LocationPickerViewModel : DesktopViewModel
         ArgumentNullException.ThrowIfNull(locations);
         _all = locations.Where(l => !string.IsNullOrWhiteSpace(l.LocationId))
             .GroupBy(l => l.LocationId, StringComparer.OrdinalIgnoreCase).Select(g => g.First()).ToArray();
+        _standardCount = _all.Count(l => !IsHiddenByDefault(l));
         _byId = _all.ToDictionary(l => l.LocationId, StringComparer.OrdinalIgnoreCase);
         _favorites = Known(favorites).Take(FavoriteLimit).ToList();
         _recent = Known(recent).Take(RecentLimit).ToList();
-        // Zones start closed so the list opens short; a search opens every zone that matches.
-        foreach (var zone in _all.Select(l => ZoneOf(l)).Distinct(StringComparer.OrdinalIgnoreCase))
-            _collapsed.Add(zone);
+        // Areas start closed; a search opens every matching section.
+        _collapsed.UnionWith(_all.Select(SectionOf));
         Rebuild();
     }
 
@@ -110,12 +112,25 @@ public sealed class LocationPickerViewModel : DesktopViewModel
             var words = Words(_searchText);
             Selected = Entries.Where(e => e.IsLocation)
                 .Select((e, i) => (Entry: e, Index: i, Score: words.Sum(w => Score(e.Location!.DisplayName, w))))
-                .OrderByDescending(x => x.Score).ThenBy(x => x.Index)
+                .OrderBy(x => x.Entry.Section == ArchiveSection)
+                .ThenByDescending(x => x.Score).ThenBy(x => x.Index)
                 .Select(x => x.Entry).FirstOrDefault();
         }
     }
 
     public bool IsSearching => !string.IsNullOrWhiteSpace(_searchText);
+
+    public bool ShowAllLocations
+    {
+        get => _showAllLocations;
+        set
+        {
+            if (SetProperty(ref _showAllLocations, value)) Rebuild();
+        }
+    }
+
+    public string LocationCountText => IsSearching ? $"{MatchCount} of {_all.Count} locations"
+        : $"{(ShowAllLocations ? _all.Count : _standardCount)} of {_all.Count} locations";
 
     /// <summary>The highlighted zone or location.</summary>
     public LocationPickerEntry? Selected
@@ -230,7 +245,8 @@ public sealed class LocationPickerViewModel : DesktopViewModel
         if (entry is null)
         {
             if (IsSearching && !Matches(row, _searchText)) { _searchText = string.Empty; OnPropertyChanged(nameof(SearchText)); }
-            _collapsed.Remove(ZoneOf(row));
+            if (IsHiddenByDefault(row) && !IsSearching) ShowAllLocations = true;
+            _collapsed.Remove(SectionOf(row));
             Rebuild(keepSelection: false);
             entry = FindEntry(row.LocationId);
         }
@@ -248,6 +264,7 @@ public sealed class LocationPickerViewModel : DesktopViewModel
         {
             return row.DisplayName.Contains(w, StringComparison.OrdinalIgnoreCase)
                 || ZoneOf(row).Contains(w, StringComparison.OrdinalIgnoreCase)
+                || (row.RootZone?.Contains(w, StringComparison.OrdinalIgnoreCase) ?? false)
                 || (row.Snarfblat > 0 && row.Snarfblat.ToString(CultureInfo.InvariantCulture).StartsWith(w, StringComparison.Ordinal));
         });
     }
@@ -267,6 +284,11 @@ public sealed class LocationPickerViewModel : DesktopViewModel
     private static string ZoneOf(EncounterBrowserLocationRow row)
         => string.IsNullOrWhiteSpace(row.Zone) ? "Other" : row.Zone;
 
+    private static bool IsHiddenByDefault(EncounterBrowserLocationRow row) => row.IsArchived || row.Snarfblat <= 0;
+
+    private static string SectionOf(EncounterBrowserLocationRow row)
+        => IsHiddenByDefault(row) ? ArchiveSection : row.RootZone ?? ZoneOf(row);
+
     private IEnumerable<string> Known(IEnumerable<string>? ids)
         => (ids ?? Array.Empty<string>())
             .Where(id => id is not null && _byId.ContainsKey(id))
@@ -283,7 +305,7 @@ public sealed class LocationPickerViewModel : DesktopViewModel
         var previous = keepSelection ? _selected : null;
         var entries = new List<LocationPickerEntry>();
 
-        void AddSection(string section, IEnumerable<EncounterBrowserLocationRow> rows, bool showZone, bool collapsible)
+        void AddSection(string section, IEnumerable<EncounterBrowserLocationRow> rows, bool collapsible)
         {
             var list = rows.ToList();
             if (list.Count == 0) return;
@@ -292,16 +314,24 @@ public sealed class LocationPickerViewModel : DesktopViewModel
                 IsExpanded: expanded, Count: list.Count));
             if (!expanded) return;
             foreach (var row in list)
-                entries.Add(Entry(section, row, showZone));
+                entries.Add(Entry(section, row));
         }
 
-        var search = _searchText;
-        AddSection(FavoritesSection, _favorites.Select(id => _byId[id]).Where(r => Matches(r, search)), showZone: true, collapsible: false);
-        AddSection(RecentSection, _recent.Select(id => _byId[id]).Where(r => Matches(r, search)), showZone: true, collapsible: false);
-        foreach (var zone in _all.Where(r => Matches(r, search))
-                     .GroupBy(ZoneOf, StringComparer.OrdinalIgnoreCase)
-                     .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase))
-            AddSection(zone.Key, zone.OrderBy(r => SortName(r.DisplayName), StringComparer.OrdinalIgnoreCase), showZone: false, collapsible: true);
+        bool InShortcutSection(EncounterBrowserLocationRow row)
+            => (!IsHiddenByDefault(row) || (ShowAllLocations && !IsSearching)) && Matches(row, _searchText);
+
+        AddSection(FavoritesSection, _favorites.Select(id => _byId[id]).Where(InShortcutSection), collapsible: false);
+        AddSection(RecentSection, _recent.Select(id => _byId[id]).Where(InShortcutSection), collapsible: false);
+        var matches = _all.Where(r => Matches(r, _searchText)).ToArray();
+        foreach (var area in matches.Where(r => !IsHiddenByDefault(r))
+                     .GroupBy(SectionOf, StringComparer.OrdinalIgnoreCase)
+                     .OrderBy(g => g.Min(r => r.RootZoneOrder))
+                     .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase))
+            AddSection(area.Key, area.OrderBy(r => SortName(r.DisplayName), StringComparer.OrdinalIgnoreCase), collapsible: true);
+        if (ShowAllLocations || IsSearching)
+            AddSection(ArchiveSection, matches.Where(IsHiddenByDefault)
+                .OrderBy(r => ZoneOf(r), StringComparer.OrdinalIgnoreCase)
+                .ThenBy(r => SortName(r.DisplayName), StringComparer.OrdinalIgnoreCase), collapsible: true);
 
         Entries.Clear();
         foreach (var entry in entries) Entries.Add(entry);
@@ -311,7 +341,7 @@ public sealed class LocationPickerViewModel : DesktopViewModel
         if (previous?.Location is { } loc)
             _selected = entries.FirstOrDefault(e => e.IsLocation && e.Section == previous.Section && e.Location!.LocationId == loc.LocationId)
                         ?? entries.FirstOrDefault(e => e.IsLocation && e.Location!.LocationId == loc.LocationId)
-                        ?? entries.FirstOrDefault(e => e.IsHeader && e.Section == ZoneOf(loc));
+                        ?? entries.FirstOrDefault(e => e.IsHeader && e.Section == SectionOf(loc));
         else if (previous is { IsHeader: true })
             _selected = entries.FirstOrDefault(e => e.IsHeader && e.Section == previous.Section);
         OnPropertyChanged(nameof(Selected));
@@ -319,12 +349,15 @@ public sealed class LocationPickerViewModel : DesktopViewModel
         OnPropertyChanged(nameof(IsSearching));
         OnPropertyChanged(nameof(MatchCount));
         OnPropertyChanged(nameof(EmptyMessage));
+        OnPropertyChanged(nameof(LocationCountText));
     }
 
-    private LocationPickerEntry Entry(string section, EncounterBrowserLocationRow row, bool showZone)
+    private LocationPickerEntry Entry(string section, EncounterBrowserLocationRow row)
     {
-        var detail = row.Snarfblat > 0 ? $"· {row.Snarfblat.ToString(CultureInfo.InvariantCulture)}" : "· special route";
-        if (showZone) detail += $" · {ZoneOf(row)}";
+        var detail = row.Snarfblat > 0 ? $"· {row.Snarfblat.ToString(CultureInfo.InvariantCulture)}" : "· Special route";
+        if (!string.Equals(section, ZoneOf(row), StringComparison.OrdinalIgnoreCase)) detail += $" · {ZoneOf(row)}";
+        if (row.IsArchived) detail += " · Archive";
+        if (!string.IsNullOrWhiteSpace(row.AccessItem)) detail += $" · Requires {row.AccessItem}";
         var locked = _access.TryGetValue(row.LocationId, out var access) && !access.Accessible;
         return new LocationPickerEntry(LocationPickerEntryKind.Location, section, row.DisplayName, detail, row,
             IsFavorite: IsFavorite(row.LocationId), IsLocked: locked, LockReason: locked ? access.Reason : null);

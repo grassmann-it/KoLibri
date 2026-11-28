@@ -168,7 +168,7 @@ public sealed class MallBuyQueueTests
         await queue.WhenIdleAsync();
 
         Assert.Equal(MallBuyState.NotSent, ticket.State);
-        Assert.Contains("Spieler geändert", ticket.Message);
+        Assert.Contains("Player changed", ticket.Message);
         Assert.Empty(MallKit.Purchases(kol));
         Assert.True(ticket.Reservation.IsEmpty);
         Assert.Equal(0, ledger.CountedToday("Mallbot"));

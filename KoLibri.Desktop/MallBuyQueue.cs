@@ -370,7 +370,7 @@ public sealed class MallBuyQueue : IDisposable
             var reason = error ?? "The daily budget is used up.";
             return GuardDecision.Deny(dailyLimit < approvedOptions.MaxDailySpend
                 && reason.Contains("daily budget", StringComparison.OrdinalIgnoreCase)
-                ? $"Limit geändert: {reason}" : reason);
+                ? $"Limit changed: {reason}" : reason);
         }
 
         ValueTask<GuardDecision> BeforeSend(CancellationToken cancellationToken)
@@ -380,7 +380,7 @@ public sealed class MallBuyQueue : IDisposable
                 return ValueTask.FromResult(GuardDecision.Deny("KoL rollover is imminent. Try again after rollover."));
             var limits = _currentOptions?.Invoke() ?? approvedOptions;
             if (ticket.Reserved > limits.MaxMeatPerPurchase || ticket.Order.Quantity > limits.MaxQuantityPerPurchase)
-                return ValueTask.FromResult(GuardDecision.Deny("Limit geändert: Das Ticket überschreitet das aktuelle Limit pro Kauf."));
+                return ValueTask.FromResult(GuardDecision.Deny("Limit changed. This order exceeds the current per-purchase limit."));
             var decision = CheckReservation(limits.MaxDailySpend, beginSend: true);
             if (decision.Allowed && (_ledger.IsNearRollover()
                 || (ticket.Reserved > 0 && !_ledger.IsCurrentDay(ticket.Reservation))))
