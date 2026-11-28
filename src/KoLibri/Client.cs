@@ -74,8 +74,8 @@ namespace KoLibri
                 existing?.Account.Tags ?? Array.Empty<string>())
             { HasSession = true };
             var record = new AccountRecord(account, login.CookieHeader, options.RememberPassword ? password : null, login.ExpiresAt);
-            await Store.SaveAsync(record, cancellationToken).ConfigureAwait(false);
-            return Track(new KolibriSession(this, record, UserAgentFor(id)));
+            await SaveLoginAsync(record, cancellationToken).ConfigureAwait(false);
+            return Track(new KolibriSession(this, record, LoginUserAgent));
         }
 
         /// <summary>Öffnet eine Sitzung mit gespeichertem Cookie. Id oder KoL-Name.</summary>
@@ -132,7 +132,7 @@ namespace KoLibri
             var client = new CoreBasis.KoLLoginClient(new CoreBasis.KoLLoginOptions
             {
                 BaseUri = Options.BaseUri,
-                UserAgent = Options.UserAgent ?? CoreBasis.KoLUserAgent.Value,
+                UserAgent = LoginUserAgent,
                 Timeout = Options.RequestTimeout,
                 Security = Policy,
             }, SessionPipeline.LoginHandlerFactory(this));
@@ -149,7 +149,7 @@ namespace KoLibri
 
         private async Task<(int PlayerId, string Name)?> ReadIdentityAsync(AccountId id, string cookieHeader, CancellationToken cancellationToken)
         {
-            using var http = SessionPipeline.CreateHttpClient(this, id, cookieHeader, UserAgentFor(id), events: null);
+            using var http = SessionPipeline.CreateHttpClient(this, id, cookieHeader, LoginUserAgent, events: null);
             var identity = await CoreBasis.KoLPwdHashResolver.TryReadIdentityAsync(http, cancellationToken).ConfigureAwait(false);
             if (identity is null || !int.TryParse(identity.PlayerId, out var playerId)) return null;
             return (playerId, identity.Name);
@@ -163,6 +163,15 @@ namespace KoLibri
 
         internal string UserAgentFor(AccountId id)
             => Options.UserAgent ?? (Store as RoleAccountStore)?.UserAgentFor(id) ?? CoreBasis.KoLUserAgent.Value;
+
+        /// <summary>The User-Agent a new login sends. KoL ties the new session to it, so it is stored with the cookie.</summary>
+        internal string LoginUserAgent => Options.UserAgent ?? CoreBasis.KoLUserAgent.Value;
+
+        /// <summary>Saves the record of a fresh login together with the User-Agent that login used.</summary>
+        internal Task SaveLoginAsync(AccountRecord record, CancellationToken cancellationToken)
+            => Store is RoleAccountStore roles
+                ? roles.SaveAsync(record, LoginUserAgent, cancellationToken)
+                : Store.SaveAsync(record, cancellationToken);
 
         private KolibriSession Track(KolibriSession session)
         {

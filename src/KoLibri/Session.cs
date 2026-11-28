@@ -54,7 +54,7 @@ namespace KoLibri
         public DailyMarkers Daily { get; }
 
         internal KolibriClient Client { get; }
-        internal string UserAgent { get; }
+        internal string UserAgent { get; private set; }
         internal HttpClient Http { get { lock (_gate) return _http; } }
         internal CoreSpiel.KoLAccountReadClient Reader { get { lock (_gate) return _read; } }
         internal CoreMarkt.KoLMallReadClient MallReader { get { lock (_gate) return _mallRead; } }
@@ -169,8 +169,10 @@ namespace KoLibri
                 }
                 var login = await Client.LoginCoreAsync(stored.Account.PlayerName, password, cancellationToken).ConfigureAwait(false);
                 var renewed = stored with { CookieHeader = login.CookieHeader, ExpiresAt = login.ExpiresAt, Password = password };
-                await Client.Store.SaveAsync(renewed, cancellationToken).ConfigureAwait(false);
+                await Client.SaveLoginAsync(renewed, cancellationToken).ConfigureAwait(false);
                 if (_record.CookieHeader is { } old) CoreBasis.KoLPwdHashResolver.Forget(old);
+                // The new cookie only works with the User-Agent of the login that made it.
+                UserAgent = Client.LoginUserAgent;
                 var (http, read, mall) = BuildClients(renewed.CookieHeader ?? string.Empty);
                 HttpClient previous;
                 lock (_gate)

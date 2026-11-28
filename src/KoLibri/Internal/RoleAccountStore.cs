@@ -73,7 +73,14 @@ internal sealed class RoleAccountStore : IAccountStore
         return result;
     }
 
-    public async Task SaveAsync(AccountRecord record, CancellationToken cancellationToken)
+    public Task SaveAsync(AccountRecord record, CancellationToken cancellationToken)
+        => SaveAsync(record, loginUserAgent: null, cancellationToken);
+
+    /// <summary>
+    /// Saves a record. <paramref name="loginUserAgent"/> is the User-Agent of the login that produced the cookie:
+    /// KoL ties a session to it, so it replaces the stored one. Without it the stored User-Agent is kept.
+    /// </summary>
+    internal async Task SaveAsync(AccountRecord record, string? loginUserAgent, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(record);
         var role = RoleOf(record.Account.Id);
@@ -99,15 +106,17 @@ internal sealed class RoleAccountStore : IAccountStore
         else
         {
             var previous = await _manager.GetSessionAsync(role, includeExpired: true, cancellationToken).ConfigureAwait(false);
+            var userAgent = loginUserAgent ?? previous?.Credentials.UserAgent ?? CoreBasis.KoLUserAgent.Value;
             await _manager.SetCredentialsAsync(role, new CoreBasis.AccountCredentials
             {
                 CookieHeader = record.CookieHeader,
                 AccessToken = previous?.Credentials.AccessToken ?? SessionToken(record.CookieHeader),
                 Username = record.Account.PlayerName,
                 Password = record.Password,
-                UserAgent = previous?.Credentials.UserAgent ?? CoreBasis.KoLUserAgent.Value,
+                UserAgent = userAgent,
                 ExpiresAt = record.ExpiresAt
             }, cancellationToken).ConfigureAwait(false);
+            lock (_userAgents) _userAgents[IdOf(role)] = userAgent;
         }
         WriteLabel(IdOf(role), record.Account.Label, record.Account.Tags);
     }
