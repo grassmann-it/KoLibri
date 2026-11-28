@@ -66,6 +66,30 @@ public sealed class CliDailyTests : IDisposable
         Assert.Contains("--only", e2);
     }
 
+    [Fact]
+    public async Task Daily_Hermit_reconcile_reads_and_settles_the_marker_without_a_trade()
+    {
+        _kol.On("GET api.php?what=inventory", Inventory);
+        var (client, session) = await KolibriCli.OpenAsync(KoLibri.Cli.AccountRole.Main);
+        await using (client)
+        await using (session)
+        {
+            await session.Character.GetStatusAsync(refresh: true);
+            session.Daily.MarkDone(DailyRun.Markers.HermitCloversUnclear);
+        }
+
+        var (readCode, read, _) = await Run("hermit-reconcile");
+        Assert.Equal(0, readCode);
+        Assert.True(read.GetProperty("unclear").GetBoolean());
+        var (settleCode, settle, _) = await Run("hermit-reconcile", "--settle");
+        Assert.Equal(0, settleCode);
+        Assert.True(settle.GetProperty("resolved").GetBoolean());
+        Assert.False(settle.GetProperty("unclear").GetBoolean());
+        var (_, preview, _) = await Run("run", "--only", "hermit", "--hermit-clovers", "1");
+        Assert.Empty(Ids(preview));
+        Assert.DoesNotContain(_kol.Requests, r => r.Method == "POST");
+    }
+
     [Theory]
     [InlineData("campfire", "run --only campfire")]
     [InlineData("hermit", "run --only hermit")]

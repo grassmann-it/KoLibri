@@ -639,7 +639,7 @@ namespace KoLibri
                 return outcome switch
                 {
                     CoreSpiel.KoLMailSendOutcome.Sent => new MailSendResult(MailSendStatus.Sent, null),
-                    CoreSpiel.KoLMailSendOutcome.NotSent => new MailSendResult(MailSendStatus.Refused, "KoL refused the message."),
+                    CoreSpiel.KoLMailSendOutcome.NotSent => new MailSendResult(MailSendStatus.Refused, "The message was not sent."),
                     _ => new MailSendResult(MailSendStatus.Unclear, "The answer was lost; the message may have been sent.")
                 };
             }, r => r.Status is MailSendStatus.Sent or MailSendStatus.Unclear, cancellationToken);

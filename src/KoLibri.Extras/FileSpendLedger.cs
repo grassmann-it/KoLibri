@@ -53,6 +53,10 @@ public class FileSpendLedger
     public const int DefaultLockTimeoutMs = 10_000, MinLockTimeoutMs = 100, MaxLockTimeoutMs = 60_000;
 
     private const long Blocked = long.MaxValue / 4;
+    private static readonly string? LinuxBootId = OperatingSystem.IsLinux() ? ReadProcessMetadata("/proc/sys/kernel/random/boot_id")?.Trim() : null;
+    private static readonly SendOwner ThisProcess = new(Environment.ProcessId, ProcessStart(Environment.ProcessId));
+
+    private readonly record struct SendOwner(int Pid, string? Started);
 
     private sealed class Entry
     {
@@ -65,7 +69,7 @@ public class FileSpendLedger
         /// <summary>Reserved meat of an older file without reservation ids; it can only be cleared by a reconcile.</summary>
         public long LegacyReserved { get; set; }
         public Dictionary<string, long> Reservations { get; } = new(StringComparer.Ordinal);
-        public Dictionary<string, int> Sending { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, SendOwner> Sending { get; } = new(StringComparer.Ordinal);
 
         public long TotalReserved => checked(LegacyReserved + Reservations.Values.Sum());
     }
@@ -122,6 +126,36 @@ public class FileSpendLedger
         catch (System.ComponentModel.Win32Exception) { return true; }
     }
 
+    private static string? ProcessStart(int pid)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            // The kernel start tick and boot id remain stable across wall-clock corrections.
+            var stat = ReadProcessMetadata(FormattableString.Invariant($"/proc/{pid}/stat"));
+            if (string.IsNullOrEmpty(LinuxBootId) || stat is null || stat.LastIndexOf(')') is not (>= 0 and var end)) return null;
+            // Field 22 (starttime) follows the parenthesized command in field 2, which may contain spaces and ')'.
+            var fields = stat[(end + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            return fields.Length > 19 ? $"{LinuxBootId}:{fields[19]}" : null;
+        }
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception
+            or NotSupportedException) { return null; }
+    }
+
+    private static string? ReadProcessMetadata(string path)
+    {
+        try { return File.ReadAllText(path); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    private bool IsOwnerAlive(SendOwner owner)
+        => _isOwnerAlive(owner.Pid) && (owner.Started is not { } started
+            || ProcessStart(owner.Pid) is not { } current || current == started);
+
     /// <summary>The last problem that blocked the ledger, or null when the last operation worked.</summary>
     public string? Problem { get; private set; }
 
@@ -175,7 +209,7 @@ public class FileSpendLedger
     private string[] ForeignIds(Entry e, string account, string today)
     {
         var own = OwnOpen(account, today).Select(o => o.Id).ToHashSet(StringComparer.Ordinal);
-        return e.Reservations.Keys.Where(id => !own.Contains(id) && (!e.Sending.TryGetValue(id, out var pid) || !_isOwnerAlive(pid)))
+        return e.Reservations.Keys.Where(id => !own.Contains(id) && (!e.Sending.TryGetValue(id, out var owner) || !IsOwnerAlive(owner)))
             .OrderBy(id => id, StringComparer.Ordinal).ToArray();
     }
 
@@ -368,7 +402,7 @@ public class FileSpendLedger
                         if (!markSending) return (null, false);
                         if (limit is { } max && InternalCounted(existing) > max)
                             return ("The daily budget would be exceeded.", false);
-                        existing.Sending[own.Id] = Environment.ProcessId;
+                        existing.Sending[own.Id] = ThisProcess;
                         existing.BumpRevision();
                         return (null, true);
                     }
@@ -393,7 +427,7 @@ public class FileSpendLedger
                         renewed = default;
                         return (outcome.Result, releasedOld);
                     }
-                    if (markSending) Current(entries, prior.Account, today).Sending[id] = Environment.ProcessId;
+                    if (markSending) Current(entries, prior.Account, today).Sending[id] = ThisProcess;
                     return (null, true);
                 }, allowWrite: true);
                 if (error is not null)
@@ -692,6 +726,7 @@ public class FileSpendLedger
                 if (_path is null)
                 {
                     var today = Today;
+                    foreach (var entry in _memory.Values) CheckDay(entry, today);
                     foreach (var (account, entry) in _memory.Where(pair => pair.Value.Day != today).ToArray())
                     {
                         if (ForDay(entry, today) is { } carried) _memory[account] = carried;
@@ -754,11 +789,11 @@ public class FileSpendLedger
         {
             var root = JsonNode.Parse(File.ReadAllText(_path!)) as JsonObject
                 ?? throw new FormatException("the top level is not an object");
-            // The older flat {"account":{...}} format and version 1 files with send markers are still read.
-            if (root.TryGetPropertyValue("version", out var version)
-                && (version is not JsonValue versionValue || !versionValue.TryGetValue<int>(out var number) || number is not (1 or 2)))
+            var version = root.ContainsKey("version") ? root["version"]?.GetValue<int>() : 1;
+            if (version is not (1 or 2 or 3))
                 throw new FormatException("unsupported ledger version");
-            var accounts = root["accounts"] as JsonObject ?? (root.ContainsKey("accounts") ? null : root)
+            var accounts = (version == 3 ? root["ledger"] as JsonObject
+                : root["accounts"] as JsonObject ?? (root.ContainsKey("accounts") ? null : root))
                 ?? throw new FormatException("'accounts' is not an object");
             foreach (var (name, node) in accounts)
             {
@@ -792,11 +827,14 @@ public class FileSpendLedger
                     if (sending is not JsonObject owners) throw new FormatException($"'sending' of '{name}' is not an object");
                     foreach (var (id, value) in owners)
                     {
-                        if (value?.GetValue<int>() is not (> 0 and var pid) || !e.Reservations.ContainsKey(id))
+                        var pid = version == 3 ? value?["pid"]?.GetValue<int>() : value?.GetValue<int>();
+                        var started = version == 3 ? value?["started"]?.GetValue<string>() : null;
+                        if (pid is not (> 0 and var ownerPid) || started is { Length: 0 } || !e.Reservations.ContainsKey(id))
                             throw new FormatException($"in-flight reservation '{id}' of '{name}' has an invalid owner or no amount");
-                        e.Sending[id] = pid;
+                        e.Sending[id] = new SendOwner(ownerPid, started);
                     }
                 }
+                CheckDay(e, today);
                 if (ForDay(e, today) is { } current) entries.Add(name, current);
             }
             return entries;
@@ -809,16 +847,22 @@ public class FileSpendLedger
         }
     }
 
+    private static void CheckDay(Entry entry, string today)
+    {
+        if (string.CompareOrdinal(entry.Day, today) > 0)
+            throw new SpendLedgerException($"The ledger already contains KoL day {entry.Day}; the clock reports {today}. Spending stays blocked until the clock catches up.");
+    }
+
     private static Entry? ForDay(Entry entry, string today)
     {
         if (entry.Day == today) return entry;
-        if (entry.Sending.Count == 0 || string.CompareOrdinal(entry.Day, today) > 0) return null;
+        if (entry.Sending.Count == 0) return null;
 
         var carried = new Entry { Day = today, Revision = entry.Revision };
-        foreach (var (id, pid) in entry.Sending)
+        foreach (var (id, owner) in entry.Sending)
         {
             carried.Reservations.Add(id, entry.Reservations[id]);
-            carried.Sending.Add(id, pid);
+            carried.Sending.Add(id, owner);
         }
         return carried;
     }
@@ -842,7 +886,6 @@ public class FileSpendLedger
         try
         {
             var accounts = new JsonObject();
-            var version = 1;
             foreach (var (name, e) in entries)
             {
                 var reservations = new JsonObject();
@@ -853,19 +896,21 @@ public class FileSpendLedger
                     ["revision"] = e.Revision,
                     ["settled"] = e.Settled,
                     ["unclear"] = e.Unclear,
-                    ["reserved"] = e.TotalReserved,   // the total, so older builds still count every reservation
+                    ["reserved"] = e.TotalReserved,
                     ["reservations"] = reservations
                 };
                 if (e.Sending.Count > 0)
                 {
-                    version = 2;
                     var sending = new JsonObject();
-                    foreach (var (id, pid) in e.Sending) sending[id] = pid;
+                    foreach (var (id, owner) in e.Sending)
+                        sending[id] = new JsonObject { ["pid"] = owner.Pid, ["started"] = owner.Started };
                     o["sending"] = sending;
                 }
                 accounts[name] = o;
             }
-            var json = new JsonObject { ["version"] = version, ["accounts"] = accounts }
+            // Readers that ignore version try to read the flat legacy layout and fail on the scalar version.
+            // Older writers cannot preserve send markers and may calculate a different KoL day.
+            var json = new JsonObject { ["version"] = 3, ["ledger"] = accounts }
                 .ToJsonString(new JsonSerializerOptions { WriteIndented = true });
             var temp = _path + ".tmp";
             File.WriteAllText(temp, json);

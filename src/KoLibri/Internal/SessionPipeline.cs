@@ -11,6 +11,7 @@ internal static class SessionPipeline
 {
     internal static readonly HttpRequestOptionsKey<RequestLane> LaneKey = new("kolibri.lane");
     internal static readonly HttpRequestOptionsKey<TimeSpan> WaitedKey = new("kolibri.waited");
+    internal static readonly HttpRequestOptionsKey<Action> BeforeDispatchKey = new("kolibri.beforeDispatch");
     private static readonly AsyncLocal<MallSendScope?> MallSend = new();
 
     private sealed record MallSendScope(
@@ -170,6 +171,7 @@ internal static class SessionPipeline
                 onDispatch = scope.OnDispatch;
             }
             cancellationToken.ThrowIfCancellationRequested();
+            if (request.Options.TryGetValue(BeforeDispatchKey, out var beforeDispatch)) beforeDispatch();
             onDispatch?.Invoke();
             if (dispatched is not null) dispatched.Value = true;
             return await base.SendAsync(request, cancellationToken).ConfigureAwait(false);

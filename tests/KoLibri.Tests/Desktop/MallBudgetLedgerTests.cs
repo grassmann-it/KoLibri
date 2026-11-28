@@ -235,6 +235,34 @@ public sealed class MallBudgetLedgerTests
     }
 
     [Fact]
+    public async Task Bacon_top_up_rechecks_the_new_day_budget_at_the_Mall_POST()
+    {
+        var settings = new DesktopSettings();
+        settings.Set("meatPerDay", 1_000);
+        settings.Set("meatPerPurchase", 1_000);
+        var clock = new MallKit.Clock(Now);
+        var ledger = new MallSpendLedger(clock);
+        var kol = new FakeKol { Meat = 1_000_000 }
+            .On("POST mall.php", MallKit.SearchPage(600).Replace("10881", "8763").Replace("11-leaf clover", "BACON"))
+            .On("GET api.php?what=inventory", (_, _) =>
+            {
+                clock.Value = Now.AddDays(1);
+                Assert.True(ledger.TryReserve("Mallbot", 1_000, 1_000, out _, out _));
+                return FakeKol.Html("{}");
+            });
+        await using var client = TestClient.Create(kol);
+        await using var session = await client.OpenAsync("main");
+        var budget = DailyBaconBudget.Reserve(settings, ledger, "Mallbot", 1, 600, kol.Meat, 0);
+        Assert.True(budget.Allowed);
+
+        var result = await DailyBaconBudget.BuyAsync(session, settings, ledger, "Mallbot", budget, 0, default);
+
+        Assert.Equal(PurchaseStatus.Refused, result.Status);
+        Assert.Empty(MallKit.Purchases(kol));
+        Assert.Equal(1_000, ledger.CountedToday("Mallbot"));
+    }
+
+    [Fact]
     public async Task A_reservation_reconciled_during_library_reads_blocks_the_Mall_POST()
     {
         var dir = Directory.CreateTempSubdirectory("kolibri-mall-");

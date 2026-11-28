@@ -67,6 +67,20 @@ public sealed class DailyDoneStore
             }, write: true);
     }
 
+    internal bool Resolve(string account, string pending, string? confirmed)
+    {
+        var key = Key(account, pending);
+        var today = KolDay(_clock.GetUtcNow());
+        lock (_gate)
+            return Transact(map =>
+            {
+                if (map.GetValueOrDefault(key) != today) return false;
+                if (confirmed is not null) map[Key(account, confirmed)] = today;
+                map.Remove(key);
+                return true;
+            }, write: true);
+    }
+
     /// <summary>Actions marked done today for an account (for the KoLibri facade's DailyMarkers).</summary>
     internal IReadOnlyList<string> DoneToday(string account)
     {

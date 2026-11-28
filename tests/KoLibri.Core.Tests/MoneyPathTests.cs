@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using KoLibri.Core.Markt;
 using KoLibri.Core.Spiel;
 using Xunit;
@@ -109,19 +110,112 @@ public sealed class MoneyPathTests
             Assert.Equal(unclear, core.UnclearAmount("Mallbot"));
             Assert.Equal(0, core.ReservedAmount("Mallbot"));
             using var completed = JsonDocument.Parse(File.ReadAllText(path));
-            Assert.Equal(1, completed.RootElement.GetProperty("version").GetInt32());
-            Assert.False(completed.RootElement.GetProperty("accounts").GetProperty("Mallbot").TryGetProperty("sending", out _));
+            Assert.Equal(3, completed.RootElement.GetProperty("version").GetInt32());
+            Assert.False(completed.RootElement.GetProperty("ledger").GetProperty("Mallbot").TryGetProperty("sending", out _));
 
             void CheckSendingFile(long expectedCounted)
             {
                 using var file = JsonDocument.Parse(File.ReadAllText(path));
                 var root = file.RootElement;
-                Assert.Equal(2, root.GetProperty("version").GetInt32());
-                var mallbot = root.GetProperty("accounts").GetProperty("Mallbot");
-                Assert.Equal(Environment.ProcessId, mallbot.GetProperty("sending").GetProperty(sending.Id).GetInt32());
+                Assert.Equal(3, root.GetProperty("version").GetInt32());
+                var mallbot = root.GetProperty("ledger").GetProperty("Mallbot");
+                Assert.Equal(Environment.ProcessId, mallbot.GetProperty("sending").GetProperty(sending.Id).GetProperty("pid").GetInt32());
                 Assert.Equal(500, mallbot.GetProperty("reservations").GetProperty(sending.Id).GetInt64());
                 Assert.Equal(expectedCounted, core.CountedToday("Mallbot"));
             }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void Legacy_reader_cannot_rewrite_another_account_during_or_after_a_send()
+    {
+        var dir = Directory.CreateTempSubdirectory("kolibri-mall-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "mall.json");
+            var clock = new MovableClock(Now);
+            var ledger = new ExtrasLedger(path, clock);
+            File.WriteAllText(path, """{"version":1,"accounts":{}}""");
+            Assert.True(LegacyReaderCanOpen());
+            Assert.True(ledger.TryReserve("Main", 600, 1_000, out var hold, out _));
+            Assert.True(ledger.BeginSend(ref hold, 1_000, out _));
+            Assert.False(LegacyReaderCanOpen());
+
+            clock.Value = Now.AddDays(1);
+            var core = new SharedMallSpendLedger(path, clock);
+            core.Add("Other", 100);
+            Assert.False(LegacyReaderCanOpen());
+            ledger.Settle(hold);
+            Assert.False(LegacyReaderCanOpen());
+            Assert.Equal(600, core.CountedToday("Main"));
+
+            bool LegacyReaderCanOpen()
+            {
+                // The ed621f4 reader requires an object with a day for each account and ignores version.
+                var root = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+                var accounts = root["accounts"] as JsonObject ?? (root.ContainsKey("accounts") ? null : root);
+                return accounts is not null && accounts.All(pair => pair.Value is JsonObject row && row["day"] is JsonValue);
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Clock_rollback_cannot_erase_new_day_spend_or_an_open_send(bool persisted)
+    {
+        var dir = Directory.CreateTempSubdirectory("kolibri-mall-");
+        try
+        {
+            var path = persisted ? Path.Combine(dir.FullName, "mall.json") : null;
+            var rollover = new DateTimeOffset(2026, 11, 22, 3, 30, 0, TimeSpan.Zero);
+            var clock = new MovableClock(rollover);
+            var ledger = new KoLibri.Extras.ArbitrageSpendLedger(path, clock);
+            ledger.Add("Main", 300);
+            Assert.True(ledger.TryReserve("Main", 500, 1_000, out var hold, out _));
+            Assert.True(ledger.BeginSend(ref hold, 1_000, out _));
+            var saved = path is null ? null : File.ReadAllText(path);
+
+            clock.Value = rollover.AddSeconds(-1);
+            Assert.False(ledger.TryReserve("Other", 100, 1_000, out _, out var error));
+            Assert.Contains("clock", error);
+            if (path is not null) Assert.Equal(saved, File.ReadAllText(path));
+
+            clock.Value = rollover;
+            Assert.Equal(800, ledger.CountedToday("Main"));
+            ledger.SettlePartial(hold, 400);
+            Assert.Equal(700, ledger.CountedToday("Main"));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void Reused_PID_does_not_keep_an_abandoned_send_from_reconciliation()
+    {
+        var dir = Directory.CreateTempSubdirectory("kolibri-mall-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "mall.json");
+            var clock = new MovableClock(Now);
+            var owner = new ExtrasLedger(path, clock);
+            var reader = new SharedMallSpendLedger(path, clock);
+            Assert.True(owner.TryReserve("Main", 600, 1_000, out var hold, out _));
+            Assert.True(owner.BeginSend(ref hold, 1_000, out _));
+            Assert.Empty(reader.ReadUnclear("Main").ForeignIds!);
+
+            var root = JsonNode.Parse(File.ReadAllText(path))!;
+            var sending = root["ledger"]!["Main"]!["sending"]![hold.Id]!;
+            Assert.Equal(Environment.ProcessId, sending["pid"]!.GetValue<int>());
+            sending["started"] = sending["started"]!.GetValue<string>() + ":previous-instance";
+            File.WriteAllText(path, root.ToJsonString());
+            clock.Value = Now.AddDays(1);
+
+            var orphan = reader.ReadUnclear("Main");
+            Assert.Equal(hold.Id, Assert.Single(orphan.ForeignIds!));
+            Assert.True(reader.Reconcile("Main", orphan, 200));
+            Assert.Equal(200, reader.CountedToday("Main"));
         }
         finally { dir.Delete(recursive: true); }
     }
@@ -133,7 +227,7 @@ public sealed class MoneyPathTests
         try
         {
             var path = Path.Combine(dir.FullName, "mall.json");
-            const string contents = """{"version":3,"accounts":{}}""";
+            const string contents = """{"version":4,"accounts":{}}""";
             File.WriteAllText(path, contents);
             var clock = new MovableClock(Now);
             var extras = new ExtrasLedger(path, clock);
@@ -365,10 +459,9 @@ public sealed class MoneyPathTests
             var crashed = new ArbitrageSpendLedger(path, new FixedClock());
             Assert.True(crashed.TryReserve("mallbot", 400, 1_000, out _, out _));   // no settle/release: "crash"
 
-            // The file format stays the one older builds read and write.
-            var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
-            Assert.Equal(1, json["version"]!.GetValue<int>());
-            Assert.Equal(400, json["accounts"]!["mallbot"]!["reserved"]!.GetValue<long>());
+            var json = JsonNode.Parse(File.ReadAllText(path))!;
+            Assert.Equal(3, json["version"]!.GetValue<int>());
+            Assert.Equal(400, json["ledger"]!["mallbot"]!["reserved"]!.GetValue<long>());
 
             var restarted = new ArbitrageSpendLedger(path, new FixedClock());
             Assert.Equal(400, restarted.SpentToday("mallbot"));

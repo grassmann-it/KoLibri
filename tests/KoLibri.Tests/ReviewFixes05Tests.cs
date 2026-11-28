@@ -276,13 +276,12 @@ public sealed class ReviewFixes05Tests
         Assert.Empty(DailyRun.Plan(live with { Permits = 3, WorthlessItems = 0 }, two));
     }
 
-    // 8. HTTP 200 alone is not a Hermit trade: no daily marker without the clover on the page.
     [Fact]
-    public async Task Daily_hermit_retries_only_unconfirmed_trades_and_sends_no_permit_purchase()
+    public async Task Daily_hermit_retries_explicitly_refused_trades_and_sends_no_permit_purchase()
     {
         var kol = new FakeKol().On("GET api.php?what=inventory", """{"43":3}""")
             .On("POST hermit.php", "<html><body>You acquire an item: <b>11-leaf clover</b></body></html>")
-            .On("POST hermit.php", "<html><body>You acquire an item: <b>seal tooth</b>. No clover today.</body></html>")
+            .On("POST hermit.php", "<html><body>Hermit Permit required.</body></html>")
             .On("POST hermit.php", "<html><body>You acquire an item: <b>11-leaf clover</b></body></html>");
         await using var client = TestClient.Create(kol);
         await using var session = await client.OpenAsync("main");
@@ -294,7 +293,7 @@ public sealed class ReviewFixes05Tests
         Assert.Equal(1, unclear.SubmittedSteps);
         Assert.False(session.Daily.IsDone(DailyRun.Markers.HermitClovers));
         Assert.Equal(new[] { "hermit-clovers:1" }, session.Daily.DoneToday());
-        Assert.Contains(unclear.FailedSteps, f => f.Contains("unklar", StringComparison.Ordinal));
+        Assert.Contains(unclear.FailedSteps, f => f.Contains("Hermit Permit", StringComparison.Ordinal));
 
         var retry = await Plan();
         Assert.Single(retry);
@@ -310,6 +309,54 @@ public sealed class ReviewFixes05Tests
             Assert.Contains("quantity=1", r.Form);
             Assert.DoesNotContain("autopermit", r.Form);
         });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Lost_Hermit_reply_blocks_overlapping_trades_until_reconciled(bool traded)
+    {
+        var state = Directory.CreateTempSubdirectory("kolibri-hermit-");
+        try
+        {
+            var firstKol = new FakeKol().On("GET api.php?what=inventory", """{"43":1}""")
+                .On("POST hermit.php", (_, _) => throw new HttpRequestException("Lost reply."));
+            var secondKol = new FakeKol().On("GET api.php?what=inventory", """{"43":1}""")
+                .On("POST hermit.php", "You acquire an item: <b>11-leaf clover</b>");
+            using var held = new HeldActionLane(firstKol, "/hermit.php");
+            await using var firstClient = TestClient.Create(held, state: state.FullName);
+            await using var secondClient = TestClient.Create(secondKol, state: state.FullName);
+            await using var first = await firstClient.OpenAsync("main");
+            await using var second = await secondClient.OpenAsync("main");
+            var options = new DailyRunOptions { HermitCloversWanted = 1 };
+            var plan = DailyRun.Plan(await DailyRun.ReadAsync(first), options);
+            Assert.Single(plan);
+            await DailyRun.ReadAsync(second);
+
+            var firstRun = DailyRun.ExecuteAsync(first, plan, options);
+            Task<DailyRunResult> waiting;
+            try
+            {
+                await held.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                waiting = DailyRun.ExecuteAsync(second, plan, options);
+                Assert.False(waiting.IsCompleted);
+            }
+            finally { held.Release.TrySetResult(); }
+
+            Assert.Contains("Lost reply", Assert.Single((await firstRun).FailedSteps));
+            Assert.Contains("unklar", Assert.Single((await waiting).FailedSteps));
+            Assert.Equal(1, firstKol.Count("POST", "hermit.php"));
+            Assert.Equal(0, secondKol.Count("POST", "hermit.php"));
+            var live = await DailyRun.ReadAsync(second);
+            Assert.True(live.HermitTradeUnclear);
+            Assert.Empty(DailyRun.Plan(live, options));
+
+            Assert.True(await DailyRun.ResolveHermitTradeAsync(second, traded));
+            Assert.False((await DailyRun.ReadAsync(second)).HermitTradeUnclear);
+            Assert.Empty((await DailyRun.ExecuteAsync(second, plan, options)).FailedSteps);
+            Assert.Equal(traded ? 0 : 1, secondKol.Count("POST", "hermit.php"));
+        }
+        finally { state.Delete(recursive: true); }
     }
 
     [Theory]

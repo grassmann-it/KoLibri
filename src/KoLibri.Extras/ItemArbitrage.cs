@@ -207,6 +207,8 @@ public sealed class ItemArbitrageExecutor
         {
             result = await _session.Mall.BuyAsync(quote, _ =>
             {
+                if (!_ledger.BeginSend(ref reservation, _settings.Budget, out var error))
+                    return ValueTask.FromResult(GuardDecision.Deny(error ?? "The spend ledger refused the purchase."));
                 mayHaveSent = true;
                 return ValueTask.FromResult(GuardDecision.Allow);
             }, ct).ConfigureAwait(false);

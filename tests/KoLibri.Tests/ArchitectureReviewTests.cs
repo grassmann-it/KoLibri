@@ -72,6 +72,29 @@ public sealed class ArchitectureReviewTests : IDisposable
     }
 
     [Fact]
+    public async Task Cancelled_in_flight_KMail_counts_attached_meat_against_the_library_budget()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var ledger = new UsageLedger(Path.Combine(_state.FullName, "usage.json"));
+        var guard = new BudgetGuard([new Budget(Main, 100, null)], ledger);
+        var kol = new FakeKol().On("POST sendmessage.php", (_, _) =>
+        {
+            cancellation.Cancel();
+            throw new OperationCanceledException(cancellation.Token);
+        });
+        await using var client = TestClient.Create(kol, guard: guard, state: _state.FullName);
+        await using var session = await client.OpenAsync("main");
+        var mail = new MailMessage("recipient", "test") { Meat = 100 };
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.Mail.SendAsync(mail, cancellation.Token));
+
+        Assert.True(Mailbox.MayHaveDispatched(error));
+        Assert.Equal(100, ledger.MeatSpentToday(Main));
+        await Assert.ThrowsAsync<ActionDeniedException>(() => session.Mail.SendAsync(mail));
+        Assert.Equal(1, kol.Count("POST", "sendmessage.php"));
+    }
+
+    [Fact]
     public async Task Audit_journal_keeps_one_chain_across_writers()
     {
         var path = Path.Combine(_state.FullName, "audit.jsonl");
@@ -221,6 +244,33 @@ public sealed class ArchitectureReviewTests : IDisposable
         Assert.Equal(ArbitrageStepStatus.NotSent, Assert.Single(result.Steps).Status);
         Assert.Equal(0, ledger.CountedToday("main"));
         Assert.Empty(MallKit.Purchases(kol));
+    }
+
+    [Fact]
+    public async Task Arbitrage_rechecks_the_new_day_budget_at_the_Mall_POST()
+    {
+        var clock = new MallKit.Clock(MallKit.Now);
+        var path = Path.Combine(_state.FullName, "arbitrage.json");
+        var ledger = new ArbitrageSpendLedger(path, clock);
+        var other = new ArbitrageSpendLedger(path, clock);
+        var kol = new FakeKol().On("POST mall.php", MallKit.SearchPage(100)).On("GET api.php?what=inventory", (_, _) =>
+        {
+            Assert.Equal(100, ledger.ReservedAmount("main"));
+            clock.Value = MallKit.Now.AddDays(1);
+            Assert.True(other.TryReserve("main", 1_000, 1_000, out _, out _));
+            return FakeKol.Html("{}");
+        });
+        await using var client = TestClient.Create(kol, state: _state.FullName);
+        await using var session = await client.OpenAsync("main");
+        var settings = new ItemArbitrageSettings { ReferencePrice = 300, UnitsPerRun = 1, Budget = 1_000, MeatReserve = 0 };
+        var plan = await ItemArbitrageService.PlanAsync(session, MallKit.Clover, settings);
+        Assert.Single(plan.Steps);
+
+        var result = await new ItemArbitrageExecutor(session, ledger, "main", settings).ExecuteAsync(plan);
+
+        Assert.Equal(ArbitrageStepStatus.NotSent, Assert.Single(result.Steps).Status);
+        Assert.Empty(MallKit.Purchases(kol));
+        Assert.Equal(1_000, ledger.CountedToday("main"));
     }
 
     [Fact]

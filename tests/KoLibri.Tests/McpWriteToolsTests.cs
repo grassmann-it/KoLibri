@@ -132,6 +132,37 @@ public sealed class McpWriteToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task Confirmed_MCP_purchase_consumes_budget_when_inventory_verification_is_cancelled()
+    {
+        using var cts = new CancellationTokenSource();
+        var token = Token(budget: 100);
+        var grantId = _grants.FindByToken(token)!.Id;
+        var kol = Desktop.MallKit.Kol(100, "{}")
+            .On("POST mallstore.php", "You acquire an item: <b>11-leaf clover</b>. You spent 100 Meat.")
+            .On("GET api.php?what=inventory", (_, _) =>
+            {
+                cts.Cancel();
+                throw new OperationCanceledException(cts.Token);
+            });
+        await using var accounts = McpTest.Accounts(kol, McpTest.BothRoles(), _dir);
+        var server = new KolibriMcpServer(accounts, new KolibriMcpServerOptions { ExperimentalTools = true });
+        server.EnableWriteTools(_gate, new KolibriClientActions(accounts));
+        server.Authorizer = McpAccessPolicy.ForToken(_gate, () => McpRequestContext.Token, "Main");
+        const string args = "{\"itemId\":10881,\"itemName\":\"11-leaf clover\",\"quantity\":1,\"maxPricePerUnit\":100";
+        var preview = await CallAsync(token, "kol_mall_buy", args + "}", server: server);
+        Assert.False(preview.Error, preview.Body.GetRawText());
+        var plan = preview.Body.GetProperty("planId").GetString();
+
+        var result = await CallAsync(token, "kol_mall_buy", args + $",\"planId\":\"{plan}\"}}", cts.Token, server);
+
+        Assert.True(cts.IsCancellationRequested);
+        Assert.True(result.Error);
+        Assert.Equal(100, new UsageLedger(Path.Combine(_dir, "u.jsonl")).UsedToday(grantId, Rights.MallBuy));
+        Assert.True((await CallAsync(token, "kol_mall_buy", args + "}", server: server)).Error);
+        Assert.Single(Desktop.MallKit.Purchases(kol));
+    }
+
+    [Fact]
     public async Task Buy_checks_role_and_right_before_opening_the_account()
     {
         var mainOnly = _grants.Create("ai", ["Main"], new Dictionary<string, RightLimit>
@@ -202,8 +233,10 @@ public sealed class McpWriteToolsTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task Transfer_cancellation_waiting_for_the_action_lane_releases_both_holds()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Transfer_interrupted_in_the_action_lane_releases_both_holds(bool httpTimeout)
     {
         using var cts = new CancellationTokenSource();
         var token = Token();
@@ -219,7 +252,15 @@ public sealed class McpWriteToolsTests : IDisposable
             }
         };
         using var transport = new HeldActionLane(kol);
-        await using var accounts = new McpAccounts(TestClient.Create(transport, McpTest.BothRoles(), guard, _dir));
+        await using var accounts = new McpAccounts(new KolibriOptions
+        {
+            HttpHandler = transport,
+            AccountStore = McpTest.BothRoles(),
+            ActionGuard = guard,
+            StateDirectory = _dir,
+            DisableLimiterForTests = true,
+            RequestTimeout = TimeSpan.FromSeconds(httpTimeout ? 1 : 30)
+        });
         var server = new KolibriMcpServer(accounts, new KolibriMcpServerOptions { ExperimentalTools = true });
         server.EnableWriteTools(_gate, new KolibriClientActions(accounts));
         server.Authorizer = McpAccessPolicy.ForToken(_gate, () => McpRequestContext.Token, "Main");
@@ -229,8 +270,8 @@ public sealed class McpWriteToolsTests : IDisposable
         var plan = preview.Body.GetProperty("planId").GetString();
 
         await using var session = await accounts.OpenAsync(AccountRole.Main);
+        session.Http.Timeout = Timeout.InfiniteTimeSpan;
         var occupyingLane = session.Http.PostAsync("hold.php", null);
-        OperationCanceledException cancelled;
         try
         {
             await transport.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -239,8 +280,19 @@ public sealed class McpWriteToolsTests : IDisposable
             Assert.False(execute.IsCompleted);
             Assert.Equal(100, _ledger.UsedToday(grantId, Rights.TransferMeat));
             Assert.Equal(2, _ledger.UsedToday(grantId, Rights.TransferItems));
-            cts.CancelAfter(TimeSpan.FromMilliseconds(100));
-            cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execute.WaitAsync(TimeSpan.FromSeconds(5)));
+            if (httpTimeout)
+            {
+                var result = await execute.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(result.Error, result.Body.GetRawText());
+                Assert.False(result.Body.GetProperty("confirmed").GetBoolean());
+                Assert.False(cts.IsCancellationRequested);
+            }
+            else
+            {
+                cts.CancelAfter(TimeSpan.FromMilliseconds(100));
+                var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execute.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.False(Mailbox.MayHaveDispatched(cancelled));
+            }
         }
         finally
         {
@@ -248,7 +300,6 @@ public sealed class McpWriteToolsTests : IDisposable
             using var held = await occupyingLane;
         }
 
-        Assert.False(Mailbox.MayHaveDispatched(cancelled));
         Assert.Equal(0, kol.Count("POST", "sendmessage.php"));
         var restarted = new UsageLedger(Path.Combine(_dir, "u.jsonl"));
         Assert.Equal(0, restarted.UsedToday(grantId, Rights.TransferMeat));
