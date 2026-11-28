@@ -74,11 +74,14 @@ public sealed class SafetyAndDailyTests
     [InlineData(false, false, false)]
     [InlineData(true, true, false)]
     [InlineData(true, false, true)]
-    public async Task Meme_shop_marks_an_absent_item_only_from_a_readable_shop_table(bool table, bool incompleteRow, bool expectedDone)
+    [InlineData(true, true, false, "viral vi<wbr>deo")]
+    [InlineData(true, true, false, "viral vi&shy;deo")]
+    public async Task Meme_shop_marks_an_absent_item_only_from_a_readable_shop_table(bool table, bool incompleteRow, bool expectedDone,
+        string offered = "viral <b>video</b>")
     {
         const string hash = "0123456789abcdef";
         var rows = "<tr><td>internet point<input name=whichrow value=821></td></tr>";
-        if (incompleteRow) rows += "<tr><td>viral <b>video</b></td></tr>";
+        if (incompleteRow) rows += $"<tr><td>{offered}</td></tr>";
         var html = $"<a href='shop.php?whichshop=bacon&pwd={hash}'>Shop</a>" + (table ? $"<table>{rows}</table>" : "");
         var kol = new FakeKol().On("GET api.php?what=inventory", """{"8763":20}""").On("GET shop.php", html);
         await using var client = TestClient.Create(kol);

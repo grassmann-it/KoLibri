@@ -61,6 +61,9 @@ public sealed class MemeShopPage
     internal bool ConfirmsUnavailable(string itemName)
         => ShopText is { } text && !text.Contains(itemName, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Word-break hints inside a name (&lt;wbr&gt;, soft hyphen, zero-width space) join the word, they do not split it.</summary>
+    private static readonly Regex WordBreaks = new(@"<wbr\s*/?>|&shy;|&#173;|&#x200b;|&#8203;", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public static MemeShopPage Parse(string html)
     {
         ArgumentNullException.ThrowIfNull(html);
@@ -99,7 +102,8 @@ public sealed class MemeShopPage
             Bacon = bacon,
             Pwd = pwd.Success ? pwd.Groups["h"].Value : null,
             ShopText = hasShopTable
-                ? Regex.Replace(System.Net.WebUtility.HtmlDecode(Regex.Replace(html, "<[^>]+>", " ")), @"\s+", " ")
+                ? Regex.Replace(System.Net.WebUtility.HtmlDecode(Regex.Replace(WordBreaks.Replace(html, ""), "<[^>]+>", " "))
+                    .Replace("\u00AD", "").Replace("\u200B", ""), @"\s+", " ")
                 : null
         };
     }
