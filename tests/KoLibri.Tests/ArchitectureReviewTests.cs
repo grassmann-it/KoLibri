@@ -43,6 +43,35 @@ public sealed class ArchitectureReviewTests : IDisposable
     }
 
     [Fact]
+    public async Task Cancelled_inventory_verification_counts_a_confirmed_purchase_against_the_budget()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var path = Path.Combine(_state.FullName, "usage.json");
+        using var audit = new AuditJournal(Path.Combine(_state.FullName, "audit.jsonl"));
+        var guard = new CompositeGuard(new BudgetGuard([new Budget(Main, 100, null)], new UsageLedger(path)), audit);
+        var kol = MallKit.Kol(100, "{}")
+            .On("POST mallstore.php", "You acquire an item: <b>11-leaf clover</b>. You spent 100 Meat.")
+            .On("GET api.php?what=inventory", (_, _) =>
+            {
+                cancellation.Cancel();
+                throw new OperationCanceledException(cancellation.Token);
+            });
+        await using var client = TestClient.Create(kol, guard: guard, state: _state.FullName);
+        await using var session = await client.OpenAsync("main");
+        var quote = await session.Mall.QuoteAsync(new PurchaseOrder(MallKit.Clover, 1, 100));
+
+        var result = await session.Mall.BuyAsync(quote, cancellation.Token);
+
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.Equal(PurchaseStatus.Unclear, result.Status);
+        Assert.Equal(100, result.MeatSpent);
+        Assert.Equal(100, new UsageLedger(path).MeatSpentToday(Main));
+        Assert.Equal("MallBuy:completed", audit.Read()[^1].Kind);
+        await Assert.ThrowsAsync<ActionDeniedException>(() => session.Mall.BuyAsync(quote));
+        Assert.Single(MallKit.Purchases(kol));
+    }
+
+    [Fact]
     public async Task Audit_journal_keeps_one_chain_across_writers()
     {
         var path = Path.Combine(_state.FullName, "audit.jsonl");
@@ -290,6 +319,48 @@ public sealed class ArchitectureReviewTests : IDisposable
         await Assert.ThrowsAsync<JsonException>(() => second.DeleteAsync(Main, default));
         await Assert.ThrowsAsync<JsonException>(() => first.SaveAsync(main, default));
         Assert.Equal("{broken", File.ReadAllText(labels));
+    }
+
+    [Fact]
+    public async Task Reconnect_keeps_labels_and_tags_changed_while_login_is_in_flight()
+    {
+        var store = new RoleAccountStore(_state.FullName);
+        await store.SaveAsync(Record("main", "Before") with { CookieHeader = "PHPSESSID=old", Password = "offline" }, default);
+        var kol = new FakeKol()
+            .On("GET login.php", "<html><body>login <input name=loginname></body></html>")
+            .On("POST login.php", (_, _) =>
+            {
+                var response = FakeKol.Redirect("main.php");
+                response.Headers.Add("Set-Cookie", "PHPSESSID=renewed; path=/");
+                return response;
+            });
+        using var transport = new HeldActionLane(kol, "/login.php");
+        await using var client = KolibriClient.Create(new KolibriOptions
+        {
+            HttpHandler = transport,
+            StateDirectory = _state.FullName,
+            UserAgent = "KoLibriTest/5.0",
+            DisableLimiterForTests = true
+        });
+        await using var session = await client.OpenAsync("main");
+        var reconnect = session.ReconnectAsync();
+        try
+        {
+            await transport.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await new RoleAccountStore(_state.FullName).SetLabelAsync(Main, "After", ["updated"], default);
+        }
+        finally
+        {
+            transport.Release.TrySetResult();
+            await reconnect;
+        }
+
+        var renewed = Assert.Single(await store.LoadAsync(default));
+        Assert.Equal(("PHPSESSID=renewed", "KoLibriTest/5.0"), (renewed.CookieHeader, renewed.UserAgent));
+        Assert.Equal("After", renewed.Account.Label);
+        Assert.Equal(["updated"], renewed.Account.Tags);
+        Assert.Equal("After", session.Account.Label);
+        Assert.Equal(["updated"], session.Account.Tags);
     }
 
     [Fact]

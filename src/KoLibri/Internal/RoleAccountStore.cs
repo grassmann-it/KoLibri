@@ -59,23 +59,25 @@ internal sealed class RoleAccountStore : IAccountStore
         foreach (var profile in profiles.OrderBy(profile => profile.Role))
         {
             var credentials = (await manager.GetSessionAsync(profile.Role, includeExpired: true, cancellationToken).ConfigureAwait(false))?.Credentials;
-            var id = IdOf(profile.Role);
-            labels.TryGetValue(id, out var label);
-            var account = new Account(
-                new AccountId(id),
-                profile.DisplayName,
-                int.TryParse(profile.PlayerId, out var playerId) ? playerId : null,
-                label?.Label,
-                label?.Tags ?? new[] { id });
-            var userAgent = credentials?.UserAgent;
-            if (string.IsNullOrWhiteSpace(userAgent) && !string.IsNullOrWhiteSpace(credentials?.CookieHeader))
-                userAgent = CoreBasis.KoLUserAgent.LegacyValue;
-            result.Add(new AccountRecord(account, credentials?.CookieHeader, credentials?.Password, credentials?.ExpiresAt)
-            {
-                UserAgent = userAgent
-            });
+            result.Add(ToRecord(profile, credentials, labels));
         }
         return result;
+    }
+
+    private static AccountRecord ToRecord(CoreBasis.AccountProfile profile, CoreBasis.AccountCredentials? credentials,
+        Dictionary<string, LabelEntry> labels)
+    {
+        var id = IdOf(profile.Role);
+        labels.TryGetValue(id, out var label);
+        var account = new Account(new AccountId(id), profile.DisplayName,
+            int.TryParse(profile.PlayerId, out var playerId) ? playerId : null, label?.Label, label?.Tags ?? new[] { id });
+        var userAgent = credentials?.UserAgent;
+        if (string.IsNullOrWhiteSpace(userAgent) && !string.IsNullOrWhiteSpace(credentials?.CookieHeader))
+            userAgent = CoreBasis.KoLUserAgent.LegacyValue;
+        return new AccountRecord(account, credentials?.CookieHeader, credentials?.Password, credentials?.ExpiresAt)
+        {
+            UserAgent = userAgent
+        };
     }
 
     public Task SaveAsync(AccountRecord record, CancellationToken cancellationToken)
@@ -129,6 +131,28 @@ internal sealed class RoleAccountStore : IAccountStore
             }, cancellationToken).ConfigureAwait(false);
         }
         WriteLabel(labels, IdOf(role), record.Account.Label, record.Account.Tags);
+    }
+
+    internal async Task<AccountRecord> SaveReconnectAsync(Account account, string? cookieHeader, string userAgent,
+        DateTimeOffset? expiresAt, CancellationToken cancellationToken)
+    {
+        var role = RoleOf(account.Id);
+        using var fileLock = await LockAsync(cancellationToken).ConfigureAwait(false);
+        var labels = ReadLabels();
+        var manager = CreateManager();
+        var current = await manager.GetSessionAsync(role, includeExpired: true, cancellationToken).ConfigureAwait(false);
+        if (current is null || !KolibriClient.SameReconnectPlayer(account, ToRecord(current.Profile, current.Credentials, labels).Account))
+            throw new SessionExpiredException(account.Id);
+        var credentials = current.Credentials with
+        {
+            CookieHeader = cookieHeader,
+            AccessToken = (current.Credentials.CookieHeader == cookieHeader ? current.Credentials.AccessToken : null)
+                ?? SessionToken(cookieHeader),
+            UserAgent = userAgent,
+            ExpiresAt = expiresAt
+        };
+        await manager.SetCredentialsAsync(role, credentials, cancellationToken).ConfigureAwait(false);
+        return ToRecord(current.Profile, credentials, labels);
     }
 
     internal async Task<Account> SetLabelAsync(AccountId id, string? label, IReadOnlyList<string>? tags, CancellationToken cancellationToken)

@@ -50,9 +50,9 @@ internal sealed class GrantStore
             CreatedAt = now,
             ExpiresAt = now + lifetime,
         };
+        using var fileLock = Json.Lock(_path);
         lock (_gate)
         {
-            using var fileLock = Json.Lock(_path);
             var all = Load();
             all.Add(grant);
             Save(all);
@@ -80,11 +80,12 @@ internal sealed class GrantStore
         lock (_gate) return Load();
     }
 
-    public bool Revoke(string id)
+    public bool Revoke(string id, CancellationToken cancellationToken = default)
     {
+        using var fileLock = Json.Lock(_path, cancellationToken);
         lock (_gate)
         {
-            using var fileLock = Json.Lock(_path);
+            cancellationToken.ThrowIfCancellationRequested();
             var all = Load();
             var index = all.FindIndex(g => g.Id == id && g.RevokedAt is null);
             if (index < 0) return false;

@@ -272,6 +272,12 @@ namespace KoLibri
                     refused = true;
                     break;
                 }
+                catch (Exception exception) when (bought > 0)
+                {
+                    unclear = true;
+                    lines.Add(new PurchaseLine(planned.StoreId, current.UnitPrice, quantity, 0, exception.Message));
+                    break;
+                }
                 if (result.Unverified)
                 {
                     unclear = true;
@@ -297,7 +303,8 @@ namespace KoLibri
                 if (delta > 0)
                     _session.RaiseItems(new[] { new InventoryItem(order.Item, fresh.Name, delta) }, ItemSource.Mall);
             }
-            catch (KolibriException)
+            // A receipt still counts if verification fails or is cancelled.
+            catch (Exception exception) when (exception is KolibriException || bought > 0 || unclear)
             {
                 unclear |= bought > 0;
             }
@@ -309,7 +316,7 @@ namespace KoLibri
                 unclear |= meatDelta > spent;
                 spent = Math.Max(spent, meatDelta);
             }
-            catch (KolibriException)
+            catch (Exception exception) when (exception is KolibriException || bought > 0 || unclear)
             {
                 unclear |= bought > 0;
             }

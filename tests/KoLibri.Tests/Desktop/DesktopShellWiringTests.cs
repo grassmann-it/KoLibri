@@ -5,6 +5,7 @@ using Avalonia.Interactivity;
 using Avalonia.Threading;
 using KoLibri.Desktop.ContextMenus;
 using KoLibri.Desktop;
+using KoLibri.Safety.Access;
 using Xunit;
 
 namespace KoLibri.Tests.Desktop;
@@ -185,6 +186,51 @@ public sealed class DesktopShellWiringTests
     }
 
     private sealed record MenuRow(string Name);
+
+    [X11Fact]
+    public async Task RevokeGrantClickCanCancelAndReportsALockTimeout()
+    {
+        await RunOnAvaloniaAsync(async () =>
+        {
+            var root = Directory.CreateTempSubdirectory("kolibri-grant-click-");
+            try
+            {
+                var path = Path.Combine(root.FullName, "grants.json");
+                var store = new GrantStore(path);
+                var grant = store.Create("Offline agent", ["main"], new Dictionary<string, RightLimit>(), TimeSpan.FromHours(1)).Grant;
+                await using var accounts = DesktopKit.Accounts(new FakeKol());
+                var window = new MainWindow(null, root.FullName, accounts, new DesktopSettingsStore(Path.Combine(root.FullName, "settings.json")));
+                window.LoadAgents(store, new UsageLedger(Path.Combine(root.FullName, "usage.jsonl")));
+                var list = window.FindControl<StackPanel>("AgentsList")!;
+                var card = Assert.IsType<Border>(Assert.Single(list.Children));
+                var revoke = Assert.Single(Assert.IsType<Grid>(card.Child).Children.OfType<Button>());
+                var cancel = window.FindControl<Button>("CancelRefreshButton")!;
+                var status = window.FindControl<TextBlock>("StatusText")!;
+
+                using (new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    revoke.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    await Task.Delay(100);
+                    Assert.True(cancel.IsVisible);
+                    cancel.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    await UntilAsync(() => status.Text == "Revoking agent grant cancelled.");
+                    Assert.Null(store.Get(grant.Id)?.RevokedAt);
+
+                    revoke.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    await UntilAsync(() => status.Text?.StartsWith("Revoking agent grant failed:", StringComparison.Ordinal) == true);
+                    Assert.Contains("grants.json.lock", status.Text);
+                    Assert.True(window.FindControl<Border>("StatusBar")!.IsVisible);
+                    Assert.Null(store.Get(grant.Id)?.RevokedAt);
+                }
+
+                revoke.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await UntilAsync(() => !cancel.IsVisible);
+                Assert.NotNull(store.Get(grant.Id)?.RevokedAt);
+                window.Close();
+            }
+            finally { root.Delete(recursive: true); }
+        });
+    }
 
     /// <summary>One run (Avalonia can be set up once per process): row addressing, keyboard, shared handler.</summary>
     [X11Fact]

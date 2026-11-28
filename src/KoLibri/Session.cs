@@ -195,13 +195,13 @@ namespace KoLibri
 
                 var login = await Client.LoginCoreAsync(stored.Account.PlayerName, password, cancellationToken).ConfigureAwait(false);
                 var userAgent = Client.LoginUserAgent;
-                var renewed = stored with { CookieHeader = login.CookieHeader, ExpiresAt = login.ExpiresAt, Password = password, UserAgent = userAgent };
-                var (http, read, mall) = BuildClients(renewed.Account.Id, renewed.CookieHeader ?? string.Empty, userAgent);
+                var (http, read, mall) = BuildClients(stored.Account.Id, login.CookieHeader ?? string.Empty, userAgent);
                 HttpClient previous;
                 try
                 {
                     ThrowIfDisposed();
-                    await Client.SaveLoginAsync(renewed, cancellationToken).ConfigureAwait(false);
+                    var renewed = await Client.SaveReconnectAsync(stored.Account, login.CookieHeader, login.ExpiresAt, cancellationToken)
+                        .ConfigureAwait(false);
                     lock (_gate)
                     {
                         ThrowIfDisposed();

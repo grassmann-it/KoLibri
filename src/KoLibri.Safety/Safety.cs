@@ -683,14 +683,20 @@ namespace KoLibri.Safety
         }
 
         /// <summary>Exclusive lock file, so several processes do not write at the same time.</summary>
-        public static FileStream Lock(string path)
+        public static FileStream Lock(string path, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var deadline = DateTime.UtcNow.AddSeconds(10);
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try { return new FileStream(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-                catch (IOException) when (DateTime.UtcNow < deadline) { Thread.Sleep(25); }
+                catch (IOException) when (DateTime.UtcNow < deadline)
+                {
+                    if (cancellationToken.CanBeCanceled) cancellationToken.WaitHandle.WaitOne(25);
+                    else Thread.Sleep(25);
+                }
             }
         }
     }

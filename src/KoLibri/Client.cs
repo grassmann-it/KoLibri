@@ -211,6 +211,24 @@ namespace KoLibri
                 : Store.SaveAsync(record with { UserAgent = LoginUserAgent }, cancellationToken);
         }
 
+        internal async Task<AccountRecord> SaveReconnectAsync(Account account, string? cookieHeader, DateTimeOffset? expiresAt,
+            CancellationToken cancellationToken)
+        {
+            ThrowIfDisposed();
+            if (Store is RoleAccountStore roles)
+                return await roles.SaveReconnectAsync(account, cookieHeader, LoginUserAgent, expiresAt, cancellationToken).ConfigureAwait(false);
+
+            var current = await FindRecordAsync(account.Id.Value, byIdOnly: true, cancellationToken).ConfigureAwait(false);
+            if (current is null || !SameReconnectPlayer(account, current.Account))
+                throw new SessionExpiredException(account.Id);
+            var renewed = current with { CookieHeader = cookieHeader, UserAgent = LoginUserAgent, ExpiresAt = expiresAt };
+            await Store.SaveAsync(renewed, cancellationToken).ConfigureAwait(false);
+            return renewed;
+        }
+
+        internal static bool SameReconnectPlayer(Account stored, Account current)
+            => current.PlayerId is { } known ? SamePlayer(stored, (known, current.PlayerName)) : SameName(stored, current.PlayerName);
+
         private async Task<KolibriSession> TrackAsync(KolibriSession session)
         {
             lock (_gate)
