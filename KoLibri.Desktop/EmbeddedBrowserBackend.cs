@@ -36,12 +36,7 @@ public static class EmbeddedBrowserBackend
         var backend = BackendName(OperatingSystem.IsLinux());
         if (OperatingSystem.IsLinux())
         {
-            // GTK starts on its own thread; the UI thread never waits for it here.
-            _ = Task.Run(() =>
-            {
-                var ok = GtkHost.EnsureStarted(out var error);
-                Publish(Describe(backend, ok, ok ? $"{GtkHost.Library}, X11" : error));
-            });
+            Publish($"Embedded browser: {backend}, starts when the Browser tab needs it.");
             return builder;
         }
         try
@@ -57,6 +52,9 @@ public static class EmbeddedBrowserBackend
     }
 
     public static IEmbeddedBrowser Create() => OperatingSystem.IsLinux() ? new WebKitGtkView() : new WebViewAvaloniaBrowser();
+
+    internal static void ReportGtkStartup(bool ok, string? error) =>
+        Publish(Describe(BackendName(true), ok, ok ? $"{GtkHost.Library}, X11" : error));
 
     private static void Publish(string line)
     {

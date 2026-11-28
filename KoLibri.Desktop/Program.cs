@@ -8,14 +8,14 @@ internal static class Program
     public static int Main(string[] args)
     {
         ShutdownGuard.Install();
-        try
+        return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args, lifetime =>
         {
-            return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
-        }
-        finally
-        {
-            ShutdownGuard.MarkDispatcherStopped();
-        }
+            lifetime.Exit += (_, _) =>
+            {
+                ShutdownGuard.MarkDispatcherStopped();
+                if (OperatingSystem.IsLinux()) GtkHost.Stop();
+            };
+        });
     }
 
     public static AppBuilder BuildAvaloniaApp()
@@ -62,5 +62,5 @@ internal static class ShutdownGuard
            && exception is OperationCanceledException
            && exception.StackTrace is { } trace
            && trace.Contains("Tmds.DBus", StringComparison.Ordinal)
-           && trace.Contains("Avalonia.Threading.Dispatcher", StringComparison.Ordinal);
+           && trace.Contains("Avalonia.Threading.Dispatcher.Send(", StringComparison.Ordinal);
 }

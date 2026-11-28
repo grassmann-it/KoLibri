@@ -39,13 +39,16 @@ public sealed record LocationPickerEntry(
     public string AccessibleName => Location is { } l
         ? l.Snarfblat > 0 ? $"{l.DisplayName} · {l.Snarfblat}" : l.DisplayName
         : $"{Label} ({Count})";
+    public string? AccessibleHelp => IsHeader && Section is not LocationPickerViewModel.FavoritesSection and not LocationPickerViewModel.RecentSection
+        ? (IsExpanded ? "Expanded" : "Collapsed")
+        : IsLocation ? Tip ?? StarTip : null;
 }
 
 /// <summary>
 /// The searchable location picker of the Adventure tab, used by "Adventure once" and the auto-combat batch
 /// ("Run turns"). It is a two-level list: Favorites and Recently used on top, then every zone of the
 /// KoLmafia catalog with its locations. Typing filters incrementally (each word a case-insensitive part of
-/// the name, the zone, or the snarfblat), arrow keys move between locations, Enter chooses.
+/// the name, the zone, or the snarfblat), arrow keys move between rows, Enter opens a zone or chooses a location.
 /// The picker never sends a request: access is shown only when it is already known (<see cref="SetAccess"/>).
 /// </summary>
 public sealed class LocationPickerViewModel : DesktopViewModel
@@ -114,13 +117,12 @@ public sealed class LocationPickerViewModel : DesktopViewModel
 
     public bool IsSearching => !string.IsNullOrWhiteSpace(_searchText);
 
-    /// <summary>The highlighted row; only location rows can be selected.</summary>
+    /// <summary>The highlighted zone or location.</summary>
     public LocationPickerEntry? Selected
     {
         get => _selected;
         set
         {
-            if (value is { IsHeader: true }) return;
             if (!SetProperty(ref _selected, value)) return;
             OnPropertyChanged(nameof(SelectedLocation));
         }
@@ -188,26 +190,28 @@ public sealed class LocationPickerViewModel : DesktopViewModel
     }
 
     /// <summary>Opens or closes a zone. While searching every matching zone stays open.</summary>
-    public void ToggleZone(string section)
+    public bool ToggleZone(string section, bool? expand = null)
     {
-        if (section is FavoritesSection or RecentSection || IsSearching) return;
-        if (!_collapsed.Remove(section)) _collapsed.Add(section);
+        if (section is FavoritesSection or RecentSection || IsSearching) return false;
+        var expanded = IsZoneExpanded(section);
+        if (expand == expanded) return false;
+        if (expanded) _collapsed.Add(section);
+        else _collapsed.Remove(section);
         Rebuild();
+        return true;
     }
 
     public bool IsZoneExpanded(string zone) => IsSearching || !_collapsed.Contains(zone);
 
-    /// <summary>Moves the highlight to the next (+1) or previous (−1) location row, skipping headers.</summary>
+    /// <summary>Moves the highlight between visible rows, including zone headers.</summary>
     public void Move(int delta)
     {
-        if (delta == 0) return;
-        var rows = Entries.Where(e => e.IsLocation).ToList();
-        if (rows.Count == 0) return;
-        var at = _selected is null ? -1 : rows.IndexOf(_selected);
+        if (delta == 0 || Entries.Count == 0) return;
+        var at = _selected is null ? -1 : Entries.IndexOf(_selected);
         var next = at < 0
-            ? (delta > 0 ? 0 : rows.Count - 1)
-            : Math.Clamp(at + Math.Sign(delta), 0, rows.Count - 1);
-        Selected = rows[next];
+            ? (delta > 0 ? 0 : Entries.Count - 1)
+            : Math.Clamp(at + Math.Sign(delta), 0, Entries.Count - 1);
+        Selected = Entries[next];
     }
 
     /// <summary>Chooses the highlighted location: raises <see cref="LocationChosen"/>; null when nothing is highlighted.</summary>
@@ -302,11 +306,14 @@ public sealed class LocationPickerViewModel : DesktopViewModel
         Entries.Clear();
         foreach (var entry in entries) Entries.Add(entry);
 
-        // Keep the highlight on the same location in the same section (records are rebuilt).
+        // Restore the highlight against the rebuilt rows.
         _selected = null;
         if (previous?.Location is { } loc)
             _selected = entries.FirstOrDefault(e => e.IsLocation && e.Section == previous.Section && e.Location!.LocationId == loc.LocationId)
-                        ?? entries.FirstOrDefault(e => e.IsLocation && e.Location!.LocationId == loc.LocationId);
+                        ?? entries.FirstOrDefault(e => e.IsLocation && e.Location!.LocationId == loc.LocationId)
+                        ?? entries.FirstOrDefault(e => e.IsHeader && e.Section == ZoneOf(loc));
+        else if (previous is { IsHeader: true })
+            _selected = entries.FirstOrDefault(e => e.IsHeader && e.Section == previous.Section);
         OnPropertyChanged(nameof(Selected));
         OnPropertyChanged(nameof(SelectedLocation));
         OnPropertyChanged(nameof(IsSearching));

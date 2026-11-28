@@ -172,7 +172,7 @@ public sealed class DailyStepBoardTests : IDisposable
         var model = new DailyBriefingViewModel(AccountRole.Main, provider);
         await model.LoadAsync();
         Assert.True(model.SessionStale);
-        Assert.Contains("expired", model.SessionBannerText);
+        Assert.Contains("abgelaufen", model.SessionBannerText);
         Assert.Empty(model.Steps);
         Assert.Empty(kol.Requests);
         Assert.Equal("old=1", store.Records["main"].CookieHeader);

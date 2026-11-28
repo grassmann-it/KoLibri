@@ -100,6 +100,48 @@ public sealed class MallBuyQueueTests
     }
 
     [Fact]
+    public async Task Closing_with_queued_buys_settles_the_reservations_without_sending_them()
+    {
+        var (queue, ledger, _) = Make();
+        using var cleanup = queue;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var engine = new BlockingBaselineEngine(entered);
+        var sending = queue.Enqueue(Order(), engine, Options);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = queue.Enqueue(Order(), engine, Options);
+        Assert.Equal(200, ledger.CountedToday("Mallbot"));
+
+        queue.Dispose();
+
+        Assert.Equal(MallBuyState.NotSent, sending.State);
+        Assert.Equal(MallBuyState.NotSent, queued.State);
+        Assert.Equal(0, ledger.CountedToday("Mallbot"));
+        Assert.Equal(0, engine.Sends);
+    }
+
+    private sealed class BlockingBaselineEngine(TaskCompletionSource entered) : IMallBuyEngine
+    {
+        public int Sends { get; private set; }
+
+        public async Task<MallAccountReading> ReadAccountAsync(CancellationToken cancellationToken)
+        {
+            entered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("The baseline should be cancelled.");
+        }
+
+        public Task<DesktopMallPurchaseResult> SendAsync(MallBuyOrder order,
+            Func<CancellationToken, ValueTask<GuardDecision>> beforeEachSend, CancellationToken cancellationToken)
+            => SendAsync(order, cancellationToken);
+
+        public Task<DesktopMallPurchaseResult> SendAsync(MallBuyOrder order, CancellationToken cancellationToken)
+        {
+            Sends++;
+            return Task.FromResult(new DesktopMallPurchaseResult { Status = DesktopMallPurchaseStatus.NotSent, Message = "Unexpected send." });
+        }
+    }
+
+    [Fact]
     public async Task A_failed_ledger_finish_keeps_the_handle_and_dispose_retries_without_sending()
     {
         var dir = Directory.CreateTempSubdirectory("kolibri-mall-");

@@ -26,6 +26,7 @@ public partial class MainWindow
         {
             _encounterBrowser.Initialise(catalogDir, tokenDirectory);
             _encounterBrowser.SelectAccount(_selectedRole);
+            _encounterBrowser.OperationChanged += UpdateEncounterActions;
         }
         catch (Exception exception)
         {
@@ -44,11 +45,8 @@ public partial class MainWindow
             _locationPicker.PropertyChanged += (_, e) =>
             {
                 if (e.PropertyName != nameof(LocationPickerViewModel.SelectedLocation)) return;
-                if (_locationPicker.SelectedLocation is { } row && !ReferenceEquals(catalogBrowser.SelectedLocation, row))
-                {
-                    catalogBrowser.SelectedLocation = row;
-                    RefreshEncounterStepLog();
-                }
+                catalogBrowser.SelectedLocation = _locationPicker.SelectedLocation;
+                UpdateEncounterActions();
             };
             _adventuresView?.AttachLocationPicker(_locationPicker);
             if (_adventuresView is not null)
@@ -122,6 +120,9 @@ public partial class MainWindow
                 RefreshEncounterStepLog();
             };
 
+        if (_encounterActionsGrid is not null)
+            _encounterActionsGrid.SelectionChanged += (_, _) => UpdateEncounterActions();
+        UpdateEncounterActions();
         WireDecisionPanel();
         if (_adventuresView is not null)
         {
@@ -156,7 +157,12 @@ public partial class MainWindow
     private async Task StartLocationAsync(EncounterBrowserLocationRow row, int turns)
     {
         if (_encounterBrowser is null) { UpdateEncounterStatus("The adventure catalog is not loaded."); return; }
-        if (_encounterBrowser.Session is { } session) session.AccessObserved = ObserveLocationAccess;
+        if (_encounterBrowser.IsOperating || _encounterBrowser.Session is not { IsSessionActive: false } session)
+        {
+            UpdateEncounterStatus("Resolve the current adventure before starting another one.");
+            return;
+        }
+        session.AccessObserved = ObserveLocationAccess;
         if (turns <= 1)
         {
             _locationPicker?.MarkUsed(row.LocationId);
@@ -164,6 +170,7 @@ public partial class MainWindow
             await _encounterBrowser.StartAdventureAsync(row);
             return;
         }
+        await LoadCombatCatalogAsync(CancellationToken.None);
         if (ReadAdventureJob() is not { } job) return;
         _locationPicker?.MarkUsed(row.LocationId);
         _encounterBrowser.ApplyApprovalToken(Guid.NewGuid().ToString("N"));
@@ -271,13 +278,37 @@ public partial class MainWindow
     private void UpdateEncounterStatus(string message)
     {
         SyncDecisionPanel();
-        if (_encounterStatusText is null) return;
-        _encounterStatusText.Text = $"{DateTime.Now:HH:mm:ss} · {message}";
+        if (_encounterStatusText is not null)
+            _encounterStatusText.Text = $"{DateTime.Now:HH:mm:ss} · {message}";
+        SetStatus(message);
         _log.Adventure(message);
+    }
+
+    private void UpdateEncounterActions()
+    {
+        var pane = _encounterBrowser;
+        var session = pane?.Session;
+        var idle = pane is { IsOperating: false };
+        var canStart = idle && session is { IsSessionActive: false } && _locationPicker?.SelectedLocation is { Snarfblat: > 0 };
+        var canFight = idle && session?.CanFight == true;
+        SetEnabled("EncounterBatchStart", canStart);
+        SetEnabled("EncounterStartButton", canStart);
+        SetEnabled("EncounterBatchContinue", idle && session?.CanContinue == true);
+        SetEnabled("EncounterSubmitButton", idle && session?.CanSubmit == true && _encounterActionsGrid?.SelectedItem is EncounterBrowserActionRow);
+        SetEnabled("EncounterRecheckButton", idle && session?.CanRecheck == true);
+        SetEnabled("EncounterFightButton", canFight);
+        SetEnabled("CombatRunButton", canFight);
+        SetEnabled("EncounterEndButton", pane?.IsOperating == true || session is { IsSessionActive: true } or { HasRemainingTurns: true });
+
+        void SetEnabled(string name, bool enabled)
+        {
+            if (this.FindControl<Button>(name) is { } button) button.IsEnabled = enabled;
+        }
     }
 
     private void RefreshEncounterStepLog()
     {
+        UpdateEncounterActions();
         if (_encounterStepLogText is null || _encounterBrowser?.Session is not { } session) return;
         foreach (var entry in session.StepLog.OrderBy(entry => entry.At))
         {

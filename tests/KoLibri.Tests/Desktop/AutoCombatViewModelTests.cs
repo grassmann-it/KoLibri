@@ -94,6 +94,46 @@ public sealed class AutoCombatViewModelTests
     }
 
     [Fact]
+    public async Task Save_restores_combat_limits_order_and_farm_settings()
+    {
+        var directory = Directory.CreateTempSubdirectory("kolibri-combat-settings-");
+        try
+        {
+            var store = new DesktopSettingsStore(Path.Combine(directory.FullName, "settings.json"));
+            var combat = Build();
+            await combat.LoadAsync();
+            combat.SelectedTarget = combat.Targets.Last(target => target.Id == "0");
+            Assert.Contains(combat.SelectedTarget, combat.FindTargets(" " + combat.SelectedTarget.Name.ToUpperInvariant() + " "));
+            Assert.Empty(combat.FindTargets("a name that is absent"));
+            combat.SelectedSkill = combat.Skills[1];
+            combat.SelectedSkill = combat.Skills[0];
+            combat.SelectedItem = combat.Items[0];
+            combat.RemoveItem(combat.Items[0]);
+            combat.HealBelowHpPercent = 55;
+            combat.StopOnTurtle = true;
+            var editor = new SettingsViewModel(store) { ReadCombatSettings = previous => combat.SaveSettings(previous, catalogLoaded: true) };
+            editor.HpStopPercent = 45;
+            editor.MaxCombatRounds = 12;
+            editor.Save.Execute(null);
+
+            var saved = store.Load();
+            var restored = Build();
+            await restored.LoadAsync();
+            restored.RestoreSelection(saved.Combat);
+            restored.RestoreFarmSettings(saved.Combat);
+            Assert.Equal(45, saved.Get("hpStopPercent"));
+            Assert.Equal(12, saved.Get("maxCombatRounds"));
+            Assert.Equal(combat.SelectedTarget, restored.SelectedTarget);
+            Assert.Equal(combat.SelectedSkills.ToArray(), restored.SelectedSkills.ToArray());
+            Assert.Empty(restored.SelectedItems);
+            Assert.Equal(55, restored.HealBelowHpPercent);
+            Assert.True(restored.StopOnTurtle);
+            Assert.True(restored.UseChoiceDefaults);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void The_plan_uses_each_skill_and_item_once_in_order_then_attacks()
     {
         var viewModel = Build();

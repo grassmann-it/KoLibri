@@ -44,6 +44,9 @@ public sealed class MallPurchaseDialog : Window
 
         var info = new StackPanel { Spacing = 2 };
         info.Children.Add(_total);
+        info.Children.Add(new TextBlock { Text = $"{offer.StockText} · daily limit: {offer.LimitText}", Opacity = 0.7 });
+        if (context.MaxMeatPerPurchase < long.MaxValue)
+            info.Children.Add(new TextBlock { Text = string.Create(c, $"Limit per purchase: {context.MaxMeatPerPurchase:N0} Meat"), Opacity = 0.7 });
         if (context.RemainingDailyBudget >= 0)
             info.Children.Add(new TextBlock { Text = string.Create(c, $"Budget left today: {context.RemainingDailyBudget:N0} Meat"), Opacity = 0.7 });
 
@@ -63,12 +66,15 @@ public sealed class MallPurchaseDialog : Window
 
     private void Refresh()
     {
-        var total = _context.Offer.UnitPrice * Quantity;
+        var total = (decimal)_context.Offer.UnitPrice * Quantity;
         _total.Text = string.Create(CultureInfo.InvariantCulture, $"Total {total:N0} Meat");
-        // Advisory only: the budget ledger decides when Buy is pressed.
-        var over = _context.RemainingDailyBudget >= 0 && total > _context.RemainingDailyBudget;
-        _problems.Text = over ? "This is above today's remaining budget; it will be refused." : string.Empty;
-        _buy.IsEnabled = !over;
+        var problem = _context.QuantityProblem(Quantity);
+        _problems.Text = problem;
+        _problems.IsVisible = problem is not null;
+        _buy.IsEnabled = problem is null;
+        ToolTip.SetShowOnDisabled(_buy, true);
+        ToolTip.SetTip(_buy, problem);
+        Avalonia.Automation.AutomationProperties.SetHelpText(_buy, problem);
     }
 }
 

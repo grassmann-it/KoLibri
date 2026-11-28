@@ -25,7 +25,7 @@ var thread = new Thread(() =>
 {
     try
     {
-        AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
+        EmbeddedBrowserBackend.Initialize(AppBuilder.Configure<App>().UsePlatformDetect()).SetupWithoutStarting();
         using var stop = new CancellationTokenSource();
         Dispatcher.UIThread.Post(async () =>
         {
@@ -51,12 +51,14 @@ async Task RunAsync()
         {
             var theme = dark ? "dark" : "light";
             var settings = new DesktopSettingsStore(Path.Combine(tmp.FullName, $"s-{w}-{theme}.json"));
-            // No stored account and a handler that refuses everything: the window can never reach KoL.
+            // No stored account and an offline-only handler: the window can never reach KoL.
+            var store = new InMemoryAccountStore();
+            var offline = new NoNetwork();
             var accounts = new DesktopAccounts(new KolibriOptions
             {
-                AccountStore = new InMemoryAccountStore(),
+                AccountStore = store,
                 StateDirectory = tmp.FullName,
-                HttpHandler = new NoNetwork(),
+                HttpHandler = offline,
                 AutoReconnect = () => false
             });
             var window = new MainWindow(null, tmp.FullName, accounts, settings)
@@ -70,8 +72,10 @@ async Task RunAsync()
 
             SeedFixtures(window);
             if (set("settings-signin")) Shot(window, P("settings-signin"));
-            await Section(window, "NavAdventure"); Shot(window, P("adventures"));
-            if (set("picker") && Priv<LocationPickerViewModel?>(window, "_locationPicker") is { } picker)
+            if (set("adventures") || set("adventures-choice") || set("picker-empty") || set("picker-skel") || set("picker-favorites"))
+                await Section(window, "NavAdventure");
+            Shot(window, P("adventures"));
+            if ((set("picker-empty") || set("picker-skel") || set("picker-favorites")) && Priv<LocationPickerViewModel?>(window, "_locationPicker") is { } picker)
             {
                 // Location picker: closed zones, the search "skel", then favorites and recently used on top.
                 var search = window.FindControl<TextBox>("EncounterFilterBox")!;
@@ -86,7 +90,7 @@ async Task RunAsync()
                 picker.SetAccess(264, false, "The Cyrpt is not open yet.");
                 await Pump(400); Shot(window, P("picker-favorites"));
             }
-            if (w == 1280 && !dark)
+            if (w == 1280 && !dark && set("adventures-choice"))
             {
                 window.ShowDecisionForQa(new NeedsDecisionInfo
                 {
@@ -97,53 +101,87 @@ async Task RunAsync()
                 });
                 await Pump(400); Shot(window, P("adventures-choice"));
             }
-            await Section(window, "NavInventory"); SeedFixtures(window); await Pump(500); Shot(window, P("inventory-items"));
-            foreach (var v in new[] { "Gear", "Skills" })
+            if (set("inventory-items") || set("inventory-gear") || set("inventory-skills") || set("charpane-skills"))
             {
-                Click(window, $"InvView{v}"); await Pump(400); Shot(window, P($"inventory-{v.ToLower()}"));
+                await Section(window, "NavInventory"); SeedFixtures(window); await Pump(500); Shot(window, P("inventory-items"));
+                foreach (var v in new[] { "Gear", "Skills" })
+                {
+                    Click(window, $"InvView{v}"); await Pump(400); Shot(window, P($"inventory-{v.ToLower()}"));
+                }
+                SeedCharpane(window);
+                await Pump(300); Shot(window, P("charpane-skills"));
+                Click(window, "InvViewItems");
             }
-            SeedCharpane(window);
-            await Pump(300); Shot(window, P("charpane-skills"));
-            Click(window, "InvViewItems");
-            await Section(window, "NavMall"); Shot(window, P("mall-empty"));
-            await SeedMallResults(window); await Pump(500); Shot(window, P("mall-results"));
-            await SeedCloverResults(window); await Pump(500); Shot(window, P("mall-clover"));
-            await SeedQueuedBuys(window); await Pump(900); Shot(window, P("mall-queued-buys"));
-            await Section(window, "NavDaily"); SeedDaily(window, stale: false); await Pump(400); Shot(window, P("daily"));
-            SeedDaily(window, stale: true); await Pump(400); Shot(window, P("daily-stale"));
-            SeedDaily(window, stale: false);
-            await Section(window, "NavCommunication"); Shot(window, P("chat-mail"));
-            await Section(window, "NavBrowser"); await Pump(600); Shot(window, P("browser"));
-            if (w == 1280 && !dark)
+            else SeedCharpane(window);
+            if (set("mall-empty") || set("mall-results") || set("mall-clover") || set("mall-queued-buys"))
             {
-                var bp = window.FindControl<BrowserView>("BrowserPanel")!;
-                foreach (var st in new[] { "opening", "error", "system" }) { bp.ShowStateForQa(st); await Pump(300); Shot(window, P("browser-" + st)); }
+                await Section(window, "NavMall"); Shot(window, P("mall-empty"));
+                if (set("mall-results")) { await SeedMallResults(window); await Pump(500); Shot(window, P("mall-results")); }
+                if (set("mall-clover")) { await SeedCloverResults(window); await Pump(500); Shot(window, P("mall-clover")); }
+                if (set("mall-queued-buys")) { await SeedQueuedBuys(window); await Pump(900); Shot(window, P("mall-queued-buys")); }
             }
-            await Section(window, "NavSettings"); Shot(window, P("settings"));
-            var qaLog = Priv<SessionLogViewModel>(window, "_log");
-            qaLog.RoleProvider = () => "Main"; qaLog.Purchase("Purchased 1 × hot wing at 1,200 Meat");
-            qaLog.Purchase("Purchased 1 × hot wing at 1,200 Meat");
-            qaLog.RoleProvider = () => "Mallbot"; qaLog.Error("Mall search failed: KoL did not answer.");
-            window.FindControl<Expander>("SessionLogExpander")!.IsExpanded = true;
-            await Pump(400); Shot(window, P("settings-session-log"));
-            window.ShowShortcutHelpForQa(); await Pump(300); Shot(window, P("help"));
-            window.FindControl<Border>("ShortcutHelpOverlay")!.IsVisible = false;
-            await SeedSettingsDaily(window); Shot(window, P("settings-daily"));
-            if (set("settings-combat"))
+            if (set("daily") || set("daily-stale"))
             {
-                await SeedSettingsCombat(window, "CombatSection"); Shot(window, P("settings-combat"));
-                await SeedSettingsCombat(window, "CombatFarmCard"); Shot(window, P("settings-combat-farm"));
-                window.FindControl<Expander>("CombatExpander")!.IsExpanded = false;
+                await Section(window, "NavDaily");
+                if (set("daily")) { SeedDaily(window, stale: false); await Pump(400); Shot(window, P("daily")); }
+                SeedDaily(window, stale: true); await Pump(400); Shot(window, P("daily-stale"));
+                SeedDaily(window, stale: false);
+                CheckDailyOptions(window, settings);
             }
-            window.FindControl<Expander>("SessionLogExpander")!.IsExpanded = true;
-            await Section(window, "NavMall");
-            Shot(window, P("mall-session-log"));
-            window.FindControl<Expander>("SessionLogExpander")!.IsExpanded = false;
+            if (set("chat-mail")) { await Section(window, "NavCommunication"); Shot(window, P("chat-mail")); }
+            if (set("browser") || set("browser-opening") || set("browser-error") || set("browser-system"))
+            {
+                await Section(window, "NavBrowser"); await Pump(600); Shot(window, P("browser"));
+                if (w == 1280 && !dark)
+                {
+                    var browser = window.FindControl<BrowserView>("BrowserPanel")!;
+                    foreach (var state in new[] { "opening", "error", "system" })
+                    {
+                        browser.ShowStateForQa(state); await Pump(300); Shot(window, P("browser-" + state));
+                    }
+                    await CheckBrowserResize(window, browser);
+                    if (only == "browser" && OperatingSystem.IsLinux() &&
+                        BrowserModePolicy.Current() == BrowserMode.Embedded)
+                        await CheckGtkBrowser(browser, store, offline);
+                }
+            }
+            if (set("settings") || set("settings-session-log") || set("help") || set("settings-daily")
+                || set("settings-combat") || set("settings-combat-farm"))
+            {
+                await Section(window, "NavSettings"); Shot(window, P("settings"));
+                if (set("settings-session-log"))
+                {
+                    var qaLog = Priv<SessionLogViewModel>(window, "_log");
+                    qaLog.RoleProvider = () => "Main"; qaLog.Purchase("Purchased 1 × hot wing at 1,200 Meat");
+                    qaLog.Purchase("Purchased 1 × hot wing at 1,200 Meat");
+                    qaLog.RoleProvider = () => "Mallbot"; qaLog.Error("Mall search failed: KoL did not answer.");
+                    window.FindControl<Expander>("SessionLogExpander")!.IsExpanded = true;
+                    await Pump(400); Shot(window, P("settings-session-log"));
+                }
+                if (set("help"))
+                {
+                    window.ShowShortcutHelpForQa(); await Pump(300); Shot(window, P("help"));
+                    window.FindControl<Border>("ShortcutHelpOverlay")!.IsVisible = false;
+                }
+                if (set("settings-daily")) { await SeedSettingsDaily(window); Shot(window, P("settings-daily")); }
+                if (set("settings-combat") || set("settings-combat-farm"))
+                {
+                    await SeedSettingsCombat(window, "CombatSection"); Shot(window, P("settings-combat"));
+                    await SeedSettingsCombat(window, "CombatFarmCard"); Shot(window, P("settings-combat-farm"));
+                    window.FindControl<Expander>("CombatExpander")!.IsExpanded = false;
+                }
+            }
+            if (set("mall-session-log"))
+            {
+                window.FindControl<Expander>("SessionLogExpander")!.IsExpanded = true;
+                await Section(window, "NavMall"); Shot(window, P("mall-session-log"));
+                window.FindControl<Expander>("SessionLogExpander")!.IsExpanded = false;
+            }
 
-            if (w == 1280)
+            if (w == 1280 && set("buy-dialog"))
             {
                 var dialog = new MallPurchaseDialog(
-                    new MallPurchasePromptContext("Mallbot", FixtureOffers()[0], 5, 20_000));
+                    new MallPurchasePromptContext("Mallbot", FixtureOffers()[2], 3, 20_000, 3_500));
                 dialog.Show(window);
                 await Pump(800);
                 Shot(dialog, P("buy-dialog"));
@@ -154,6 +192,77 @@ async Task RunAsync()
         }
     }
     finally { try { tmp.Delete(true); } catch { } }
+}
+
+static void CheckDailyOptions(MainWindow window, DesktopSettingsStore settings)
+{
+    var mode = window.FindControl<ComboBox>("DailyCargoMode")!;
+    var pockets = window.FindControl<TextBox>("DailyCargoPockets")!;
+    var chess = window.FindControl<CheckBox>("DailyPlayChess")!;
+    if (pockets.IsEnabled) throw new InvalidOperationException("Cargo pockets must be disabled in automatic mode.");
+    mode.SelectedIndex = 1;
+    pockets.Text = "621,484";
+    chess.IsChecked = true;
+    var saved = settings.Load();
+    if (!pockets.IsEnabled || saved.DailyCargoMode != "list" || saved.DailyCargoPockets != "621,484" || !saved.DailyPlayChess)
+        throw new InvalidOperationException("Daily options did not apply without running the routine.");
+}
+
+static async Task CheckGtkBrowser(BrowserView browser, InMemoryAccountStore store, NoNetwork offline)
+{
+    if (File.ReadLines("/proc/self/maps").Any(line => line.Contains("libwebkit2gtk", StringComparison.Ordinal)))
+        throw new InvalidOperationException("WebKitGTK was loaded before the browser needed it.");
+
+    var account = new Account(new AccountId(DesktopAccounts.IdOf(AccountRole.Main)), "Offline browser", 1, null, []);
+    await store.SaveAsync(new AccountRecord(account, "PHPSESSID=offline", null, DateTimeOffset.UtcNow.AddHours(1)), default);
+    offline.ServeBrowser = true;
+    await browser.OpenAsync();
+    await WaitForAsync(() => Priv<bool>(browser, "_navigated") && offline.BrowserLoads >= 1);
+
+    var firstView = Priv<IEmbeddedBrowser>(browser, "_web");
+    await browser.OpenAsync(forceRefresh: true);
+    await WaitForAsync(() => offline.BrowserLoads >= 2);
+    if (firstView.AllowNavigation("file:///offline") ||
+        firstView.AllowNavigation("https://example.invalid/first") ||
+        firstView.AllowNavigation("https://example.invalid/second"))
+        throw new InvalidOperationException("An external navigation bypassed relay policy.");
+    await WaitForAsync(() => Priv<Window?>(browser, "_externalDialog") is not null);
+    var dialog = Priv<Window>(browser, "_externalDialog");
+    if (dialog.GetVisualDescendants().OfType<Button>().Count(button => button.IsCancel && Equals(button.Content, "Stay here")) != 1)
+        throw new InvalidOperationException("The external-link dialog needs a cancel action.");
+    dialog.Close();
+    await Pump(150);
+    if (Priv<Window?>(browser, "_externalDialog") is not null)
+        throw new InvalidOperationException("External navigations opened multiple prompts.");
+
+    browser.StopForLogin();
+    if (Priv<IEmbeddedBrowser?>(browser, "_web") is not null)
+        throw new InvalidOperationException("Re-login left a native browser attached.");
+    await browser.OpenAsync();
+    await WaitForAsync(() => Priv<bool>(browser, "_navigated") && offline.BrowserLoads >= 3);
+    if (ReferenceEquals(firstView, Priv<IEmbeddedBrowser>(browser, "_web")))
+        throw new InvalidOperationException("Re-login reused the previous browser view.");
+    Console.WriteLine("Browser lifecycle: deferred GTK, refreshed, single external prompt, recreated after re-login.");
+}
+
+static async Task WaitForAsync(Func<bool> condition)
+{
+    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+    while (!condition()) await Task.Delay(50, limit.Token);
+}
+
+static async Task CheckBrowserResize(MainWindow window, BrowserView browser)
+{
+    var original = browser.Bounds.Height;
+    window.Height -= 100;
+    await Pump(150);
+    var smaller = browser.Bounds.Height;
+    var log = window.FindControl<Expander>("SessionLogExpander")!;
+    log.IsExpanded = true;
+    await Pump(150);
+    if (smaller >= original || browser.Bounds.Height >= smaller)
+        throw new InvalidOperationException("The browser did not resize with its window and log.");
+    log.IsExpanded = false;
 }
 
 static void SeedCharpane(MainWindow w)
@@ -178,6 +287,7 @@ static void Click(MainWindow w, string name)
 
 void Shot(TopLevel t, string name)
 {
+    if (only is not null && !name.Contains(only, StringComparison.Ordinal)) return;
     Dispatcher.UIThread.RunJobs();
     var size = t.ClientSize;
     var scaling = 1.0;
@@ -386,6 +496,20 @@ sealed class FixtureBackend(List<MallOfferRow> rows) : IMallSearchBackend
 /// <summary>Offline guard for the screenshots: every request fails before it leaves the process.</summary>
 sealed class NoNetwork : HttpMessageHandler
 {
+    private int _browserLoads;
+    public bool ServeBrowser { get; set; }
+    public int BrowserLoads => Volatile.Read(ref _browserLoads);
+
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        => throw new HttpRequestException("UiQa is offline; no request leaves the process.");
+    {
+        if (ServeBrowser && request.Method == HttpMethod.Get && request.RequestUri?.AbsolutePath == "/main.php")
+        {
+            Interlocked.Increment(ref _browserLoads);
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("<html><body>Offline browser fixture</body></html>", System.Text.Encoding.UTF8, "text/html")
+            });
+        }
+        throw new HttpRequestException("UiQa is offline; no request leaves the process.");
+    }
 }

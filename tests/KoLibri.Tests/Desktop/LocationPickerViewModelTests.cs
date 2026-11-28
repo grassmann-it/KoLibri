@@ -127,12 +127,16 @@ public sealed class LocationPickerViewModelTests
     }
 
     [Fact]
-    public void ArrowsSkipHeadersAndEnterChooses()
+    public void ArrowsCrossZoneHeadersAndEnterChoosesLocations()
     {
         var p = Picker(favorites: new[] { Nook.LocationId });
         p.SearchText = "defiled";
         // Favorites: Nook; Cyrpt: Cranny, Nook.
         Assert.Same(Nook, p.SelectedLocation);
+        p.Move(+1);
+        Assert.True(p.Selected!.IsHeader);
+        Assert.Equal("Cyrpt", p.Selected.Section);
+        Assert.Null(p.Choose());
         p.Move(+1);
         Assert.Same(Cranny, p.SelectedLocation);
         Assert.Equal("Cyrpt", p.Selected!.Section);
@@ -150,14 +154,24 @@ public sealed class LocationPickerViewModelTests
     }
 
     [Fact]
-    public void HeadersCannotBeSelectedAndChooseWithoutSelectionDoesNothing()
+    public void CollapsedZonesCanBeOpenedAndBrowsedWithoutTyping()
     {
         var p = Picker();
-        p.Selected = p.Entries[0];
-        Assert.Null(p.Selected);
         Assert.Null(p.Choose());
-        p.Move(+1); // all zones closed: no location rows
-        Assert.Null(p.Selected);
+        p.Move(+1);
+        var header = p.Selected!;
+        Assert.True(header.IsHeader);
+        Assert.False(header.IsExpanded);
+        Assert.True(p.ToggleZone(header.Section, expand: true));
+        Assert.True(p.Selected!.IsExpanded);
+        p.Move(+1);
+        var location = p.SelectedLocation!;
+        Assert.Equal(header.Section, location.Zone);
+        p.ToggleFavorite(location.LocationId);
+        Assert.Contains(location.LocationId, p.Favorites);
+        Assert.True(p.Selected!.IsFavorite);
+        Assert.True(p.ToggleZone(header.Section, expand: false));
+        Assert.DoesNotContain(p.Entries, entry => entry.IsLocation && entry.Section == header.Section);
     }
 
     [Fact]

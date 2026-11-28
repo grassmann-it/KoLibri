@@ -125,6 +125,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     private TextBlock? _arbitragePlanText;
     private Control? _dailyPanel;
     private BrowserView? _browserPanel;
+    private Grid? _browserPage;
     private Button? _navBrowser;
     private ListBox? _dailyRows;
     private TextBlock? _dailySnapshotText;
@@ -165,7 +166,11 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _gearView?.Attach(this, this);
         _skillsEffectsView?.Attach(this, this);
         AttachSkillsEffects();
-        _dailyView?.Attach(this, this);
+        if (_dailyView is not null)
+        {
+            _dailyView.Attach(this, this);
+            _dailyView.SaveItemSettings = SaveDailyItemSettings;
+        }
         ControlExtensions.FindControl<MallSearchView>(this, "MallSearch")?.AttachMenu(this);
         if (_inventoryView is not null)
             _inventoryView.SubViewChanged += view =>
@@ -191,6 +196,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _navCommunication = this.FindControl<Button>("NavCommunication");
         _navBrowser = this.FindControl<Button>("NavBrowser");
         _browserPanel = this.FindControl<BrowserView>("BrowserPanel");
+        _browserPage = this.FindControl<Grid>("BrowserPage");
         _browserPanel?.Attach(_accounts, () => _selectedRole, message => SetStatus(message),
             message => _log.Add(SessionLogKind.Info, message),
             () => _ = StartSignInAsync(), () => _settings.ReloginAutomatically);
@@ -273,8 +279,16 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             _refreshCancellation?.Cancel();
             _encounterBrowser?.Dispose();
             _browserPanel?.Dispose();
+            _mallSearchModel?.DetachQueue();
+            foreach (var queue in _mallQueues.Values) queue.Dispose();
             _live.Dispose();
         };
+    }
+
+    protected override void OnClosing(WindowClosingEventArgs e)
+    {
+        base.OnClosing(e);
+        if (!e.Cancel) _browserPanel?.Dispose();
     }
 
     private void InitializeComponent() => Avalonia.Markup.Xaml.AvaloniaXamlLoader.Load(this);
@@ -355,8 +369,9 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         // The menu bar stays in one row; only the content margin shrinks on
         // narrow windows so the item list keeps as much width as possible.
         var compact = width > 0 && width < 1080;
-        if (_contentRoot is not null)
-            _contentRoot.Margin = compact ? new Thickness(14, 12) : new Thickness(24, 16);
+        var margin = compact ? new Thickness(14, 12) : new Thickness(24, 16);
+        if (_contentRoot is not null) _contentRoot.Margin = margin;
+        if (_browserPage is not null) _browserPage.Margin = margin;
     }
 
     private void ThemeToggleClick(object? sender, RoutedEventArgs e)
@@ -469,15 +484,17 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
                     {
                         if (forceRefresh) await _mallSearch.RefreshAsync();
                         else _mallSearch.FocusSearch();
+                        SetStatus(_mallSearchModel.StatusText);
                     }
                     break;
                 case "Settings":
                     await LoadSettingsSectionAsync(cancellationToken);
                     break;
                 case "Communication":
+                    SetStatus("Chat & Mail ready.");
                     break;
                 case "Browser":
-                    if (_browserPanel is not null) await _browserPanel.OpenAsync();
+                    if (_browserPanel is not null) await _browserPanel.OpenAsync(forceRefresh);
                     break;
                 case "Adventure":
                     await RefreshAdventureAsync(forceRefresh, cancellationToken);
@@ -533,7 +550,8 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     {
         using var cancellation = new CancellationTokenSource();
         _refreshCancellation = cancellation;
-        SetBusy(true, $"{operation}…");
+        var loading = $"{operation}…";
+        SetBusy(true, loading);
         try
         {
             // Yield once so the disabled refresh button, progress indicator,
@@ -556,6 +574,8 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             if (ReferenceEquals(_refreshCancellation, cancellation))
                 _refreshCancellation = null;
             SetBusy(false);
+            if (string.Equals(_statusText?.Text, loading, StringComparison.Ordinal))
+                SetStatus(cancellation.IsCancellationRequested ? $"{operation} cancelled." : "Ready.");
             _ = RefreshSidebarAsync();
         }
     }
@@ -779,11 +799,8 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         if (_mallSection is not null) _mallSection.IsVisible = section == "Mall & Shop";
         if (_adventurePanel is not null) _adventurePanel.IsVisible = section == "Adventure";
         if (_communicationPanel is not null) _communicationPanel.IsVisible = section == "Communication";
-        if (_browserPanel is not null)
-        {
-            _browserPanel.IsVisible = section == "Browser";
-            _browserPanel.Height = Math.Max(360, (Bounds.Height > 0 ? Bounds.Height : Height) - 230);
-        }
+        if (_pageScroll is not null) _pageScroll.IsVisible = section != "Browser";
+        if (_browserPage is not null) _browserPage.IsVisible = section == "Browser";
         if (_settingsPanel is not null) _settingsPanel.IsVisible = section == "Settings";
         if (this.FindControl<Button>("SettingsHeaderSave") is { } headerSave) headerSave.IsVisible = section == "Settings";
         if (_shellPageTitle is not null)
@@ -877,9 +894,13 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _arbitrage = new LiveArbitrageViewModel(_selectedRole, _live, catalog: _catalog);
         _arbitrage.LoadRules();
         _mall = new LiveMallViewModel(_selectedRole, _live);
+        _mallSearchModel?.DetachQueue();
         _mallSearchModel = new MallSearchViewModel(
             new LiveMallSearchBackend(_live, _selectedRole), LookupCatalogItems);
         _mallSearchModel.PurchaseRequest = CreatePurchaseCoordinator();
+        var otherRole = _selectedRole == AccountRole.Main ? AccountRole.Mallbot : AccountRole.Main;
+        if (_mallQueues.TryGetValue(otherRole, out var otherQueue))
+            _mallSearchModel.WatchOtherQueue(otherRole, otherQueue);
         _mallSearchModel.CloverThreshold = () => (long)_settings.Get("cloverThreshold");
         WatchMallSearch(_mallSearchModel);
         _mallSearch?.Attach(_mallSearchModel, _mall);

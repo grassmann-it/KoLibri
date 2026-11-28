@@ -31,9 +31,15 @@ public partial class AdventuresView : UserControl
         _host = host;
         _handlers = handlers;
         LocationMenu = RowContextMenuController<LocationPickerEntry>.Attach(this.FindControl<ListBox>("EncounterLocationsGrid")!,
-            entry => entry.Location is not { } row ? Array.Empty<ContextMenuItem>() : new LocationContextMenu(host, (target, turns) => AdventureHere?.Invoke(target, turns)).Build(CurrentJob?.Invoke() is { } job
-                ? new LocationMenuTarget(row.LocationId, row.DisplayName, row.Zone, job.Turns, job.ItemId)
-                : new LocationMenuTarget(row.LocationId, row.DisplayName, row.Zone)));
+            entry =>
+            {
+                if (entry.Location is not { } row) return Array.Empty<ContextMenuItem>();
+                var job = CurrentJob?.Invoke();
+                var target = new LocationMenuTarget(row.LocationId, row.DisplayName, row.Zone,
+                    job?.Turns ?? AdventureJob.DefaultTurns, job?.ItemId);
+                return new LocationContextMenu(host, (location, turns) => AdventureHere?.Invoke(location, turns))
+                    .Build(target, entry.IsFavorite, () => Picker?.ToggleFavorite(row.LocationId));
+            }, preferSelection: true);
     }
 
     /// <summary>The location picker the list shows (null until the catalog is loaded).</summary>
@@ -44,7 +50,7 @@ public partial class AdventuresView : UserControl
 
     /// <summary>
     /// Shows <paramref name="picker"/> in the location list: the search box filters as you type, Up/Down move
-    /// between locations (from the search box too), Enter chooses, a click on a zone opens or closes it, ☆ stars.
+    /// between rows (from the search box too), Enter chooses or opens a zone, and Ctrl+D toggles a favorite.
     /// </summary>
     public void AttachLocationPicker(LocationPickerViewModel picker)
     {
@@ -99,14 +105,13 @@ public partial class AdventuresView : UserControl
         {
             // A rebuild clears the list for a moment; the picker restores its own highlight afterwards.
             if (syncing || list.SelectedItem is null) return;
-            if (list.SelectedItem is LocationPickerEntry { IsHeader: true } header)
-            {
-                picker.ToggleZone(header.Section);
-                ShowSelection();
-                return;
-            }
             picker.Selected = list.SelectedItem as LocationPickerEntry;
         };
+        list.AddHandler(Gestures.TappedEvent, (_, e) =>
+        {
+            if ((e.Source as Control)?.FindAncestorOfType<ListBoxItem>(includeSelf: true)?.DataContext is LocationPickerEntry { IsHeader: true } header)
+                picker.ToggleZone(header.Section);
+        }, RoutingStrategies.Bubble, handledEventsToo: true);
         list.DoubleTapped += (_, e) =>
         {
             if ((e.Source as Control)?.FindAncestorOfType<ListBoxItem>(includeSelf: true)?.DataContext is LocationPickerEntry { IsLocation: true })
@@ -128,7 +133,23 @@ public partial class AdventuresView : UserControl
             {
                 case Key.Down: picker.Move(+1); e.Handled = true; break;
                 case Key.Up: picker.Move(-1); e.Handled = true; break;
-                case Key.Enter when picker.Selected is not null: picker.Choose(); e.Handled = true; break;
+                case Key.Enter when picker.Selected is { IsHeader: true } header:
+                    picker.ToggleZone(header.Section);
+                    e.Handled = true;
+                    break;
+                case Key.Right when picker.Selected is { IsHeader: true } header && !picker.IsSearching:
+                    picker.ToggleZone(header.Section, expand: true);
+                    e.Handled = true;
+                    break;
+                case Key.Left when picker.Selected is { IsHeader: true } header && !picker.IsSearching:
+                    picker.ToggleZone(header.Section, expand: false);
+                    e.Handled = true;
+                    break;
+                case Key.Enter when picker.SelectedLocation is not null: picker.Choose(); e.Handled = true; break;
+                case Key.D when e.KeyModifiers == KeyModifiers.Control && picker.SelectedLocation is { } row:
+                    picker.ToggleFavorite(row.LocationId);
+                    e.Handled = true;
+                    break;
                 case Key.Escape when !string.IsNullOrEmpty(search.Text): search.Text = string.Empty; e.Handled = true; break;
             }
         }

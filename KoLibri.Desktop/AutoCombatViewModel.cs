@@ -55,12 +55,68 @@ public sealed class AutoCombatViewModel : DesktopViewModel
         Skills = new ObservableCollection<CombatOption>();
         Items = new ObservableCollection<CombatOption>();
         SelectedSkills = new ObservableCollection<CombatOption>();
+        SelectedSkills.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasConfiguration));
         SelectedItems = new ObservableCollection<CombatOption>();
     }
 
     public ObservableCollection<CombatTarget> Targets { get; }
     public ObservableCollection<CombatOption> Skills { get; }
     public ObservableCollection<CombatOption> Items { get; }
+
+    public IEnumerable<CombatTarget> FindTargets(string? filter)
+    {
+        var term = filter?.Trim();
+        return string.IsNullOrEmpty(term) ? Targets : Targets.Where(target =>
+            target.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
+            || target.Id.Equals(term, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public void RestoreFarmSettings(DesktopCombatSettings settings)
+    {
+        HealBelowHpPercent = settings.HealBelowHpPercent;
+        HealStepsText = settings.HealStepsText;
+        UpkeepEffectText = settings.UpkeepEffectText;
+        UpkeepMinTurns = settings.UpkeepMinTurns;
+        UpkeepStepText = settings.UpkeepStepText;
+        StopOnMonster = settings.StopOnMonster;
+        StopMonsterName = settings.StopMonsterName;
+        StopOnTurtle = settings.StopOnTurtle;
+        UseChoiceDefaults = settings.UseChoiceDefaults;
+        ChoiceOverridesText = settings.ChoiceOverridesText;
+    }
+
+    public void RestoreSelection(DesktopCombatSettings settings)
+    {
+        SelectedSkills.Clear();
+        SelectedItems.Clear();
+        SelectedTarget = Targets.FirstOrDefault(target => target.Id == settings.TargetId
+            && (target.Id != "0" || target.Name == settings.TargetName));
+        foreach (var id in (settings.SkillIds ?? []).Distinct())
+            SelectedSkill = Skills.FirstOrDefault(skill => skill.Id == id);
+        foreach (var id in (settings.ItemIds ?? []).Distinct())
+            SelectedItem = Items.FirstOrDefault(item => item.Id == id);
+        OnPropertyChanged(nameof(PreviewText));
+        OnPropertyChanged(nameof(HasConfiguration));
+    }
+
+    public DesktopCombatSettings SaveSettings(DesktopCombatSettings previous, bool catalogLoaded)
+        => new()
+        {
+            TargetId = catalogLoaded ? SelectedTarget?.Id : previous.TargetId,
+            TargetName = catalogLoaded ? SelectedTarget?.Name : previous.TargetName,
+            SkillIds = catalogLoaded ? SelectedSkills.Select(skill => skill.Id).ToArray() : previous.SkillIds,
+            ItemIds = catalogLoaded ? SelectedItems.Select(item => item.Id).ToArray() : previous.ItemIds,
+            HealBelowHpPercent = HealBelowHpPercent,
+            HealStepsText = HealStepsText,
+            UpkeepEffectText = UpkeepEffectText,
+            UpkeepMinTurns = UpkeepMinTurns,
+            UpkeepStepText = UpkeepStepText,
+            StopOnMonster = StopOnMonster,
+            StopMonsterName = StopMonsterName,
+            StopOnTurtle = StopOnTurtle,
+            UseChoiceDefaults = UseChoiceDefaults,
+            ChoiceOverridesText = ChoiceOverridesText
+        };
 
     /// <summary>The skills the engine will use, in order.</summary>
     public ObservableCollection<CombatOption> SelectedSkills { get; }

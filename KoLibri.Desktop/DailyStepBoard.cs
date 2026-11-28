@@ -23,6 +23,8 @@ public sealed record DailyStepRow(
         _ => "clover-check"
     };
 
+    public string AccessibleActionName => $"{ActionLabel}: {Title}";
+
     /// <summary>Text for "Copy": the row as one line.</summary>
     public string CopyText => $"{Title}: {Detail} [{Status}]";
 }

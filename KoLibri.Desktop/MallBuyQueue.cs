@@ -173,6 +173,11 @@ public sealed class MallBuyQueue : IDisposable
         RetryLedgerFinishes();
         var ticket = new MallBuyTicket(Interlocked.Increment(ref _counter), order);
         Ui(() => Tickets.Add(ticket));
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            Finish(ticket, MallBuyState.NotSent, "the purchase queue is closing.");
+            return ticket;
+        }
         var max = checked(order.ShownUnitPrice * order.Quantity);
         if (order.Quantity <= 0 || order.Quantity > options.MaxQuantityPerPurchase || max > options.MaxMeatPerPurchase)
         {
@@ -189,14 +194,20 @@ public sealed class MallBuyQueue : IDisposable
         ticket.MaxDailySpend = options.MaxDailySpend;
         _log.Purchase(string.Create(CultureInfo.InvariantCulture,
             $"Queued #{ticket.Number}: {order.Quantity} x {order.ItemName} at up to {order.ShownUnitPrice:N0}, total up to {max:N0}."));
+        bool closing;
         lock (_gate)
         {
-            var lane = order.ItemId;
-            if (!_queued.TryGetValue(lane, out var queue)) _queued[lane] = queue = new();
-            queue.Enqueue((ticket, engine));
-            if (!_senders.ContainsKey(lane)) _senders[lane] = Task.Run(() => SendLoopAsync(lane));
+            closing = _disposed != 0;
+            if (!closing)
+            {
+                var lane = order.ItemId;
+                if (!_queued.TryGetValue(lane, out var queue)) _queued[lane] = queue = new();
+                queue.Enqueue((ticket, engine));
+                if (!_senders.ContainsKey(lane)) _senders[lane] = Task.Run(() => SendLoopAsync(lane));
+            }
         }
-        Notify();
+        if (closing) Finish(ticket, MallBuyState.NotSent, "the purchase queue is closing.");
+        else Notify();
         return ticket;
     }
 
@@ -525,12 +536,41 @@ public sealed class MallBuyQueue : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _stop.Cancel();
+        var cleanup = FinishShutdownAsync();
+        // Workers have a cancellation token and never need the UI dispatcher to finish.
+        if (!cleanup.Wait(TimeSpan.FromSeconds(2)))
+            _log.Error("The purchase queue is still stopping. Unresolved purchases stay reserved.");
+    }
+
+    private async Task FinishShutdownAsync()
+    {
+        Task[] senders;
+        MallBuyTicket[] unsent;
+        lock (_gate)
         {
-            _stop.Cancel();
-            _stop.Dispose();
-            _baselineGate.Dispose();
+            senders = _senders.Values.ToArray();
+            unsent = _queued.Values.SelectMany(lane => lane.Select(entry => entry.Ticket)).ToArray();
+            _queued.Clear();
+        }
+        foreach (var ticket in unsent)
+            Finish(ticket, MallBuyState.NotSent, "cancelled before sending. Nothing was sent.");
+        await Task.WhenAll(senders).ConfigureAwait(false);
+
+        Task? verifier;
+        lock (_gate) verifier = _verifier;
+        if (verifier is not null) await verifier.ConfigureAwait(false);
+        foreach (var ticket in _pending)
+            Finish(ticket, MallBuyState.Unclear, "the app closed before the purchase could be verified.");
+        lock (_gate)
+        {
+            _pending.Clear();
+            _senders.Clear();
+            _verifier = null;
         }
         RetryLedgerFinishes();
+        _baselineGate.Dispose();
+        _stop.Dispose();
     }
 }

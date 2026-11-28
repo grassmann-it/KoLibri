@@ -58,6 +58,11 @@ public sealed record MallOfferRow
         MallLimitKind.Unlimited => "unlimited",
         _ => "?"
     };
+    public string AccessibleBuyName => $"Buy {ItemName} from {ShopName}";
+    public string BuyHelp => CanBuy ? "Opens a purchase confirmation."
+        : IsStale ? "Search again to get a fresh offer."
+        : Stock is <= 0 ? "This offer is out of stock."
+        : "This offer is unavailable for purchase.";
     public string PricegunText => PricegunMedian is { } m ? $"{m:N0}" : "—";
 }
 
@@ -189,7 +194,28 @@ public sealed class MallSearchViewModel : DesktopViewModel
     public string UnclearText => string.Create(System.Globalization.CultureInfo.InvariantCulture,
         $"{_unclearAmount:N0} Meat of today's purchases are counted as unclear against the daily budget.");
 
-    private bool _queueHooked;
+    private MallBuyQueue? _subscribedQueue;
+    private bool _detachedFromQueue;
+    private MallBuyQueue? _otherQueue;
+    public string? OtherPurchasesTitle { get; private set; }
+    public IReadOnlyList<MallBuyTicket> OtherActivePurchases =>
+        _otherQueue?.Tickets.Where(ticket => !ticket.IsFinal).ToArray() ?? [];
+    public bool HasOtherActivePurchases => OtherActivePurchases.Count > 0;
+
+    internal void WatchOtherQueue(AccountRole role, MallBuyQueue queue)
+    {
+        _otherQueue = queue;
+        OtherPurchasesTitle = $"Purchases in progress · {role}";
+        queue.Changed += OnOtherQueueChanged;
+        OnPropertyChanged(nameof(OtherPurchasesTitle));
+        OnOtherQueueChanged();
+    }
+
+    private void OnOtherQueueChanged()
+    {
+        OnPropertyChanged(nameof(OtherActivePurchases));
+        OnPropertyChanged(nameof(HasOtherActivePurchases));
+    }
 
     /// <summary>The buys queued in the background (empty until the first Buy).</summary>
     public System.Collections.ObjectModel.ObservableCollection<MallBuyTicket>? Purchases => Reconciler?.Queue.Tickets;
@@ -199,13 +225,38 @@ public sealed class MallSearchViewModel : DesktopViewModel
     public void RefreshUnclear()
     {
         UnclearAmount = Reconciler?.UnclearAmount ?? 0;
-        if (Reconciler?.Queue is { } queue && !_queueHooked)
+        if (_detachedFromQueue || Reconciler?.Queue is not { } queue || ReferenceEquals(queue, _subscribedQueue)) return;
+        _subscribedQueue = queue;
+        queue.Tickets.CollectionChanged += OnTicketsChanged;
+        queue.Changed += OnQueueChanged;
+        OnPropertyChanged(nameof(Purchases));
+        OnTicketsChanged(null, null);
+    }
+
+    internal void DetachQueue()
+    {
+        _detachedFromQueue = true;
+        if (_otherQueue is not null)
         {
-            _queueHooked = true;
-            queue.Tickets.CollectionChanged += (_, _) => { OnPropertyChanged(nameof(HasPurchases)); OnPropertyChanged(nameof(PurchasesTotal)); };
-            queue.Changed += () => { OnPropertyChanged(nameof(PurchasesTotal)); UnclearAmount = Reconciler?.UnclearAmount ?? 0; };
-            OnPropertyChanged(nameof(Purchases));
+            _otherQueue.Changed -= OnOtherQueueChanged;
+            _otherQueue = null;
         }
+        if (_subscribedQueue is not { } queue) return;
+        queue.Tickets.CollectionChanged -= OnTicketsChanged;
+        queue.Changed -= OnQueueChanged;
+        _subscribedQueue = null;
+    }
+
+    private void OnTicketsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs? e)
+    {
+        OnPropertyChanged(nameof(HasPurchases));
+        OnPropertyChanged(nameof(PurchasesTotal));
+    }
+
+    private void OnQueueChanged()
+    {
+        OnPropertyChanged(nameof(PurchasesTotal));
+        UnclearAmount = Reconciler?.UnclearAmount ?? 0;
     }
 
     public async Task ReconcileUnclearAsync()

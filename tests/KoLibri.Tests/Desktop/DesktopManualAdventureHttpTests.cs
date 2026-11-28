@@ -62,6 +62,25 @@ public sealed class DesktopManualAdventureHttpTests
     }
 
     [Fact]
+    public async Task Fight_without_a_target_or_skills_uses_a_plain_attack()
+    {
+        var root = Directory.CreateTempSubdirectory("kolibri-http-");
+        try
+        {
+            var kol = AdventureKit.FightKol(AdventureKit.Fight);
+            var session = AdventureKit.Session(kol, root.FullName, out var accounts);
+            await using var accountLease = accounts;
+            var browser = AdventureKit.Browser();
+            await session.StartAdventureAsync(AdventureKit.Garden, browser);
+            Assert.True(session.CanFight);
+            var outcome = await session.FightCurrentAsync(browser, target: null, rules: null, maxRounds: 1, minimumHpPercent: 30);
+            Assert.IsType<FightEncounter>(outcome?.Encounter);
+            Assert.Contains("action=attack", Assert.Single(kol.Posts(), r => r.Path == "/fight.php").Form);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task An_unreadable_fight_page_needs_a_recheck_before_the_next_step()
     {
         var root = Directory.CreateTempSubdirectory("kolibri-http-");

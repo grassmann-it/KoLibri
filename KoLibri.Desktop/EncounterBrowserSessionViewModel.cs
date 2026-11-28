@@ -115,6 +115,11 @@ public sealed class EncounterBrowserSessionViewModel : DesktopViewModel
     }
 
     public bool IsSessionActive => RunId is not null;
+    public bool HasRemainingTurns => _batchRemaining > 0;
+    public bool CanContinue => !IsSessionActive && HasRemainingTurns && !string.IsNullOrWhiteSpace(ApprovalToken);
+    public bool CanRecheck => IsSessionActive && _requiresRecheck;
+    public bool CanSubmit => IsSessionActive && !_requiresRecheck && CurrentEncounter is FightEncounter or ChoiceEncounter;
+    public bool CanFight => CanSubmit && CurrentEncounter is FightEncounter;
 
     /// <summary>The open fight or choice of the active run (null when none is open or a recheck is needed).</summary>
     public Encounter? CurrentEncounter => _currentEncounter;
@@ -241,10 +246,9 @@ public sealed class EncounterBrowserSessionViewModel : DesktopViewModel
     /// actions, or when the plan has no action.
     /// </summary>
     public async ValueTask<AdventureStepOutcome?> FightCurrentAsync(
-        EncounterBrowserViewModel browser, CombatTarget target, string rules, int maxRounds,
+        EncounterBrowserViewModel browser, CombatTarget? target, string? rules, int maxRounds,
         int minimumHpPercent, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(target);
         _browser = browser;
         if (RunId is null || _requiresRecheck)
         {
@@ -261,7 +265,7 @@ public sealed class EncounterBrowserSessionViewModel : DesktopViewModel
             LastMessage = "The selected account has no open fight.";
             return null;
         }
-        if (!(fight.MonsterId is { } id
+        if (target is not null && !(fight.MonsterId is { } id
                 ? string.Equals(id.ToString(CultureInfo.InvariantCulture), target.Id, StringComparison.Ordinal)
                 : string.Equals(fight.MonsterName, target.Name, StringComparison.OrdinalIgnoreCase)))
         {
