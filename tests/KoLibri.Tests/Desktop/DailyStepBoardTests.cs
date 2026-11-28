@@ -212,6 +212,34 @@ public sealed class DailyStepBoardTests : IDisposable
     }
 
     [Fact]
+    public async Task Daily_empty_messages_follow_sign_in_and_both_step_collections()
+    {
+        using var signedOut = new DailyBriefingViewModel();
+        await signedOut.LoadAsync();
+        Assert.Equal("Sign in to load today's steps.", signedOut.SnapshotText);
+        Assert.Empty(signedOut.SummaryText);
+
+        await using var accounts = DesktopKit.Accounts(new FakeKol(), DesktopKit.Store(AccountRole.Main));
+        using var provider = new DesktopLiveDataProvider(accounts);
+        using var signedIn = new DailyBriefingViewModel(AccountRole.Main, provider);
+        await signedIn.LoadAsync();
+        var step = signedIn.Steps.First();
+        var row = signedIn.Rows.First();
+        signedOut.Steps.Add(step);
+        Assert.Empty(signedOut.SnapshotText);
+        Assert.Empty(signedOut.SummaryText);
+        signedOut.Rows.Add(row);
+        signedOut.Steps.Clear();
+        Assert.Empty(signedOut.SnapshotText);
+        Assert.Contains("open", signedOut.SummaryText);
+
+        signedIn.Rows.Clear();
+        Assert.Empty(signedIn.SummaryText);
+        signedIn.Steps.Clear();
+        Assert.Equal("No steps for today.", signedIn.SummaryText);
+    }
+
+    [Fact]
     public void Adventure_planner_copy_plans_eggs_then_turns_and_reports_the_target()
     {
         var plan = new DailyAdventurePlanner().Plan(new AdventureState { Knucklebones = 40, AdventureTurnsRemaining = 200, LuckySurpriseEggs = 2 },

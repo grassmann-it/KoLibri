@@ -10,8 +10,7 @@ public partial class MainWindow
     {
         if (_skillsEffectsView is null) return;
         _skillsEffectsModel = new SkillsEffectsViewModel(
-            _catalog is null ? [] : SkillsEffectsViewModel.FromCatalog(_catalog.Skills))
-        { Role = _selectedRole.ToString() };
+            _catalog is null ? [] : SkillsEffectsViewModel.FromCatalog(_catalog.Skills));
         _skillsEffectsView.AttachModel(_skillsEffectsModel, CastSkillAsync,
             () => RefreshSidebarAsync(forceRefresh: true));
     }

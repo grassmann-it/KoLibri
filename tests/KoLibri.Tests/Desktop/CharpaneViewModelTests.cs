@@ -12,6 +12,7 @@ public sealed class CharpaneViewModelTests
         new("Tester", 42, 1234567, 13, Now)
         {
             Hp = 50, MaxHp = 200, Mp = mp, MaxMp = 300,
+            Skills = ["Cannelloni Cocoon", "Soul Food", "Lasagna Bandages"],
             Fullness = new global::KoLibri.OrganState(3, fullLimit), Inebriety = new global::KoLibri.OrganState(0, drunkLimit),
             Spleen = new global::KoLibri.OrganState(7, spleenLimit), FamiliarId = 9, FamiliarWeight = 20,
             Effects = [new ActiveEffect(1, "Ode to Booze", 12), new ActiveEffect(2, "Ur-Kel's", 1)]
@@ -81,10 +82,15 @@ public sealed class CharpaneViewModelTests
             After = Status(mp1) with { Hp = hp1 }
         };
 
-    private static SkillsEffectsViewModel Model() => new([
-        new SkillRow(3012, "Cannelloni Cocoon", 20, "noncombat"),
-        new SkillRow(7185, "Soul Food", 0, "noncombat"),
-        new SkillRow(3009, "Lasagna Bandages", 5, "combat")]);
+    private static SkillsEffectsViewModel Model()
+    {
+        var model = new SkillsEffectsViewModel([
+            new SkillRow(3012, "Cannelloni Cocoon", 20, "noncombat"),
+            new SkillRow(7185, "Soul Food", 0, "noncombat"),
+            new SkillRow(3009, "Lasagna Bandages", 5, "combat")]);
+        model.ApplyStatus(Status());
+        return model;
+    }
 
     [Fact]
     public async Task Cast_needs_confirmation_and_sends_nothing_before()
@@ -107,11 +113,14 @@ public sealed class CharpaneViewModelTests
     {
         var m = Model();
         m.Role = "Main";
+        m.ApplyStatus(Status());
         m.SelectedSkill = m.Skills.First(s => s.Name == "Cannelloni Cocoon");
         Assert.True(m.RequestCast());
         Assert.Equal("Cast Cannelloni Cocoon ×1 as Main for 20 MP?", m.PendingText);
         m.Role = "Mallbot";
         Assert.False(m.HasPending);
+        Assert.Empty(m.Skills);
+        Assert.Null(m.SelectedSkill);
         var calls = 0;
         Assert.Null(await m.ConfirmCastAsync((_, _, _) => { calls++; return Task.FromResult(Outcome(1, 1, 1, 1, true)); }));
         Assert.Equal(0, calls);
@@ -183,5 +192,35 @@ public sealed class CharpaneViewModelTests
         var m = Model();
         m.Filter = "soul";
         Assert.Equal(["Soul Food"], m.Skills.Select(s => s.Name));
+    }
+
+    [Fact]
+    public async Task Inventory_skills_show_only_known_castable_skills_and_clear_when_signed_out()
+    {
+        var kol = new FakeKol().On("GET charsheet.php", """
+            <b>Skills:</b>
+            <a onClick='javascript:poop("desc_skill.php?whichskill=3012&amp;self=true","skill",350,300)'>Cannelloni Cocoon</a> (P)<br>
+            <a onclick='skill(7598)'>%fn, sing a song of my prowess</a><br>
+            <span id="permskills"><a onclick='skill(6014)'>The Ode to Booze</a></span>
+            """);
+        await using var accounts = DesktopKit.Accounts(kol, DesktopKit.Store(AccountRole.Main));
+        using var provider = new DesktopLiveDataProvider(accounts);
+        var session = await provider.RequireSessionAsync(AccountRole.Main, "read skills");
+        var model = new SkillsEffectsViewModel(SkillsEffectsViewModel.FromCatalog([
+            new() { Id = 3012, Name = "Cannelloni Cocoon", Type = "noncombat", MpCost = 20 },
+            new() { Id = 6014, Name = "The Ode to Booze", Type = "noncombat" },
+            new() { Id = 7185, Name = "Soul Food", Type = "noncombat" },
+            new() { Id = 7598, Name = "%fn, sing a song of my prowess", Type = "noncombat" }]));
+
+        Assert.Empty(model.Skills);
+        Assert.Equal("Sign in to see your skills", model.SkillListMessage);
+        model.ApplyStatus(await session.Character.GetStatusAsync());
+        var skill = Assert.Single(model.Skills);
+        Assert.Equal((3012, "Cannelloni Cocoon · 20 MP"), (skill.Id, skill.Display));
+        Assert.Empty(model.SkillListMessage);
+        Assert.Equal(1, kol.Count("GET", "charsheet.php"));
+        model.ApplyStatus(null);
+        Assert.Empty(model.Skills);
+        Assert.Equal("Sign in to see your skills", model.SkillListMessage);
     }
 }

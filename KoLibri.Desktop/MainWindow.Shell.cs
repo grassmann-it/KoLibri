@@ -196,7 +196,6 @@ public partial class MainWindow
             if (chosen == _selectedRole || _accountRoleSelector is null) return;
             _selectedRole = chosen;                       // set first: the selection handler then sees no change
             _accountRoleSelector.SelectedIndex = chosen == AccountRole.Main ? 0 : 1;
-            if (_skillsEffectsModel is not null) _skillsEffectsModel.Role = chosen.ToString();
             ResetAccountViews();
             UpdatePageState(_activeSection);
         }

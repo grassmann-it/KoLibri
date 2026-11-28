@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
 using KoLibri.Desktop.ContextMenus;
 
 namespace KoLibri.Desktop;
@@ -44,6 +45,7 @@ public partial class DailyView : UserControl
         }
         _model = model;
         this.FindControl<ListBox>("DailyStepList")!.ItemsSource = model.Steps;
+        this.FindControl<ListBox>("DailyRows")!.ItemsSource = model.Rows;
         model.PropertyChanged += OnModelChanged;
         model.Rows.CollectionChanged += OnPlanChanged;
         model.Steps.CollectionChanged += OnPlanChanged;
@@ -62,7 +64,7 @@ public partial class DailyView : UserControl
     private void OnModelChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(DailyBriefingViewModel.SessionStale) or nameof(DailyBriefingViewModel.SessionBannerText)
-            or nameof(DailyBriefingViewModel.LoadState))
+            or nameof(DailyBriefingViewModel.LoadState) or nameof(DailyBriefingViewModel.SnapshotText))
             RenderPlan();
     }
 
@@ -75,6 +77,13 @@ public partial class DailyView : UserControl
         this.FindControl<TextBlock>("DailyStaleBannerText")!.Text = _model?.SessionBannerText ?? "";
         this.FindControl<Border>("DailyStepCard")!.IsVisible = !stale && _model?.Steps.Count > 0;
         this.FindControl<Border>("DailyBriefingTable")!.IsVisible = !stale && _model?.HasPlan == true;
+        var snapshot = this.FindControl<TextBlock>("DailySnapshotText")!;
+        var summary = this.FindControl<TextBlock>("DailySummaryText")!;
+        snapshot.Text = _model?.SnapshotText;
+        summary.Text = _model?.SummaryText;
+        snapshot.IsVisible = !string.IsNullOrEmpty(snapshot.Text);
+        summary.IsVisible = !string.IsNullOrEmpty(summary.Text);
+        this.FindControl<Border>("DailyBriefingCard")!.IsVisible = !stale && (snapshot.IsVisible || summary.IsVisible);
         var run = this.FindControl<Button>("DailyRunButton")!;
         var reason = _itemError ?? (stale || _model?.HasPlan != true
             ? "Sign in and refresh the daily briefing." : null);
@@ -85,7 +94,14 @@ public partial class DailyView : UserControl
 
     private void DailyItemControlsChanged(object? sender, RoutedEventArgs e)
     {
-        if (_itemControlsLoaded) ApplyItemSettings();
+        if (_itemControlsLoaded && ApplyItemSettings() is not null)
+        {
+            var error = this.FindControl<TextBlock>("DailyItemError")!;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (error.IsEffectivelyVisible) error.BringIntoView();
+            }, DispatcherPriority.Loaded);
+        }
     }
 
     internal string? ApplyItemSettings()

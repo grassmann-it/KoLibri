@@ -29,6 +29,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
     private readonly Func<DesktopSettings> _settings;
     private readonly Func<DateOnly> _today;
     private DesktopDailySnapshot? _lastLive;
+    private string? _snapshotText;
     private bool _sessionStale;
 
     public DailyBriefingViewModel(
@@ -76,14 +77,17 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
 
     public ObservableCollection<DailyBriefingRow> Rows { get; } = new();
 
-    /// <summary>The live numbers the plan was built from.</summary>
-    public string SnapshotText { get; private set; } = "—";
+    /// <summary>The live numbers the plan was built from, or the sign-in prompt for an empty signed-out plan.</summary>
+    public string SnapshotText => _snapshotText ?? (!HasSteps && !SessionStale && LoadState == DesktopLoadState.Empty
+        ? "Sign in to load today's steps." : string.Empty);
 
-    public string SummaryText => Rows.Count == 0
-        ? "No steps for today."
-        : $"{Rows.Count(x => x.IsOpen)} open · {Rows.Count - Rows.Count(x => x.IsOpen)} done";
+    public string SummaryText => HasPlan
+        ? $"{Rows.Count(x => x.IsOpen)} open · {Rows.Count - Rows.Count(x => x.IsOpen)} done"
+        : !HasSteps && _snapshotText is not null && !SessionStale && LoadState is DesktopLoadState.Ready or DesktopLoadState.Empty
+            ? "No steps for today." : string.Empty;
 
     public bool HasPlan => Rows.Count > 0;
+    private bool HasSteps => HasPlan || Steps.Count > 0;
 
     /// <summary>Loads the live numbers and builds the briefing rows.</summary>
     public async Task LoadAsync(bool forceRefresh = false, CancellationToken cancellationToken = default)
@@ -97,7 +101,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
             if (live is null)
             {
                 SessionStale = _provider is not null && await _provider.HasExpiredSessionAsync(_role, cancellationToken);
-                SnapshotText = SessionStale ? "The session has expired. Sign in again." : "Sign in to load today's steps.";
+                _snapshotText = null;
                 Rows.Clear();
                 Steps.Clear();
                 _lastLive = null;
@@ -108,7 +112,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
             _lastLive = live;
             RebuildSteps();
 
-            SnapshotText = $"{live.Meat:N0} Meat · {live.Adventures} adventures · Level {live.Level} · "
+            _snapshotText = $"{live.Meat:N0} Meat · {live.Adventures} adventures · Level {live.Level} · "
                 + $"{live.Leaves} Leaves · {live.Clovers} Clovers · {live.Permits} Permits · "
                 + $"{live.WorthlessItems} worthless items";
 
@@ -142,7 +146,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            LoadState = DesktopLoadState.Empty;
+            LoadState = DesktopLoadState.Canceled;
             throw;
         }
         catch (SessionExpiredException)
@@ -151,7 +155,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
             Rows.Clear();
             Steps.Clear();
             _lastLive = null;
-            SnapshotText = "The session has expired. Sign in again.";
+            _snapshotText = null;
             ErrorMessage = SessionBannerText;
             LoadState = DesktopLoadState.Error;
         }

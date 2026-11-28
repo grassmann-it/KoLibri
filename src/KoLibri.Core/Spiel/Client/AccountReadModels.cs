@@ -170,7 +170,7 @@ public sealed class KoLAccountReadClient : IAccountReadClient
     private IReadOnlyList<string>? _charsheetSkills;
     private DateTimeOffset _charsheetSkillsAt;
 
-    /// <summary>api.php status carries no skill list, so capacity skills come from charsheet.php (cached for an hour;
+    /// <summary>When api.php status has no skill list, the character's skills come from charsheet.php (cached for an hour;
     /// skills change rarely). A failed read leaves the last good list, or null: the limits then stay Unknown.</summary>
     private async Task<IReadOnlyList<string>?> ReadSkillsFromCharsheetAsync(CancellationToken cancellationToken)
     {

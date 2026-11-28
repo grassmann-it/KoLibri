@@ -26,8 +26,8 @@
             Classes="shell-header"
             BorderThickness="0,0,0,1"
             Padding="14,8">
-      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-        <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+      <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="12">
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
           <TextBlock Text="KoLibri"
                      FontSize="17"
                      FontWeight="Bold"
@@ -38,9 +38,9 @@
           <Button x:Name="NavInventory" Classes="menu-item" Content="Inventory" Tag="Inventory" Click="SectionClick" AutomationProperties.Name="Open inventory" />
           <Button x:Name="NavMall" Classes="menu-item" Content="Mall" Tag="Mall &amp; Shop" Click="SectionClick" AutomationProperties.Name="Open mall search and shop" />
           <Button x:Name="NavDaily" Classes="menu-item" Content="Daily" Tag="Daily" Click="SectionClick" AutomationProperties.Name="Open the daily routine" />
-        </WrapPanel>
+        </StackPanel>
 
-        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+        <StackPanel x:Name="HeaderActions" Grid.Column="1" Orientation="Horizontal" Spacing="8">
           <StackPanel Spacing="2" VerticalAlignment="Center">
             <TextBlock Text="Account" Classes="muted" FontSize="10" />
             <ComboBox x:Name="AccountRoleSelector"

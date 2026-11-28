@@ -63,6 +63,7 @@ public sealed partial class MainWindow
         _sidebarVersion++;
         _adventureLogin = null;
         _adventureLoginProblem = null;
+        _skillsEffectsModel?.ApplyStatus(null);
         UpdateEncounterActions();
     }
 
@@ -78,6 +79,7 @@ public sealed partial class MainWindow
         if (_adventureLogin?.IsExpired != true) return;
         _adventureLogin = null;
         _adventureLoginProblem = "The KoL session has expired. Sign in again in Settings.";
+        _skillsEffectsModel?.ApplyStatus(null);
         UpdateEncounterActions();
     }
 }

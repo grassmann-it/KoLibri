@@ -41,7 +41,9 @@ public sealed class SkillsEffectsViewModel : INotifyPropertyChanged
 {
     public const int MaxQuantity = 999;
 
-    private readonly IReadOnlyList<SkillRow> _all;
+    private readonly IReadOnlyList<SkillRow> _catalog;
+    private HashSet<string>? _knownSkills;
+    private bool _signedIn;
     private string _filter = "";
     private SkillRow? _selected;
     private int _quantity = 1;
@@ -54,8 +56,8 @@ public sealed class SkillsEffectsViewModel : INotifyPropertyChanged
 
     public SkillsEffectsViewModel(IEnumerable<SkillRow> skills)
     {
-        _all = skills.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
-        Skills = new ObservableCollection<SkillRow>(_all);
+        _catalog = skills.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        Skills = new ObservableCollection<SkillRow>();
         Effects = new ObservableCollection<EffectRow>();
     }
 
@@ -66,7 +68,7 @@ public sealed class SkillsEffectsViewModel : INotifyPropertyChanged
 
     /// <summary>Skills castable outside a fight, from the catalog tags (passive and combat-only skills are left out).</summary>
     public static IEnumerable<SkillRow> FromCatalog(IEnumerable<MafiaSkillRecord> records)
-        => records.Where(r => r.Name.Length > 0 && r.UsableOutsideCombat)
+        => records.Where(r => r.Name.Length > 0 && !r.Name.Contains('%') && r.UsableOutsideCombat)
             .Select(r => new SkillRow(r.Id, r.Name, r.MpCost, r.Type));
 
     public string Filter
@@ -74,10 +76,7 @@ public sealed class SkillsEffectsViewModel : INotifyPropertyChanged
         get => _filter;
         set
         {
-            if (!Set(ref _filter, value ?? "")) return;
-            Skills.Clear();
-            foreach (var skill in _all.Where(s => s.Name.Contains(_filter.Trim(), StringComparison.OrdinalIgnoreCase)))
-                Skills.Add(skill);
+            if (Set(ref _filter, value ?? "")) UpdateSkills();
         }
     }
 
@@ -93,11 +92,16 @@ public sealed class SkillsEffectsViewModel : INotifyPropertyChanged
         set { if (Set(ref _quantity, Math.Clamp(value, 1, MaxQuantity))) { CancelCast(); Notify(nameof(TotalMp)); } }
     }
 
-    /// <summary>Label of the account the cast would run as. Changing it discards a pending confirmation.</summary>
+    /// <summary>Label of the account the cast would run as. Changing it clears the previous character's skills.</summary>
     public string Role
     {
         get => _role;
-        set { if (_role == (value ?? "")) return; _role = value ?? ""; CancelCast(); }
+        set
+        {
+            if (!Set(ref _role, value ?? "")) return;
+            CancelCast();
+            ApplyStatus(null);
+        }
     }
 
     public int TotalMp => (_selected?.MpCost ?? 0) * _quantity;
@@ -106,14 +110,34 @@ public sealed class SkillsEffectsViewModel : INotifyPropertyChanged
     public string? PendingText { get => _pendingText; private set { if (Set(ref _pendingText, value)) Notify(nameof(HasPending)); } }
     public bool HasPending => _pendingText is not null;
     public string ResultText { get => _resultText; private set => Set(ref _resultText, value); }
+    public string SkillListMessage => !_signedIn ? "Sign in to see your skills"
+        : _knownSkills is null ? "Could not load your skills."
+        : Skills.Count == 0 ? "No skills to show." : string.Empty;
 
-    /// <summary>Takes the latest status: effect rows and the MP used for the "not enough MP" pre-check.</summary>
+    /// <summary>Takes the character's known skills, effect rows and MP from the latest status.</summary>
     public void ApplyStatus(Status? status)
     {
+        _signedIn = status is not null;
+        _knownSkills = status?.Skills?.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        UpdateSkills();
         Effects.Clear();
-        if (status is null) { _currentMp = -1; return; }
-        _currentMp = status.Mp;
-        foreach (var row in CharpaneState.FromStatus(status, "").Effects) Effects.Add(row);
+        _currentMp = status?.Mp ?? -1;
+        if (status is not null)
+            foreach (var row in CharpaneState.FromStatus(status, "").Effects) Effects.Add(row);
+    }
+
+    private void UpdateSkills()
+    {
+        var filter = _filter.Trim();
+        var visible = _knownSkills is null ? [] : _catalog.Where(skill => _knownSkills.Contains(skill.Name)
+            && skill.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (!Skills.SequenceEqual(visible))
+        {
+            if (!visible.Contains(SelectedSkill)) SelectedSkill = null;
+            Skills.Clear();
+            foreach (var skill in visible) Skills.Add(skill);
+        }
+        Notify(nameof(SkillListMessage));
     }
 
     /// <summary>Prepares the confirmation. Returns false (with a result text) when nothing can be cast.</summary>
@@ -159,8 +183,12 @@ public sealed class SkillsEffectsViewModel : INotifyPropertyChanged
             var outcome = await cast(pending.Skill.Id, pending.Times, cancellationToken).ConfigureAwait(true);
             var report = SkillCastReport.From(pending.Skill, pending.Times, outcome);
             ResultText = report.Message;
-            // Without a fresh status after the cast the MP pre-check is unknown until the next refresh.
-            ApplyStatus(outcome.After);
+            if (pending.Role == _role)
+            {
+                // A missing post-cast status leaves the MP pre-check unknown until the next refresh.
+                if (outcome.After is { } status) ApplyStatus(status);
+                else _currentMp = -1;
+            }
             return report;
         }
         catch (Exception exception)

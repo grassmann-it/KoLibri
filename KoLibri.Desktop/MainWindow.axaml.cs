@@ -60,6 +60,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     private bool _experimental;
     private bool _signInOffered;
     private Button? _navAdventure;
+    private readonly StackPanel? _headerActions;
     private ScrollViewer? _pageScroll;
     private readonly DesktopLiveDataProvider _live;
     private readonly KoLmafiaCatalog? _catalog;
@@ -128,8 +129,6 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     private Grid? _browserPage;
     private Button? _navBrowser;
     private ListBox? _dailyRows;
-    private TextBlock? _dailySnapshotText;
-    private TextBlock? _dailySummaryText;
     private TextBlock? _dailyStatusText;
 
     public MainWindow() : this(null)
@@ -154,6 +153,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _live = new DesktopLiveDataProvider(_accounts);
         _catalog = TryLoadCatalog();
         InitializeComponent();
+        _headerActions = this.FindControl<StackPanel>("HeaderActions");
         _charpaneView = ControlExtensions.FindControl<CharpaneView>(this, "CharacterPane");
         _adventuresView = ControlExtensions.FindControl<AdventuresView>(this, "AdventurePanel");
         _inventoryView = ControlExtensions.FindControl<InventoryView>(this, "InventoryTab");
@@ -222,8 +222,6 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _combatPreviewText = this.FindControl<TextBlock>("CombatPreviewText");
         _combatRunStatusText = this.FindControl<TextBlock>("CombatRunStatusText");
         _dailyRows = this.FindControl<ListBox>("DailyRows");
-        _dailySnapshotText = this.FindControl<TextBlock>("DailySnapshotText");
-        _dailySummaryText = this.FindControl<TextBlock>("DailySummaryText");
         _dailyStatusText = this.FindControl<TextBlock>("DailyStatusText");
         _themeToggleButton = this.FindControl<Button>("ThemeToggleButton");
         _statusText = this.FindControl<TextBlock>("StatusText");
@@ -373,8 +371,12 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
 
     private void UpdateResponsiveLayout(double width)
     {
-        // The menu bar stays in one row; only the content margin shrinks on
-        // narrow windows so the item list keeps as much width as possible.
+        if (_headerActions is not null)
+        {
+            var stackHeader = width < 980;
+            Grid.SetRow(_headerActions, stackHeader ? 1 : 0);
+            Grid.SetColumn(_headerActions, stackHeader ? 0 : 1);
+        }
         var compact = width > 0 && width < 1080;
         var margin = compact ? new Thickness(14, 12) : new Thickness(24, 16);
         if (_contentRoot is not null) _contentRoot.Margin = margin;
@@ -524,7 +526,6 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
 
         _selectedRole = ReadSelectedRole();
         StartupRole.WriteLast(_settingsStore, _selectedRole);
-        if (_skillsEffectsModel is not null) _skillsEffectsModel.Role = _selectedRole.ToString();
         ResetAccountViews();
         _browserPanel?.ResetForRoleChange();
         await OpenSectionAsync(_activeSection);
@@ -856,6 +857,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     /// </summary>
     private void ResetAccountViews()
     {
+        if (_skillsEffectsModel is not null) _skillsEffectsModel.Role = _selectedRole.ToString();
         InvalidateAdventureLogin();
         _encounterBrowser?.SelectAccount(_selectedRole);
         _locationPicker?.ClearAccess();
@@ -921,10 +923,8 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
 
         if (_arbitrageRows is not null) _arbitrageRows.ItemsSource = _arbitrage.Rows;
         if (_arbitrageRules is not null) _arbitrageRules.ItemsSource = _arbitrage.Rules;
-        if (_dailyRows is not null) _dailyRows.ItemsSource = _daily.Rows;
 
         _arbitrage.PropertyChanged += (_, _) => RenderAccountSummaries();
-        _daily.PropertyChanged += (_, _) => RenderAccountSummaries();
         RenderAccountSummaries();
         WireInventoryBrowser();
     }
@@ -939,8 +939,6 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     {
         if (_arbitrageSummaryText is not null) _arbitrageSummaryText.Text = _arbitrage.SummaryText;
         if (_arbitragePlanText is not null) _arbitragePlanText.Text = _arbitrage.PlanText;
-        if (_dailySnapshotText is not null) _dailySnapshotText.Text = _daily.SnapshotText;
-        if (_dailySummaryText is not null) _dailySummaryText.Text = _daily.SummaryText;
     }
 
     private void WireInventoryBrowser()

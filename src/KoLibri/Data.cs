@@ -27,6 +27,7 @@ namespace KoLibri
         public OrganState Inebriety { get; init; }
         public OrganState Spleen { get; init; }
         public IReadOnlyList<ActiveEffect> Effects { get; init; } = Array.Empty<ActiveEffect>();
+        internal IReadOnlyList<string>? Skills { get; init; }
         public int? FamiliarId { get; init; }
         public string? PathName { get; init; }
         public int? RoninTurnsRemaining { get; init; }
@@ -260,6 +261,7 @@ namespace KoLibri.Internal
                 Inebriety = new OrganState(s.Inebriety ?? 0, known ? s.InebrietyLimit : null),
                 Spleen = new OrganState(s.Spleen ?? 0, known ? s.SpleenLimit : null),
                 Effects = s.TimedEffects.Select(e => new ActiveEffect(data.EffectId(e.Name), e.Name, e.TurnsRemaining)).ToArray(),
+                Skills = s.Skills,
                 FamiliarId = int.TryParse(s.FamiliarId, NumberStyles.None, CultureInfo.InvariantCulture, out var fam) ? fam : null,
                 PathName = s.PathName,
                 RoninTurnsRemaining = s.RoninTurnsRemaining,

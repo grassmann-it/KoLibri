@@ -10,6 +10,7 @@
       <TextBlock Text="Skills" Classes="h3" />
       <TextBlock x:Name="CharacterResourceStatus" TextWrapping="Wrap" />
       <TextBox x:Name="SkillFilterBox" Watermark="Filter skills by name" Width="260" HorizontalAlignment="Left" />
+      <TextBlock x:Name="SkillListMessage" Classes="muted" />
       <ListBox x:Name="SkillList" Classes="compact" Height="190" MaxWidth="520" HorizontalAlignment="Left">
         <ListBox.ItemTemplate>
           <DataTemplate x:DataType="local:SkillRow">

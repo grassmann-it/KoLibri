@@ -67,6 +67,10 @@ public partial class SkillsEffectsView : UserControl
     private void Sync()
     {
         if (_model is not { } m) return;
+        var message = this.FindControl<TextBlock>("SkillListMessage")!;
+        message.Text = m.SkillListMessage;
+        message.IsVisible = message.Text.Length > 0;
+        this.FindControl<ListBox>("SkillList")!.IsVisible = m.Skills.Count > 0;
         this.FindControl<Border>("SkillConfirmPanel")!.IsVisible = m.HasPending;
         this.FindControl<TextBlock>("SkillConfirmText")!.Text = m.PendingText ?? "";
         this.FindControl<TextBlock>("SkillResultText")!.Text = m.ResultText;
