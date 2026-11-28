@@ -32,6 +32,15 @@ public sealed class EmbeddedBrowserBackendTests
         const string lateTrace = "   at Avalonia.Threading.Dispatcher.Send(...)\n   at Tmds.DBus.Protocol.DBusConnection.Observer.Emit(Exception exception)";
         var late = new TracedCancellation(lateTrace);
         Assert.True(ShutdownGuard.IsLateDBusCancellation(late, lifetimeExiting: true));
+        // The trace captured live on Linux (2026-11-27): Wait and InvokeImpl above Send.
+        const string liveTrace = "   at Avalonia.Threading.DispatcherOperation.Wait(TimeSpan timeout)\n"
+            + "   at Avalonia.Threading.DispatcherOperation.Wait()\n"
+            + "   at Avalonia.Threading.Dispatcher.InvokeImpl(DispatcherOperation operation, CancellationToken cancellationToken, TimeSpan timeout)\n"
+            + "   at Avalonia.Threading.Dispatcher.Send(SendOrPostCallback action, Object arg, Nullable`1 priority)\n"
+            + "   at Avalonia.Threading.AvaloniaSynchronizationContext.Send(SendOrPostCallback d, Object state)\n"
+            + "   at Tmds.DBus.Protocol.DBusConnection.Observer.Emit(Exception exception)\n"
+            + "   at Tmds.DBus.Protocol.DBusConnection.Observer.Dispose(Exception exception, Boolean removeObserver)";
+        Assert.True(ShutdownGuard.IsLateDBusCancellation(new TracedCancellation(liveTrace), lifetimeExiting: true));
         // While the app runs the same exception is a real error.
         Assert.False(ShutdownGuard.IsLateDBusCancellation(late, lifetimeExiting: false));
         // Other exceptions, or cancellations from elsewhere, still crash.

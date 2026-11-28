@@ -62,8 +62,11 @@ internal static class ShutdownGuard
         if (!lifetimeExiting || exception is not TaskCanceledException || exception.StackTrace is not { } trace)
             return false;
         var frames = trace.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return frames.Length > 0
-            && frames[0].StartsWith("at Avalonia.Threading.Dispatcher.Send(", StringComparison.Ordinal)
-            && frames.Any(frame => frame == "at Tmds.DBus.Protocol.DBusConnection.Observer.Emit(Exception exception)");
+        // Only Avalonia dispatcher frames (Wait, InvokeImpl, Send, the sync context) may sit above the DBus emit.
+        var emit = Array.IndexOf(frames, "at Tmds.DBus.Protocol.DBusConnection.Observer.Emit(Exception exception)");
+        if (emit <= 0) return false;
+        var above = frames[..emit];
+        return above.All(frame => frame.StartsWith("at Avalonia.Threading.", StringComparison.Ordinal))
+            && above.Any(frame => frame.StartsWith("at Avalonia.Threading.Dispatcher.Send(", StringComparison.Ordinal));
     }
 }
