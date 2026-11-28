@@ -272,13 +272,16 @@ namespace KoLibri
                     refused = true;
                     break;
                 }
-                catch (Exception exception) when (bought > 0)
+                catch (Exception exception) when (attemptedPost)
                 {
                     unclear = true;
-                    lines.Add(new PurchaseLine(planned.StoreId, current.UnitPrice, quantity, 0, exception.Message));
+                    var message = exception is OperationCanceledException
+                        ? "The purchase was cancelled while sending. Its outcome is unknown."
+                        : exception.Message;
+                    lines.Add(new PurchaseLine(planned.StoreId, current.UnitPrice, quantity, 0, message));
                     break;
                 }
-                if (result.Unverified)
+                if (result.Unverified || result.StatusCode is < 200 or >= 300)
                 {
                     unclear = true;
                     lines.Add(new PurchaseLine(planned.StoreId, current.UnitPrice, quantity, 0, result.Message));
@@ -304,9 +307,9 @@ namespace KoLibri
                     _session.RaiseItems(new[] { new InventoryItem(order.Item, fresh.Name, delta) }, ItemSource.Mall);
             }
             // A receipt still counts if verification fails or is cancelled.
-            catch (Exception exception) when (exception is KolibriException || bought > 0 || unclear)
+            catch (Exception)
             {
-                unclear |= bought > 0;
+                unclear = true;
             }
             // Shop sales can offset the debit. Only a larger debit contradicts the receipts.
             try
@@ -316,9 +319,9 @@ namespace KoLibri
                 unclear |= meatDelta > spent;
                 spent = Math.Max(spent, meatDelta);
             }
-            catch (Exception exception) when (exception is KolibriException || bought > 0 || unclear)
+            catch (Exception)
             {
-                unclear |= bought > 0;
+                unclear = true;
             }
             var statusOut = unclear ? PurchaseStatus.Unclear
                 : bought >= order.Quantity ? PurchaseStatus.Bought

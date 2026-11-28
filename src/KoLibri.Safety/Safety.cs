@@ -277,7 +277,7 @@ namespace KoLibri.Safety
         {
             if (!Reservations.TryGetValue(action, out var id)) return;
             using var fileLock = Json.Lock(_path);
-            var map = Load();
+            var map = LoadToday(out _);
             foreach (var (key, row) in map)
             {
                 if (row.Holds is null || !row.Holds.TryGetValue(id.Value, out var cost)
@@ -308,8 +308,20 @@ namespace KoLibri.Safety
             var map = Load();
             day = KolDay(_now());
             var prefix = day + "|";
-            foreach (var stale in map.Keys.Where(k => !k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+            // Carry open reservations forward so they still count and can be settled after rollover.
+            foreach (var (stale, usage) in map.Where(row => !row.Key.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+            {
                 map.Remove(stale);
+                if (usage.Holds is not { Count: > 0 }) continue;
+                var separator = stale.IndexOf('|');
+                if (separator < 0) continue;
+                var key = prefix + stale[(separator + 1)..];
+                var current = Current(map, key);
+                var holds = current.Holds ?? new();
+                foreach (var (id, hold) in usage.Holds)
+                    holds.Add(id, hold);
+                map[key] = current with { Holds = holds };
+            }
             return map;
         }
 

@@ -90,6 +90,27 @@ public sealed class CliDailyTests : IDisposable
         Assert.DoesNotContain(_kol.Requests, r => r.Method == "POST");
     }
 
+    [Fact]
+    public async Task Daily_Hermit_reconcile_leaves_the_file_intact_on_read_failure_or_no_match()
+    {
+        var path = Path.Combine(_state, "daily-done.json");
+        var saved = $$""" { "main:1001|day-shortener" : "{{KoLibri.Safety.UsageLedger.KolDay(DateTimeOffset.UtcNow)}}" } """;
+        File.WriteAllText(path, saved);
+        var (_, result, _) = await Run("hermit-reconcile", "--release");
+        Assert.False(result.GetProperty("resolved").GetBoolean());
+        Assert.Equal(saved, File.ReadAllText(path));
+
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Run("hermit-reconcile", "--settle"));
+            Assert.Contains("daily marker file", error.Message);
+            Assert.Contains("could not be read", error.Message);
+            Assert.IsAssignableFrom<IOException>(error.InnerException);
+        }
+        Assert.Equal(saved, File.ReadAllText(path));
+        Assert.DoesNotContain(_kol.Requests, r => r.Method == "POST");
+    }
+
     [Theory]
     [InlineData("campfire", "run --only campfire")]
     [InlineData("hermit", "run --only hermit")]

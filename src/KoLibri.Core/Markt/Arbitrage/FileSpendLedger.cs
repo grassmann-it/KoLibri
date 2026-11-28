@@ -839,8 +839,9 @@ public class FileSpendLedger
             }
             return entries;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
-                                      or InvalidOperationException or FormatException or ArgumentException)
+        catch (Exception e) when (e is not SpendLedgerException
+                                  && e is (IOException or UnauthorizedAccessException or JsonException
+                                      or InvalidOperationException or FormatException or ArgumentException))
         {
             throw new SpendLedgerException(
                 $"The ledger file '{_path}' is unreadable or unexpected ({e.Message}). Fix or remove it; purchases stay blocked until then.", e);

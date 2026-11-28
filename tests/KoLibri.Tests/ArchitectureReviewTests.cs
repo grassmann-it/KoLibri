@@ -43,6 +43,35 @@ public sealed class ArchitectureReviewTests : IDisposable
     }
 
     [Fact]
+    public async Task Budget_holds_survive_rollover_until_booked_or_released()
+    {
+        var path = Path.Combine(_state.FullName, "usage.json");
+        var rollover = new DateTimeOffset(2026, 11, 22, 3, 30, 0, TimeSpan.Zero);
+        var now = rollover.AddSeconds(-1);
+        var firstLedger = new UsageLedger(path, () => now);
+        var secondLedger = new UsageLedger(path, () => now);
+        var firstGuard = new BudgetGuard([new Budget(Main, 1_000)], firstLedger);
+        var secondGuard = new BudgetGuard([new Budget(Main, 1_000)], secondLedger);
+        var first = new GuardedAction(Main, GuardedActionKind.MallBuy, "first") { Meat = 600 };
+        var second = first with { Summary = "second" };
+        var released = first with { Summary = "released", Meat = 100 };
+        var fitsAfterRelease = first with { Summary = "fits after release", Meat = 400 };
+        firstLedger.Record(Main, 300, 0);
+        Assert.True((await firstGuard.CheckAsync(first, default)).Allowed);
+        Assert.True((await firstGuard.CheckAsync(released, default)).Allowed);
+
+        now = rollover;
+        secondLedger.Record(new AccountId("another"), 1, 0);
+        Assert.Equal(0, secondLedger.MeatSpentToday(Main));
+        Assert.False((await secondGuard.CheckAsync(second, default)).Allowed);
+        await firstGuard.CompletedAsync(first, succeeded: true, default);
+        Assert.Equal(600, secondLedger.MeatSpentToday(Main));
+        Assert.False((await secondGuard.CheckAsync(fitsAfterRelease, default)).Allowed);
+        await firstGuard.CompletedAsync(released, succeeded: false, default);
+        Assert.True((await secondGuard.CheckAsync(fitsAfterRelease, default)).Allowed);
+    }
+
+    [Fact]
     public async Task Cancelled_inventory_verification_counts_a_confirmed_purchase_against_the_budget()
     {
         using var cancellation = new CancellationTokenSource();

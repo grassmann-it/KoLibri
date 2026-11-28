@@ -87,6 +87,13 @@ public sealed record MemeShopRun(string Verdict, IReadOnlyList<MemeShopStep> Ste
     public PurchaseStatus? BaconStatus { get; init; }
 }
 
+internal sealed class MemeShopCanceledException(OperationCanceledException inner, int baconBought, long baconSpent)
+    : OperationCanceledException(inner.Message, inner, inner.CancellationToken)
+{
+    public int BaconBought { get; } = baconBought;
+    public long BaconSpent { get; } = baconSpent;
+}
+
 /// <summary>What one sent step did: state (done, already, failed), KoL's message and what was gained (items, Meat, effects).</summary>
 public sealed record DailyStepReport(string Step, string? Option, string State, string Message, IReadOnlyList<string> Gains);
 
@@ -279,10 +286,17 @@ public static class DailyRun
         var unclear = false;
         foreach (var step in plan.Steps)
         {
-            var (accepted, message, stepUnclear) = await ExecuteMemeStepAsync(session, pulls,
-                new DailyStep("choice", step.ChoiceId, step.OptionId), cancellationToken).ConfigureAwait(false);
-            steps.Add(new MemeShopStep(step.Description, accepted, message, stepUnclear));
-            if (stepUnclear) { unclear = true; break; }
+            try
+            {
+                var (accepted, message, stepUnclear) = await ExecuteMemeStepAsync(session, pulls,
+                    new DailyStep("choice", step.ChoiceId, step.OptionId), cancellationToken).ConfigureAwait(false);
+                steps.Add(new MemeShopStep(step.Description, accepted, message, stepUnclear));
+                if (stepUnclear) { unclear = true; break; }
+            }
+            catch (OperationCanceledException exception) when (spent > 0)
+            {
+                throw new MemeShopCanceledException(exception, bought, spent);
+            }
         }
         return new MemeShopRun(unclear ? "Unclear" : plan.Verdict, steps, bought, spent, 0, unclear) { BaconStatus = baconStatus };
     }

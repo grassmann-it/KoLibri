@@ -181,6 +181,9 @@ public sealed class MoneyPathTests
             clock.Value = rollover.AddSeconds(-1);
             Assert.False(ledger.TryReserve("Other", 100, 1_000, out _, out var error));
             Assert.Contains("clock", error);
+            Assert.Contains("2026-11-21", error);
+            Assert.Contains("2026-11-22", error);
+            Assert.DoesNotContain("remove", error, StringComparison.OrdinalIgnoreCase);
             if (path is not null) Assert.Equal(saved, File.ReadAllText(path));
 
             clock.Value = rollover;
