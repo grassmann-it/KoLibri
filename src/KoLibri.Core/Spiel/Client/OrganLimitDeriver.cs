@@ -144,19 +144,22 @@ public static class OrganLimitDeriver
         };
     }
 
-    /// <summary>Skill names found on a charsheet.php page: link text equal to a known capacity skill (a "(P)" suffix is ignored).
+    /// <summary>Available skill names found on a charsheet.php page (a "(P)" suffix is ignored).
     /// Returns null when the page has no skills section at all, so a login or error page is never read as "no skills".</summary>
     public static IReadOnlyList<string>? ParseCharsheetSkills(string html)
     {
         if (string.IsNullOrWhiteSpace(html) || html.IndexOf("Skills", StringComparison.OrdinalIgnoreCase) < 0) return null;
-        var found = new List<string>();
-        foreach (Match m in Regex.Matches(html, @"<a\b[^>]*>(?<t>[^<]{2,80})</a>", RegexOptions.IgnoreCase))
+        // The sheet also lists permanent skills that the current path cannot use.
+        html = Regex.Replace(html, """<span\b[^>]*\bid\s*=\s*['"]?permskills\b[^>]*>[\s\S]*?</span\s*>""", "", RegexOptions.IgnoreCase);
+        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match m in Regex.Matches(html, @"<a\b(?<attributes>[^>]*)>(?<text>[\s\S]*?)</a\s*>", RegexOptions.IgnoreCase))
         {
-            var name = NormalizeSkill(WebUtility.HtmlDecode(m.Groups["t"].Value));
-            if ((SkillModifiers.ContainsKey(name) || AmbiguousSkills.Contains(name)) && !found.Contains(name, StringComparer.OrdinalIgnoreCase))
+            var name = NormalizeSkill(WebUtility.HtmlDecode(Regex.Replace(m.Groups["text"].Value, "<[^>]*>", "")));
+            var skillLink = Regex.IsMatch(m.Groups["attributes"].Value, @"\b(?:desc_skill\.php\?whichskill=\d+|skill\(\d+\))", RegexOptions.IgnoreCase);
+            if (name.Length > 0 && (skillLink || SkillModifiers.ContainsKey(name) || AmbiguousSkills.Contains(name)))
                 found.Add(name);
         }
-        return found;
+        return found.ToArray();
     }
 
     private static string NormalizeSkill(string raw)

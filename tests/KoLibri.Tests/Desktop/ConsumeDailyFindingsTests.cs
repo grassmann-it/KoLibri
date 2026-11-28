@@ -276,12 +276,12 @@ public sealed class ConsumeDailyFindingsTests
     // ---- M5 / M6 / M7: catalog tags -----------------------------------------------------------------------------
 
     [Fact]
-    public void Cast_picker_uses_catalog_tags_and_keeps_names_that_start_with_a_symbol()
+    public void Cast_picker_uses_catalog_tags_and_hides_placeholder_names()
     {
         var names = SkillsEffectsViewModel.FromCatalog(Catalog.Skills).Select(s => s.Name).ToHashSet();
         Assert.DoesNotContain("Liver of Steel", names);          // passive
         Assert.DoesNotContain("Chronic Indigestion", names);     // combat only
-        Assert.Contains("%fn, sing a song of my prowess", names);
+        Assert.DoesNotContain("%fn, sing a song of my prowess", names);
     }
 
     [Fact]

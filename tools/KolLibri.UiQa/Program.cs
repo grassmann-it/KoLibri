@@ -69,6 +69,7 @@ async Task RunAsync()
             Application.Current.RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light;
             string P(string n) => $"{w}-{theme}-{n}";
             var set = (string name) => !(only is not null && !name.Contains(only));
+            CheckPrimaryNavigation(window);
 
             SeedFixtures(window);
             if (set("settings-signin")) Shot(window, P("settings-signin"));
@@ -123,12 +124,19 @@ async Task RunAsync()
             if (set("inventory-items") || set("inventory-gear") || set("inventory-skills") || set("charpane-skills"))
             {
                 await Section(window, "NavInventory"); SeedFixtures(window); await Pump(500); Shot(window, P("inventory-items"));
-                foreach (var v in new[] { "Gear", "Skills" })
-                {
-                    Click(window, $"InvView{v}"); await Pump(400); Shot(window, P($"inventory-{v.ToLower()}"));
-                }
-                SeedCharpane(window);
-                await Pump(300); Shot(window, P("charpane-skills"));
+                Click(window, "InvViewGear"); await Pump(400); Shot(window, P("inventory-gear"));
+                Click(window, "InvViewSkills"); await Pump(400);
+                var skills = window.FindControl<ListBox>("SkillList")!;
+                var message = window.FindControl<TextBlock>("SkillListMessage")!;
+                if (skills.Items.Count != 0 || !message.IsEffectivelyVisible || message.Text != "Sign in to see your skills")
+                    throw new InvalidOperationException("Signed-out Inventory Skills must show the sign-in prompt.");
+                Shot(window, P("inventory-skills-signed-out"));
+                SeedCharpane(window, withSkills: true);
+                await Pump(300);
+                if (!skills.Items.OfType<SkillRow>().Select(skill => skill.Name).SequenceEqual(["Cannelloni Cocoon", "The Ode to Booze"])
+                    || message.IsVisible)
+                    throw new InvalidOperationException("Inventory Skills must show the fixture character's castable skills.");
+                Shot(window, P("inventory-skills")); Shot(window, P("charpane-skills"));
                 Click(window, "InvViewItems");
             }
             else SeedCharpane(window);
@@ -137,12 +145,29 @@ async Task RunAsync()
                 await Section(window, "NavMall"); Shot(window, P("mall-empty"));
                 if (set("mall-results")) { await SeedMallResults(window); await Pump(500); Shot(window, P("mall-results")); }
                 if (set("mall-clover")) { await SeedCloverResults(window); await Pump(500); Shot(window, P("mall-clover")); }
-                if (set("mall-queued-buys")) { await SeedQueuedBuys(window); await Pump(900); Shot(window, P("mall-queued-buys")); }
+                if (set("mall-queued-buys"))
+                {
+                    await SeedQueuedBuys(window); await Pump(900);
+                    var mall = window.FindControl<MallSearchView>("MallSearch")!;
+                    CheckTextFits(mall.FindControl<TextBlock>("UnclearPurchasesText")!, mustWrap: w == 820);
+                    Shot(window, P("mall-queued-buys"));
+                }
             }
             if (set("daily") || set("daily-stale") || set("daily-invalid-cargo"))
             {
                 await Section(window, "NavDaily");
-                if (set("daily")) { SeedDaily(window, stale: false); await Pump(400); Shot(window, P("daily")); }
+                if (set("daily"))
+                {
+                    var snapshot = window.FindControl<TextBlock>("DailySnapshotText")!;
+                    var summary = window.FindControl<TextBlock>("DailySummaryText")!;
+                    if (!snapshot.IsEffectivelyVisible || snapshot.Text != "Sign in to load today's steps." || summary.IsVisible)
+                        throw new InvalidOperationException("Signed-out Daily must show the sign-in prompt.");
+                    Shot(window, P("daily-signed-out"));
+                    SeedDaily(window, stale: false); await Pump(400);
+                    if (snapshot.IsVisible || summary.Text != "3 open · 3 done")
+                        throw new InvalidOperationException("Populated Daily fixtures must replace the empty messages.");
+                    Shot(window, P("daily"));
+                }
                 SeedDaily(window, stale: true); await Pump(400); Shot(window, P("daily-stale"));
                 SeedDaily(window, stale: false);
                 await CheckDailyOptions(window, settings);
@@ -153,8 +178,13 @@ async Task RunAsync()
                     var error = window.FindControl<TextBlock>("DailyItemError")!;
                     if (!error.IsVisible || settings.Load().DailyCargoPockets != "621,484")
                         throw new InvalidOperationException("Invalid Cargo pockets must show an error and keep the last saved list.");
-                    error.FindAncestorOfType<ScrollViewer>()?.ScrollToEnd();
-                    await Pump(300);
+                    var scroll = window.FindControl<ScrollViewer>("PageScroll")!;
+                    var errorPosition = error.TranslatePoint(new Point(), scroll);
+                    if (errorPosition is not { } at || at.Y < -1 || at.Y + error.Bounds.Height > scroll.Viewport.Height + 1)
+                        throw new InvalidOperationException("Invalid Cargo input must bring the entire error into the page viewport.");
+                    var action = window.FindControl<ListBox>("DailyRows")!.GetVisualDescendants().OfType<TextBlock>()
+                        .Single(text => text.Text == "Pocket 4: onyx knight");
+                    CheckTextFits(action, mustWrap: false);
                     Shot(window, P("daily-invalid-cargo"));
                 }
             }
@@ -222,6 +252,24 @@ async Task RunAsync()
         }
     }
     finally { try { tmp.Delete(true); } catch { } }
+}
+
+static void CheckPrimaryNavigation(MainWindow window)
+{
+    var buttons = new[] { "NavAdventure", "NavInventory", "NavMall", "NavDaily" }
+        .Select(name => window.FindControl<Button>(name)!).ToArray();
+    var first = buttons[0].TranslatePoint(new Point(), window);
+    if (first is null || buttons.Any(button => button.TranslatePoint(new Point(), window) is not { } at ||
+        Math.Abs(at.Y - first.Value.Y) > 1 || at.X + button.Bounds.Width > window.ClientSize.Width))
+        throw new InvalidOperationException("The primary navigation must fit on one row.");
+}
+
+static void CheckTextFits(TextBlock text, bool mustWrap)
+{
+    var layout = text.TextLayout;
+    if (!text.IsEffectivelyVisible || layout.Width > text.Bounds.Width + 1 || layout.Height > text.Bounds.Height + 1 ||
+        layout.TextLines.Sum(line => line.Length) < text.Text?.Length || (mustWrap && layout.TextLines.Count < 2))
+        throw new InvalidOperationException($"Text does not fit {text.Bounds.Size} in {layout.TextLines.Count} line(s) ({layout.Width}×{layout.Height}): {text.Text}");
 }
 
 static async Task CheckDailyOptions(MainWindow window, DesktopSettingsStore settings)
@@ -296,7 +344,7 @@ static async Task CheckBrowserResize(MainWindow window, BrowserView browser)
     log.IsExpanded = false;
 }
 
-static void SeedCharpane(MainWindow w)
+static void SeedCharpane(MainWindow w, bool withSkills = false)
 {
     var now = DateTimeOffset.UtcNow;
     var status = new Status("QA Tester", 13, 2345678, 87, now)
@@ -306,7 +354,14 @@ static void SeedCharpane(MainWindow w)
         FamiliarId = 9, FamiliarWeight = 20,
         Effects = [new(71, "Ode to Booze", 14), new(0, "Ur-Kel's Aria of Annoyance", 120), new(0, "Polka of Plenty", 1)]
     };
-    w.FindControl<CharpaneView>("CharacterPane")!.Show(CharpaneState.FromStatus(status, "Main", now));
+    var charpane = CharpaneState.FromStatus(status, "Main", now);
+    if (withSkills)
+    {
+        typeof(Status).GetProperty("Skills", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(status,
+            new[] { "Cannelloni Cocoon", "The Ode to Booze", "%fn, sing a song of my prowess" });
+        typeof(MainWindow).GetMethod("ShowCharpane", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(w, [charpane, status]);
+    }
+    else w.FindControl<CharpaneView>("CharacterPane")!.Show(charpane);
 }
 
 static async Task Pump(int ms) => await Task.Delay(ms);

@@ -35,15 +35,14 @@
       </Grid>
     </Border>
 
-    <Border Classes="card">
+    <Border x:Name="DailyBriefingCard" Classes="card">
       <StackPanel Spacing="8">
         <TextBlock Text="Daily briefing" Classes="h2" />
         <TextBlock x:Name="DailySnapshotText"
-                   Text="—"
                    Classes="muted"
+                   TextWrapping="Wrap"
                    FontSize="13" />
         <TextBlock x:Name="DailySummaryText"
-                   Text="—"
                    Classes="muted"
                    FontSize="12" />
       </StackPanel>
@@ -52,8 +51,8 @@
     <Border x:Name="DailyBriefingTable" Classes="card" Padding="0" IsVisible="False">
       <Grid RowDefinitions="Auto,*">
         <Grid Grid.Row="0"
-              ColumnDefinitions="140,2*,3*,110"
-              ColumnSpacing="12" Margin="14,12,14,8">
+              ColumnDefinitions="112,2*,3*,84"
+              ColumnSpacing="10" Margin="12,12,12,8">
           <TextBlock Grid.Column="0" Text="Area" Classes="muted" FontSize="11" />
           <TextBlock Grid.Column="1" Text="Action" Classes="muted" FontSize="11" />
           <TextBlock Grid.Column="2" Text="Details" Classes="muted" FontSize="11" />
@@ -62,14 +61,15 @@
         <ListBox x:Name="DailyRows"
                  Grid.Row="1"
                  SelectionChanged="DailySelectionChanged"
+                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                  AutomationProperties.Name="Daily briefing">
           <ListBox.ItemTemplate>
             <DataTemplate x:DataType="local:DailyBriefingRow">
-              <Grid ColumnDefinitions="140,2*,3*,110" ColumnSpacing="10" Margin="0,3">
-                <TextBlock Grid.Column="0" Text="{Binding Surface}" FontWeight="SemiBold" />
-                <TextBlock Grid.Column="1" Text="{Binding Description}" />
+              <Grid ColumnDefinitions="112,2*,3*,84" ColumnSpacing="10" Margin="0,3">
+                <TextBlock Grid.Column="0" Text="{Binding Surface}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                <TextBlock Grid.Column="1" Text="{Binding Description}" TextWrapping="Wrap" />
                 <TextBlock Grid.Column="2" Text="{Binding Detail}" Classes="muted" TextWrapping="Wrap" />
-                <TextBlock Grid.Column="3" Text="{Binding State}" Classes="muted" />
+                <TextBlock Grid.Column="3" Text="{Binding State}" Classes="muted" TextWrapping="Wrap" />
               </Grid>
             </DataTemplate>
           </ListBox.ItemTemplate>
@@ -109,9 +109,9 @@
           <CheckBox x:Name="DailyPlayChess" IsCheckedChanged="DailyItemControlsChanged" Content="Play the fancy chess set (a lost game costs 10 adventures)"
                     IsChecked="False" Margin="16,0,8,0" />
         </WrapPanel>
+        <TextBlock x:Name="DailyItemError" Classes="error" FontSize="12" TextWrapping="Wrap" IsVisible="False" />
         <TextBlock x:Name="DailyCargoHint" Classes="muted" FontSize="12" TextWrapping="Wrap"
                    Text="By value picks the most valuable full pocket without a fight. List picks the first full pocket in your list. Each pocket can be emptied once per ascension." />
-        <TextBlock x:Name="DailyItemError" Classes="error" FontSize="12" TextWrapping="Wrap" IsVisible="False" />
         <TextBlock x:Name="DailyStatusText"
                    Text="Nothing executed yet."
                    Classes="muted"
