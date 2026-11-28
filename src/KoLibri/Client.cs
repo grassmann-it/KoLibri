@@ -91,7 +91,7 @@ namespace KoLibri
                 existing?.Account.Tags ?? Array.Empty<string>())
             { HasSession = true };
             var record = new AccountRecord(account, login.CookieHeader, options.RememberPassword ? password : null, login.ExpiresAt);
-            await SaveLoginAsync(record, cancellationToken).ConfigureAwait(false);
+            record = await SaveLoginAsync(record, options.Label, cancellationToken).ConfigureAwait(false);
             return await TrackAsync(new KolibriSession(this, record, LoginUserAgent)).ConfigureAwait(false);
         }
 
@@ -203,12 +203,14 @@ namespace KoLibri
         internal string LoginUserAgent => Options.UserAgent ?? CoreBasis.KoLUserAgent.Value;
 
         /// <summary>Saves the record of a fresh login together with the User-Agent that login used.</summary>
-        internal Task SaveLoginAsync(AccountRecord record, CancellationToken cancellationToken)
+        private async Task<AccountRecord> SaveLoginAsync(AccountRecord record, string? label, CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
-            return Store is RoleAccountStore roles
-                ? roles.SaveAsync(record, LoginUserAgent, cancellationToken)
-                : Store.SaveAsync(record with { UserAgent = LoginUserAgent }, cancellationToken);
+            if (Store is RoleAccountStore roles)
+                return await roles.SaveLoginAsync(record, LoginUserAgent, label, cancellationToken).ConfigureAwait(false);
+            record = record with { UserAgent = LoginUserAgent };
+            await Store.SaveAsync(record, cancellationToken).ConfigureAwait(false);
+            return record;
         }
 
         internal async Task<AccountRecord> SaveReconnectAsync(Account account, string? cookieHeader, DateTimeOffset? expiresAt,

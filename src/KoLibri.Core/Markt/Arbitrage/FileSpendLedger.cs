@@ -857,9 +857,9 @@ public class FileSpendLedger
     private static Entry? ForDay(Entry entry, string today)
     {
         if (entry.Day == today) return entry;
-        if (entry.Sending.Count == 0) return null;
+        if (entry.Sending.Count == 0 && entry.Unclear == 0) return null;
 
-        var carried = new Entry { Day = today, Revision = entry.Revision };
+        var carried = new Entry { Day = today, Revision = entry.Revision, Unclear = entry.Unclear };
         foreach (var (id, owner) in entry.Sending)
         {
             carried.Reservations.Add(id, entry.Reservations[id]);

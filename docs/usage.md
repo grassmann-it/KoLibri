@@ -40,8 +40,10 @@ kolibri adventure fight --action attack --until-end --execute --approval-token T
 
 `adventure run` fights with `--fight-action` (default `attack`; `run`, `skill:ID`, `item:ID`), bounded by
 `--max-fight-rounds` (30) and `--min-hp-percent` (20), and answers choices from `--choice-action CHOICE:OPTION` and
-the choice policy (below). Turtle Tamer encounters are clicked through by default. Planned, not merged yet:
-`--combat-rules`, `--recover-hp`, `--stop-item` and similar farm flags. <placeholder: update when merged>
+the choice policy (below). Farm runs support `--combat-rules` or `--combat-rules-file`, `--recover-hp`,
+`--recover-mp`, `--upkeep` and stop flags such as `--stop-item` and `--stop-on-turtle`. Turtle Tamer encounters are
+clicked through by default. `--max-recovery-adventures N` sets the paid-rest budget, which defaults to zero.
+See `kolibri adventure run --help` for flag syntax.
 
 ### Daily routine
 
@@ -61,11 +63,12 @@ kolibri --experimental arbitrage buy  --role mallbot --item 10881        # plan 
 kolibri --experimental arbitrage buy  --role mallbot --item 10881 --execute --approval-token TOKEN
 kolibri --experimental pricegun --item 10881
 kolibri --experimental crm --role mallbot
+kolibri --experimental reprice --role mallbot --item 10881
 ```
 
 `arbitrage buy` buys only up to `reference x (1 - margin)` (default margin 10 %), stays inside `--budget` and
-`--reserve`, sends at most one purchase POST per step and never retries an unclear step. An experimental
-`reprice` (price suggestions against the mall floor) is planned. <placeholder: update when merged>
+`--reserve`, sends at most one purchase POST per step and never retries an unclear step.
+`reprice` reports suggested prices against the mall floor. `compare` runs the report for specified items.
 
 ### Relay browser (debugging)
 

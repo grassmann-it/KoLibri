@@ -168,7 +168,9 @@ public sealed class MallReconcileTests
             a.MarkUnclear("Mallbot", 50);
             var dayOne = b.ReadUnclear("Mallbot");
             clock.Value = Now.AddDays(1);
-            Assert.False(b.Reconcile("Mallbot", dayOne, 0));   // the day changed: nothing is booked on day 2
+            Assert.False(b.Reconcile("Mallbot", dayOne, 0));
+            Assert.Equal(50, b.CountedToday("Mallbot"));
+            Assert.True(b.Reconcile("Mallbot", b.ReadUnclear("Mallbot"), 0));
             Assert.Equal(0, b.CountedToday("Mallbot"));
         }
         finally { Directory.Delete(dir, true); }

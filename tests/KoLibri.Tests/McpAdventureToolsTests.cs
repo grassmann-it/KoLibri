@@ -127,6 +127,42 @@ public sealed class McpAdventureToolsTests : IDisposable
         Assert.Equal(1, _kol.Count("POST", "adventure.php"));
     }
 
+    [Theory]
+    [InlineData(1, 0, 0)]
+    [InlineData(2, 1, 0)]
+    [InlineData(4, 1, 2)]
+    public async Task Gateway_limit_counts_adventure_choice_and_fight_posts(int limit, int choices, int fights)
+    {
+        ChoiceOpens();
+        _kol.On("POST choice.php", (_, _) => FakeKol.Redirect("fight.php"))
+            .On("GET fight.php", ActionTests.FightRound1)
+            .On("POST fight.php", ActionTests.FightRound1);
+
+        var payload = Structured(await Call("kol_adventure_run_execute", $$"""
+            {"locationId":"113","execute":true,"approvalToken":"t","choiceActions":"1234:1",
+             "fightActions":"attack","maxGatewaySteps":{{limit}}}
+            """));
+
+        Assert.Equal("StepLimitReached", payload.GetProperty("stopReason").GetString());
+        Assert.Equal(1, _kol.Count("POST", "adventure.php"));
+        Assert.Equal(choices, _kol.Count("POST", "choice.php"));
+        Assert.Equal(fights, _kol.Count("POST", "fight.php"));
+    }
+
+    [Fact]
+    public async Task Gateway_limit_covers_an_adventure_interstitial_retry()
+    {
+        _kol.On("POST adventure.php", (_, _) => FakeKol.Redirect("main.php"))
+            .On("GET main.php", "<html><body>Daily Reminders</body></html>");
+
+        var payload = Structured(await Call("kol_adventure_run_execute", """
+            {"locationId":"113","execute":true,"approvalToken":"t","maxGatewaySteps":1}
+            """));
+
+        Assert.Equal("StepLimitReached", payload.GetProperty("stopReason").GetString());
+        Assert.Equal(1, _kol.Count("POST", "adventure.php"));
+    }
+
     [Fact]
     public async Task A_fight_without_an_allowed_action_stops_the_run_without_attacking()
     {
@@ -197,6 +233,27 @@ public sealed class McpAdventureToolsTests : IDisposable
         Assert.False(payload.GetProperty("executed").GetBoolean());
         Assert.Equal("Complete", payload.GetProperty("stopReason").GetString());
         Assert.DoesNotContain(_kol.Requests, r => r.Method == "POST");
+    }
+
+    [Fact]
+    public async Task Choice_chain_caps_oversized_requests_at_ten_submits()
+    {
+        var choiceId = "1234";
+        string Page() => ActionTests.ChoicePage.Replace("1234", choiceId);
+        _kol.On("GET main.php", (_, _) => FakeKol.Redirect("choice.php"))
+            .On("GET choice.php", (_, _) => FakeKol.Html(Page()))
+            .On("POST choice.php", (_, _) =>
+            {
+                choiceId = choiceId == "1234" ? "1235" : "1234";
+                return FakeKol.Html(Page());
+            });
+
+        var payload = Structured(await Call("kol_choice_chain_execute", """
+            {"runId":"r","choiceActions":"1234:1,1235:1","execute":true,"approvalToken":"t","maxChoices":1000}
+            """));
+
+        Assert.Equal("ChoiceLimitReached", payload.GetProperty("stopReason").GetString());
+        Assert.Equal(10, _kol.Count("POST", "choice.php"));
     }
 
     [Fact]

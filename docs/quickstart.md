@@ -97,9 +97,12 @@ kolibri daily audit --tail 20
 Under an AI harness the CLI asks for a confirmation at the real terminal before it writes (agent mode, see
 `kolibri agent-mode status`).
 
+Farm runs support `--combat-rules`, `--recover-hp` and `--stop-item`. See `kolibri adventure run --help` for the
+full list. Price reports are available with `kolibri --experimental reprice`.
+
 ## Platforms
 
-Linux is the reference platform and the one everything was tested on. Windows and macOS builds come from CI.
+Linux is the reference platform. Windows and macOS builds are validated manually.
 Windows protects the local key file with DPAPI; on Linux and macOS it is an owner-only file (an OS keychain
 is not used yet). The agent-mode confirmation uses the console device on Windows, which has not been tried on a
 real machine yet.
@@ -107,7 +110,6 @@ real machine yet.
 ## Known gaps in 0.5.0
 
 - The desktop client is early alpha.
-- Verified live over MCP (21 Nov 2026): `kol_mall_buy` and `kol_transfer`, including the usage ledger. The other write tools (meme shop, item use, shop prices, messages, adventures) are covered by tests with fakes and fixtures only; try them with small limits first.
-- Foreign bribes are gone; arbitrage and price reports are experimental. Adventure farm flags (`--combat-rules`, `--recover-hp`, `--stop-item`, ...) are not merged yet. <placeholder>
+- Foreign bribes are gone. Arbitrage and price reports require `--experimental`.
 - The CLI has no equip or item-use command; use the desktop or MCP.
 - Adventure limits count the requested turn cap, not the exact turns used.

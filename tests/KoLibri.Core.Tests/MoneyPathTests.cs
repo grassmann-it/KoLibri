@@ -53,9 +53,9 @@ public sealed class MoneyPathTests
     }
 
     [Theory]
-    [InlineData("settle", 300, 0)]
-    [InlineData("unclear", 500, 500)]
-    [InlineData("release", 0, 0)]
+    [InlineData("settle", 360, 60)]
+    [InlineData("unclear", 560, 560)]
+    [InlineData("release", 60, 60)]
     [InlineData("reconcile", 200, 0)]
     public void Core_and_Extras_preserve_in_flight_reservations_across_rollover(string finish, long counted, long unclear)
     {
@@ -82,14 +82,14 @@ public sealed class MoneyPathTests
             CheckSendingFile(730);
 
             clock.Value = rollover;
-            Assert.Equal(500, core.CountedToday("Mallbot"));
+            Assert.Equal(560, core.CountedToday("Mallbot"));
             var current = core.ReadUnclear("Mallbot");
             Assert.Equal(before.Revision, current.Revision);
             Assert.Equal("2026-11-22", current.Day);
-            Assert.Equal(0, current.Total);
+            Assert.Equal(60, current.Total);
             Assert.False(core.TryReserve("Mallbot", 501, 1_000, out _, out _));
             core.Add("Other", 1);
-            CheckSendingFile(500);
+            CheckSendingFile(560);
 
             if (finish == "reconcile")
             {
@@ -125,6 +125,36 @@ public sealed class MoneyPathTests
             }
         }
         finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void Unclear_purchase_survives_multiple_rollovers_until_reconciled()
+    {
+        var dir = TempDir();
+        try
+        {
+            var path = Path.Combine(dir, "mall.json");
+            var clock = new MovableClock(Now);
+            var writer = new ExtrasLedger(path, clock);
+            var reader = new SharedMallSpendLedger(path, clock);
+            writer.Add("mallbot", 100);
+            Assert.True(writer.TryReserve("mallbot", 400, 1_000, out var purchase, out _));
+            Assert.True(writer.BeginSend(ref purchase, 1_000, out _));
+            writer.MarkUnclear(purchase);
+
+            clock.Value = Now.AddDays(1);
+            reader.Add("other", 1);
+            Assert.Equal(400, reader.CountedToday("mallbot"));
+            clock.Value = Now.AddDays(2);
+            var unclear = reader.ReadUnclear("mallbot");
+            Assert.Equal(400, unclear.Unclear);
+            Assert.True(reader.Reconcile("mallbot", unclear, 300));
+            Assert.Equal(300, writer.CountedToday("mallbot"));
+
+            clock.Value = Now.AddDays(3);
+            Assert.Equal(0, reader.CountedToday("mallbot"));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
     }
 
     [Fact]
@@ -989,9 +1019,9 @@ public sealed class MoneyPathTests
             Assert.Equal(700, dayOne.Total);
 
             clock.Value = Now.AddDays(1);
-            a.Reserve("mallbot", 700);   // the same amount unclear again on day 2
-            a.MarkUnclear("mallbot", 700);
-            Assert.Equal(dayOne.Unclear, b.ReadUnclear("mallbot").Unclear);
+            var dayTwo = b.ReadUnclear("mallbot");
+            Assert.NotEqual(dayOne.Day, dayTwo.Day);
+            Assert.Equal(dayOne.Unclear, dayTwo.Unclear);
 
             Assert.False(b.Reconcile("mallbot", dayOne, 0));
             Assert.Equal(700, new ArbitrageSpendLedger(path, new MovableClock(Now.AddDays(1))).UnclearAmount("mallbot"));

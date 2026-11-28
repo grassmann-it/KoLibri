@@ -489,6 +489,8 @@ public static class DailyRun
             var row = page.Find(item);
             if (row is null)
             {
+                if (!page.ConfirmsUnavailable(item))
+                    return (false, $"Could not verify whether the meme shop offers '{item}'.", false, false);
                 // KoL removes a daily item from the shop once it was bought.
                 session.Daily.MarkDone(Markers.MemeBuy(item));
                 return (false, $"'{item}' is not on offer; already bought today.", false, true);
@@ -583,7 +585,12 @@ internal sealed class FreePulls(KolibriSession session)
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     public async Task<MemeShopPage> ReadMemeShopAsync(CancellationToken ct)
-        => MemeShopPage.Parse((await GetAsync("shop.php?whichshop=" + MemeShopCatalog.ShopId, ct).ConfigureAwait(false)).Body);
+    {
+        var answer = await GetAsync("shop.php?whichshop=" + MemeShopCatalog.ShopId, ct).ConfigureAwait(false);
+        if (!answer.IsSuccess || answer.Location is not null)
+            throw new KolibriException($"Could not read the meme shop (HTTP {answer.StatusCode}).");
+        return MemeShopPage.Parse(answer.Body);
+    }
 
     public Task<FreePullResult> BuyMemeShopRowAsync(int rowId, string pwd, CancellationToken ct)
         => GetResultAsync($"shop.php?whichshop={MemeShopCatalog.ShopId}&action=buyitem&quantity=1&whichrow={rowId.ToString(CultureInfo.InvariantCulture)}&pwd={pwd}", ct);

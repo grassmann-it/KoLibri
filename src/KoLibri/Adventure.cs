@@ -61,13 +61,14 @@ namespace KoLibri
         public Task<FightRound> FightAsync(CombatAction action, CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(action);
+            ValidateAction(action);
             var guarded = new GuardedAction(_session.Account.Id, GuardedActionKind.Fight, $"fight: {Describe(action)}")
             {
                 Item = action.Kind == CombatActionKind.Item && action.Id is { } item ? new ItemRef(item) : null,
                 Quantity = 1,
-                Path = "fight.php"
+                Path = "fight.php",
+                Binding = FightBinding(action)
             };
-            ValidateAction(action);
             var before = action.Before;
             return _session.GuardAsync(guarded, async () =>
             {
@@ -85,7 +86,8 @@ namespace KoLibri
             var action = new GuardedAction(_session.Account.Id, GuardedActionKind.Choice, $"choice {choiceId} option {option}")
             {
                 Quantity = 1,
-                Path = "choice.php"
+                Path = "choice.php",
+                Binding = FormattableString.Invariant($"choice:{choiceId}:{option}")
             };
             return _session.GuardAsync(action, () => ChooseCoreAsync(choiceId, option, cancellationToken), _ => true, cancellationToken);
         }
@@ -104,19 +106,38 @@ namespace KoLibri
             var recoverySteps = new List<RecoveryStep>();
             var recoveryAdventures = 0;
             Inventory? baseline = null;
+            var postsLeft = request.MaxGatewayPosts;
 
-            RunResult Finish(RunStopReason reason, string? detail, Encounter? open = null)
+            RunResult Finish(RunStopReason reason, string? detail, Encounter? open = null, bool gatewayLimitReached = false)
             {
                 // Costly rests spend adventures that are not turns of the run; they are reported on their own.
                 var spent = start is not null && last is not null ? Math.Max(0, start.Adventures - last.Adventures - recoveryAdventures) : 0;
                 return new RunResult(reason, spent, encounters.ToArray(), detail)
                 {
                     Open = open,
+                    GatewayLimitReached = gatewayLimitReached,
                     RecoverySteps = recoverySteps.ToArray(),
                     RecoveryAdventuresSpent = recoveryAdventures,
                     Items = Merge(items),
                     MeatGained = meat
                 };
+            }
+
+            RunResult GatewayLimit(Encounter? open = null)
+            {
+                var reason = open switch
+                {
+                    ChoiceEncounter => RunStopReason.NeedsChoice,
+                    FightEncounter => RunStopReason.NeedsCombat,
+                    _ => RunStopReason.Error
+                };
+                return Finish(reason, "The gateway POST limit was reached.", open, gatewayLimitReached: true);
+            }
+
+            Task<Encounter> StartAdventureAsync()
+            {
+                postsLeft--;
+                return AdventureAsync(request.Location, cancellationToken);
             }
 
             try
@@ -141,6 +162,8 @@ namespace KoLibri
                     {
                         if (turnsStarted >= request.MaxTurns)
                             return Finish(RunStopReason.TurnsDone, null);
+                        if (postsLeft == 0)
+                            return GatewayLimit();
                         // Recovery and upkeep run between turns only, never in the middle of a fight/choice chain.
                         var recovered = await RecoverAsync(request.Recovery, request.MaxRecoveryStepsPerTurn, last, recoverySteps,
                             request.MaxRecoveryAdventures - recoveryAdventures, cancellationToken).ConfigureAwait(false);
@@ -153,7 +176,7 @@ namespace KoLibri
                         if (last.Adventures <= 0)
                             return Finish(RunStopReason.Blocked, "No adventures left.");
                         var before = last;
-                        encounter = await AdventureAsync(request.Location, cancellationToken).ConfigureAwait(false);
+                        encounter = await StartAdventureAsync().ConfigureAwait(false);
                         turnsStarted++;
                         if (encounter is BlockedEncounter { Reason: BlockReason.Other } empty
                             && empty.Title is InterstitialTitle or NothingOpenTitle)
@@ -170,7 +193,12 @@ namespace KoLibri
                             {
                                 // KoL's one-time interstitial after a login: one retry, only on the first start and only
                                 // when no turn was spent.
-                                encounter = await AdventureAsync(request.Location, cancellationToken).ConfigureAwait(false);
+                                if (postsLeft == 0)
+                                {
+                                    encounters.Add(empty);
+                                    return GatewayLimit();
+                                }
+                                encounter = await StartAdventureAsync().ConfigureAwait(false);
                             }
                             else
                             {
@@ -188,7 +216,11 @@ namespace KoLibri
                         encounters.Add(encounter);
                         if (encounter is FightEncounter)
                         {
-                            var fight = await FightToEndAsync(request.Combat, request.MaxRoundsPerFight, cancellationToken).ConfigureAwait(false);
+                            if (postsLeft == 0)
+                                return GatewayLimit(encounter);
+                            var maxRounds = Math.Min(request.MaxRoundsPerFight, postsLeft ?? int.MaxValue);
+                            var fight = await FightToEndAsync(request.Combat, maxRounds, cancellationToken).ConfigureAwait(false);
+                            postsLeft -= fight.Rounds.Count;
                             items.AddRange(fight.Items);
                             meat += fight.Meat;
                             switch (fight.Outcome)
@@ -198,6 +230,8 @@ namespace KoLibri
                                     return Finish(RunStopReason.Defeat, $"Lost the fight against {fight.MonsterName}.");
                                 case FightOutcome.Stopped:
                                     last = await _session.StatusAsync(cancellationToken).ConfigureAwait(false);
+                                    if (postsLeft == 0)
+                                        return GatewayLimit(_fight);
                                     return Finish(RunStopReason.NeedsCombat,
                                         fight.Rounds.Count >= request.MaxRoundsPerFight
                                             ? $"The fight round limit ({request.MaxRoundsPerFight}) was reached; the fight is still open."
@@ -239,6 +273,9 @@ namespace KoLibri
                                 return Finish(RunStopReason.Error,
                                     $"More than {MaxChoicesPerTurn} choices in one turn (last: choice {choice.ChoiceId}); stopping instead of looping. The choice is still open.", choice);
                             }
+                            if (postsLeft == 0)
+                                return GatewayLimit(choice);
+                            postsLeft--;
                             encounter = await ChooseAsync(choice.ChoiceId, option, cancellationToken).ConfigureAwait(false);
                             if (encounter is NonCombatEncounter reward)
                             {
@@ -974,6 +1011,17 @@ namespace KoLibri
             _ => action.Kind.ToString().ToLowerInvariant()
         };
 
+        private static string FightBinding(CombatAction action) => action.Kind switch
+        {
+            CombatActionKind.Skill => FormattableString.Invariant($"skill:{action.Id}"),
+            CombatActionKind.Item => FormattableString.Invariant($"item:{action.Id}:{action.SecondId}"),
+#pragma warning disable KOLIBRI0001
+            CombatActionKind.Macro => "macro:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes(CombatMacroText.Normalize(action.Macro!)))),
+#pragma warning restore KOLIBRI0001
+            _ => action.Kind.ToString()
+        };
+
         private static string Id(int? id) => (id ?? 0).ToString(CultureInfo.InvariantCulture);
         private static int Delta(int? before, int? after) => before is { } b && after is { } a && b > a ? b - a : 0;
         private static int? ParseInt(string text)
@@ -1039,6 +1087,7 @@ namespace KoLibri
         public IChoiceResolver Choices { get; init; } = ChoiceResolvers.AlwaysAsk;
         public IReadOnlyList<StopCondition> StopWhen { get; init; } = Array.Empty<StopCondition>();
         public int MaxRoundsPerFight { get; init; } = 30;
+        internal int? MaxGatewayPosts { get; init; }
         /// <summary>Erholung und Upkeep vor jedem neuen Zug (nicht mitten in einer Kette). Standard: keine.</summary>
         public IRecoveryPolicy Recovery { get; init; } = RecoveryPolicies.None;
         /// <summary>Obergrenze der Erholungsschritte vor einem Zug.</summary>
@@ -1084,6 +1133,7 @@ namespace KoLibri
 
     public sealed record RunResult(RunStopReason StopReason, int TurnsSpent, IReadOnlyList<Encounter> Encounters, string? Detail)
     {
+        internal bool GatewayLimitReached { get; init; }
         /// <summary>Offene Begegnung bei NeedsChoice/NeedsCombat: dort kann ein Mensch weitermachen.</summary>
         public Encounter? Open { get; init; }
         public IReadOnlyList<InventoryItem> Items { get; init; } = Array.Empty<InventoryItem>();

@@ -138,6 +138,8 @@ public sealed class AutoCombatDailyBridge
             var row = page.Find(item);
             if (row is null)
             {
+                if (!page.ConfirmsUnavailable(item))
+                    return (false, $"Could not verify whether the meme shop offers '{item}'.", false);
                 // KoL removes a daily item from the shop once it was bought.
                 doneStore?.MarkDone(accountKey, DailyDoneStore.MemeBuy(item));
                 return (false, $"'{item}' is not on offer; already bought today.", false);
