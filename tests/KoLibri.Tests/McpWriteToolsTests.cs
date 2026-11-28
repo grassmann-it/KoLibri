@@ -132,6 +132,73 @@ public sealed class McpWriteToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task Confirmed_MCP_purchase_consumes_budget_when_inventory_verification_is_cancelled()
+    {
+        using var cts = new CancellationTokenSource();
+        var token = Token(budget: 100);
+        var grantId = _grants.FindByToken(token)!.Id;
+        var kol = Desktop.MallKit.Kol(100, "{}")
+            .On("POST mallstore.php", "You acquire an item: <b>11-leaf clover</b>. You spent 100 Meat.")
+            .On("GET api.php?what=inventory", (_, _) =>
+            {
+                cts.Cancel();
+                throw new OperationCanceledException(cts.Token);
+            });
+        await using var accounts = McpTest.Accounts(kol, McpTest.BothRoles(), _dir);
+        var server = new KolibriMcpServer(accounts, new KolibriMcpServerOptions { ExperimentalTools = true });
+        server.EnableWriteTools(_gate, new KolibriClientActions(accounts));
+        server.Authorizer = McpAccessPolicy.ForToken(_gate, () => McpRequestContext.Token, "Main");
+        const string args = "{\"itemId\":10881,\"itemName\":\"11-leaf clover\",\"quantity\":1,\"maxPricePerUnit\":100";
+        var preview = await CallAsync(token, "kol_mall_buy", args + "}", server: server);
+        Assert.False(preview.Error, preview.Body.GetRawText());
+        var plan = preview.Body.GetProperty("planId").GetString();
+
+        var result = await CallAsync(token, "kol_mall_buy", args + $",\"planId\":\"{plan}\"}}", cts.Token, server);
+
+        Assert.True(cts.IsCancellationRequested);
+        Assert.True(result.Error);
+        Assert.Equal(100, new UsageLedger(Path.Combine(_dir, "u.jsonl")).UsedToday(grantId, Rights.MallBuy));
+        Assert.True((await CallAsync(token, "kol_mall_buy", args + "}", server: server)).Error);
+        Assert.Single(Desktop.MallKit.Purchases(kol));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task MCP_mall_keeps_the_hold_for_a_lost_reply_only_after_dispatch(bool dispatched, bool httpError)
+    {
+        var token = Token(budget: 100);
+        var grantId = _grants.FindByToken(token)!.Id;
+        var kol = new FakeKol { Meat = 1_000_000 }
+            .On("POST mall.php", Desktop.MallKit.SearchPage(100))
+            .On("GET api.php?what=inventory", (_, _) => dispatched
+                ? FakeKol.Html("{}")
+                : throw new HttpRequestException("Inventory reply lost before the purchase."))
+            .On("POST mallstore.php", (_, _) => httpError
+                ? FakeKol.Html("", System.Net.HttpStatusCode.BadGateway)
+                : throw new HttpRequestException("Purchase reply lost."));
+        await using var accounts = McpTest.Accounts(kol, McpTest.BothRoles(), _dir);
+        var server = new KolibriMcpServer(accounts, new KolibriMcpServerOptions { ExperimentalTools = true });
+        server.EnableWriteTools(_gate, new KolibriClientActions(accounts));
+        server.Authorizer = McpAccessPolicy.ForToken(_gate, () => McpRequestContext.Token, "Main");
+        const string args = "{\"itemId\":10881,\"itemName\":\"11-leaf clover\",\"quantity\":1,\"maxPricePerUnit\":100";
+        var preview = await CallAsync(token, "kol_mall_buy", args + "}", server: server);
+        Assert.False(preview.Error, preview.Body.GetRawText());
+        var plan = preview.Body.GetProperty("planId").GetString();
+
+        var result = await CallAsync(token, "kol_mall_buy", args + $",\"planId\":\"{plan}\"}}", server: server);
+
+        Assert.True(result.Error);
+        var restarted = new UsageLedger(Path.Combine(_dir, "u.jsonl"));
+        Assert.Equal(dispatched ? 100 : 0, restarted.UsedToday(grantId, Rights.MallBuy));
+        Assert.Equal(dispatched ? new long[] { 100 } : [], restarted.Unreconciled(grantId).Select(entry => entry.Amount));
+        var next = await CallAsync(token, "kol_mall_buy", args + "}", server: server);
+        Assert.Equal(dispatched, next.Error);
+        Assert.Equal(dispatched ? 1 : 0, Desktop.MallKit.Purchases(kol).Count);
+    }
+
+    [Fact]
     public async Task Buy_checks_role_and_right_before_opening_the_account()
     {
         var mainOnly = _grants.Create("ai", ["Main"], new Dictionary<string, RightLimit>
@@ -202,8 +269,10 @@ public sealed class McpWriteToolsTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task Transfer_cancellation_waiting_for_the_action_lane_releases_both_holds()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Transfer_interrupted_in_the_action_lane_releases_both_holds(bool httpTimeout)
     {
         using var cts = new CancellationTokenSource();
         var token = Token();
@@ -219,7 +288,15 @@ public sealed class McpWriteToolsTests : IDisposable
             }
         };
         using var transport = new HeldActionLane(kol);
-        await using var accounts = new McpAccounts(TestClient.Create(transport, McpTest.BothRoles(), guard, _dir));
+        await using var accounts = new McpAccounts(new KolibriOptions
+        {
+            HttpHandler = transport,
+            AccountStore = McpTest.BothRoles(),
+            ActionGuard = guard,
+            StateDirectory = _dir,
+            DisableLimiterForTests = true,
+            RequestTimeout = TimeSpan.FromSeconds(httpTimeout ? 1 : 30)
+        });
         var server = new KolibriMcpServer(accounts, new KolibriMcpServerOptions { ExperimentalTools = true });
         server.EnableWriteTools(_gate, new KolibriClientActions(accounts));
         server.Authorizer = McpAccessPolicy.ForToken(_gate, () => McpRequestContext.Token, "Main");
@@ -229,8 +306,8 @@ public sealed class McpWriteToolsTests : IDisposable
         var plan = preview.Body.GetProperty("planId").GetString();
 
         await using var session = await accounts.OpenAsync(AccountRole.Main);
+        session.Http.Timeout = Timeout.InfiniteTimeSpan;
         var occupyingLane = session.Http.PostAsync("hold.php", null);
-        OperationCanceledException cancelled;
         try
         {
             await transport.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -239,8 +316,19 @@ public sealed class McpWriteToolsTests : IDisposable
             Assert.False(execute.IsCompleted);
             Assert.Equal(100, _ledger.UsedToday(grantId, Rights.TransferMeat));
             Assert.Equal(2, _ledger.UsedToday(grantId, Rights.TransferItems));
-            cts.CancelAfter(TimeSpan.FromMilliseconds(100));
-            cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execute.WaitAsync(TimeSpan.FromSeconds(5)));
+            if (httpTimeout)
+            {
+                var result = await execute.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(result.Error, result.Body.GetRawText());
+                Assert.False(result.Body.GetProperty("confirmed").GetBoolean());
+                Assert.False(cts.IsCancellationRequested);
+            }
+            else
+            {
+                cts.CancelAfter(TimeSpan.FromMilliseconds(100));
+                var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execute.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.False(Mailbox.MayHaveDispatched(cancelled));
+            }
         }
         finally
         {
@@ -248,7 +336,6 @@ public sealed class McpWriteToolsTests : IDisposable
             using var held = await occupyingLane;
         }
 
-        Assert.False(Mailbox.MayHaveDispatched(cancelled));
         Assert.Equal(0, kol.Count("POST", "sendmessage.php"));
         var restarted = new UsageLedger(Path.Combine(_dir, "u.jsonl"));
         Assert.Equal(0, restarted.UsedToday(grantId, Rights.TransferMeat));
@@ -497,6 +584,51 @@ public sealed class McpWriteToolsTests : IDisposable
         await RunAsync(token, "kol_meme_shop", "{\"topUpBacon\":true,\"maxBaconPrice\":500}");
         Assert.Equal(1_200, _ledger.UsedToday(_grants.FindByToken(token)!.Id, Rights.MallBuy));
         Assert.Equal(10_000_000 - 5_000, _actions.LastMemeReserve);   // reserve keeps the spend inside the budget
+    }
+
+    [Fact]
+    public async Task MCP_meme_shop_books_confirmed_BACON_when_the_shop_is_cancelled()
+    {
+        using var cts = new CancellationTokenSource();
+        var token = Token(budget: 5_000);
+        var grantId = _grants.FindByToken(token)!.Id;
+        var search = Desktop.MallKit.SearchPage(100, stock: 1)
+            .Replace("10881", "8763", StringComparison.Ordinal)
+            .Replace("11-leaf clover", "BACON", StringComparison.Ordinal);
+        var kol = new FakeKol { Meat = 1_000_000 }
+            .On("POST mall.php", search)
+            .On("GET api.php?what=inventory", """{"9025":1}""")
+            .On("GET api.php?what=inventory", """{"9025":1}""")
+            .On("GET api.php?what=inventory", """{"9025":1,"8763":1}""");
+        kol.On("POST mallstore.php", (_, _) =>
+        {
+            kol.Meat -= 100;
+            return FakeKol.Html("You acquire an item: <b>BACON</b>. You spent 100 Meat.");
+        });
+        kol.On("GET shop.php", (_, _) =>
+        {
+            Assert.Equal(5_000, _ledger.UsedToday(grantId, Rights.MallBuy));
+            cts.Cancel();
+            throw new OperationCanceledException(cts.Token);
+        });
+        await using var accounts = McpTest.Accounts(kol, McpTest.BothRoles(), _dir);
+        var server = new KolibriMcpServer(accounts, new KolibriMcpServerOptions { ExperimentalTools = true });
+        server.EnableWriteTools(_gate, new KolibriClientActions(accounts));
+        server.Authorizer = McpAccessPolicy.ForToken(_gate, () => McpRequestContext.Token, "Main");
+        const string args = "{\"topUpBacon\":true,\"maxBaconPrice\":100";
+        var preview = await CallAsync(token, "kol_meme_shop", args + "}", server: server);
+        Assert.False(preview.Error, preview.Body.GetRawText());
+        var plan = preview.Body.GetProperty("planId").GetString();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            CallAsync(token, "kol_meme_shop", args + $",\"planId\":\"{plan}\"}}", cts.Token, server));
+
+        Assert.Single(Desktop.MallKit.Purchases(kol));
+        Assert.Equal(1, kol.Count("GET", "shop.php"));
+        var restarted = new UsageLedger(Path.Combine(_dir, "u.jsonl"));
+        Assert.Equal(100, restarted.UsedToday(grantId, Rights.MallBuy));
+        Assert.Equal(1, restarted.UsedToday(grantId, Rights.DailyRun));
+        Assert.Empty(restarted.Unreconciled(grantId));
     }
 
     [Fact]

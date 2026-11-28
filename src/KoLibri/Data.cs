@@ -223,6 +223,9 @@ namespace KoLibri
         public void MarkDone(string key) => _store.MarkDone(_accountKey(), Key(key));
         public IReadOnlyList<string> DoneToday() => _store.DoneToday(_accountKey());
 
+        internal bool Resolve(string pending, string? confirmed)
+            => _store.Resolve(_accountKey(), Key(pending), confirmed is null ? null : Key(confirmed));
+
         internal Task<IDisposable> LockActionAsync(string action, CancellationToken cancellationToken)
         {
             _accountKey(); // also checks that the owning session is alive

@@ -97,9 +97,15 @@ public static partial class KoLMailbox
         IReadOnlyList<KoLMailAttachment> attachments, long meat, CancellationToken cancellationToken = default)
         => SendAsync(http, sessionHash, recipient, message, attachments, meat, DefaultSecurityPolicy, cancellationToken);
 
-    public static async Task<bool> SendAsync(
+    public static Task<bool> SendAsync(
         HttpClient http, string sessionHash, string recipient, string message,
         IReadOnlyList<KoLMailAttachment> attachments, long meat, KoLSecurityPolicy securityPolicy, CancellationToken cancellationToken)
+        => SendAsync(http, sessionHash, recipient, message, attachments, meat, securityPolicy, new(), cancellationToken);
+
+    private static async Task<bool> SendAsync(
+        HttpClient http, string sessionHash, string recipient, string message,
+        IReadOnlyList<KoLMailAttachment> attachments, long meat, KoLSecurityPolicy securityPolicy,
+        System.Runtime.CompilerServices.StrongBox<bool> dispatched, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(securityPolicy);
@@ -135,7 +141,6 @@ public static partial class KoLMailbox
         if (meat > 0)
             fields["sendmeat"] = meat.ToString(CultureInfo.InvariantCulture);
 
-        var dispatched = new System.Runtime.CompilerServices.StrongBox<bool>();
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new FormUrlEncodedContent(fields) };
         request.Options.Set(KoLAllowlistHandler.DispatchedKey, dispatched);
         cancellationToken.ThrowIfCancellationRequested();
@@ -163,7 +168,7 @@ public static partial class KoLMailbox
     /// <summary>
     /// Once the POST is on its way, a lost reply, a timeout, a 5xx or an
     /// unreadable answer is <see cref="KoLMailSendOutcome.Unconfirmed"/> (the mail may have arrived), never "not sent".
-    /// Only a clear refusal (4xx, or a page naming a known refusal) is <see cref="KoLMailSendOutcome.NotSent"/>.
+    /// A clear HTTP refusal or a timeout before dispatch is <see cref="KoLMailSendOutcome.NotSent"/>.
     /// Argument errors, caller cancellation, login pages and security violations propagate to the caller.
     /// </summary>
     public static Task<KoLMailSendOutcome> SendWithOutcomeAsync(
@@ -177,15 +182,17 @@ public static partial class KoLMailbox
     {
         ArgumentNullException.ThrowIfNull(http);
         cancellationToken.ThrowIfCancellationRequested();
+        var dispatched = new System.Runtime.CompilerServices.StrongBox<bool>();
         try
         {
-            return await SendAsync(http, sessionHash, recipient, message, attachments, meat, securityPolicy, cancellationToken).ConfigureAwait(false)
+            return await SendAsync(http, sessionHash, recipient, message, attachments, meat, securityPolicy, dispatched, cancellationToken).ConfigureAwait(false)
                 ? KoLMailSendOutcome.Sent : KoLMailSendOutcome.Unconfirmed;
         }
         catch (ArgumentException) { throw; }
         catch (KoLHtmlResponseException) { throw; }
         catch (KoLSecurityException) { throw; }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) when (!dispatched.Value) { return KoLMailSendOutcome.NotSent; }
         catch (HttpRequestException e) when (e.StatusCode is { } code && (int)code is >= 400 and < 500 && (int)code != 408 && (int)code != 429)
         {
             return KoLMailSendOutcome.NotSent;                      // KoL answered with a client-error status: refused

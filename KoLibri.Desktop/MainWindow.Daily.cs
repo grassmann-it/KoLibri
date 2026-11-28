@@ -242,6 +242,8 @@ public partial class MainWindow
         int hermitClovers = 0, bool topUpBacon = false, long maxBaconPrice = 1500)
     {
         var live = await DailyRun.ReadAsync(session, cancellationToken);
+        if (hermitClovers > 0 && live.HermitTradeUnclear)
+            _dailyNote += " A previous Hermit trade is unclear. Check it with daily hermit-reconcile.";
         if (topUpBacon)
         {
             var needed = DailyInternetShopPlanner.BaconShortfall(
@@ -259,25 +261,13 @@ public partial class MainWindow
                 }
                 else
                 {
-                    long spent = 0;
-                    var unclear = true;
-                    try
-                    {
-                        var units = DailyBaconBudget.AffordableUnits(budget);
-                        var outcome = await session.Mall.QuoteAndBuyAsync(
-                            new PurchaseOrder(DailyRun.Ids.Bacon, units, budget.MaxUnitPrice) { MeatReserve = reserve },
-                            cancellationToken);
-                        spent = outcome.MeatSpent;
-                        unclear = outcome.Status == PurchaseStatus.Unclear;
-                        _dailyNote += $" BACON top-up: bought {outcome.QuantityBought} of {budget.Units} for {outcome.MeatSpent} meat.";
-                        if (outcome.QuantityBought > 0)
-                            live = await DailyRun.ReadAsync(session, cancellationToken);
-                    }
-                    finally
-                    {
-                        // An exception or an unclear outcome keeps the reserved meat counted (the safe side).
-                        DailyBaconBudget.Finish(_spendLedger, ledgerAccount, budget, spent, unclear);
-                    }
+                    var outcome = await DailyBaconBudget.BuyAsync(session, _settings, _spendLedger, ledgerAccount,
+                        budget, reserve, cancellationToken);
+                    _dailyNote += $" BACON top-up: bought {outcome.QuantityBought} of {budget.Units} for {outcome.MeatSpent} meat.";
+                    if (outcome.Status == PurchaseStatus.Refused)
+                        _dailyNote += " " + string.Join(" ", outcome.Lines.Select(line => line.Message));
+                    if (outcome.QuantityBought > 0)
+                        live = await DailyRun.ReadAsync(session, cancellationToken);
                 }
             }
         }

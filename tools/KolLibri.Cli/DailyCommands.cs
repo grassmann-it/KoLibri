@@ -19,6 +19,7 @@ internal static partial class KolibriCli
             case "audit": return DailyAudit(rest);
             case "campfire": return await DailyAliasAsync(sub, "campfire", rest);
             case "hermit": return await DailyAliasAsync(sub, "hermit", rest);
+            case "hermit-reconcile": return await DailyHermitReconcileAsync(rest);
             case "toaster" or "vip" or "cargo" or "chess":
                 return await DailyAliasAsync(sub, sub, rest);
             case "internet-shop" or "internetshop" or "meme-shop":
@@ -37,6 +38,22 @@ internal static partial class KolibriCli
                 return DailyRemoved(sub, "Use 'arbitrage plan' instead.");
             default: return Fail($"Unknown daily command: {args[0]}");
         }
+    }
+
+    private static async Task<int> DailyHermitReconcileAsync(string[] args)
+    {
+        var settle = HasFlag(args, "--settle");
+        var release = HasFlag(args, "--release");
+        if (settle && release) return Fail("Use either --settle or --release.");
+        var role = ParseRole(GetOption(args, "--role") ?? "main");
+        var (client, session) = await OpenAsync(role);
+        await using var _ = client;
+        await using var __ = session;
+        await session.Character.GetStatusAsync(refresh: true);
+        var resolved = (settle || release) && await DailyRun.ResolveHermitTradeAsync(session, traded: settle);
+        WriteJson(new { role = role.ToString(), day = session.Daily.GameDay,
+            unclear = session.Daily.IsDone(DailyRun.Markers.HermitCloversUnclear), resolved });
+        return 0;
     }
 
     private static int DailyRemoved(string sub, string hint)
@@ -76,6 +93,7 @@ internal static partial class KolibriCli
         leaves = live.Leaves, clovers = live.Clovers, permits = live.Permits, worthlessItems = live.WorthlessItems,
         bacon = live.Bacon, baconMachines = live.BaconMachines, meat = live.Meat,
         dayShortenerDoneToday = live.DayShortenerDoneToday,
+        hermitTradeUnclear = live.HermitTradeUnclear,
         baconMachineUsedToday = live.BaconMachineUsedToday,
         memeItemsDoneToday = live.MemeItemsDoneToday,
         adventures = live.Adventures,
@@ -222,6 +240,7 @@ internal static partial class KolibriCli
                 leaves = after.Leaves, clovers = after.Clovers, permits = after.Permits, worthlessItems = after.WorthlessItems,
                 bacon = after.Bacon, meat = after.Meat,
                 dayShortenerDoneToday = after.DayShortenerDoneToday,
+                hermitTradeUnclear = after.HermitTradeUnclear,
                 baconMachineUsedToday = after.BaconMachineUsedToday,
                 memeItemsDoneToday = after.MemeItemsDoneToday,
                 adventures = after.Adventures,
@@ -291,6 +310,7 @@ internal static partial class KolibriCli
         Console.WriteLine("                            N,M = pockets by preference; none = no pick; fight pockets are always refused;");
         Console.WriteLine("            --chess: play the fancy chess set (opt-in: a lost game costs 10 adventures);");
         Console.WriteLine("            preview reads status and inventory only; each step runs at most once per KoL day; --role all = main, then mallbot");
+        Console.WriteLine("  daily hermit-reconcile [--role main|mallbot] [--settle|--release]   inspect an unclear trade or record its verified outcome");
         Console.WriteLine("  daily audit [--tail N] [--verify] [--role main|mallbot|all] [--account A]   read-only bridge audit log (fixed location)");
         Console.WriteLine("  Aliases: daily campfire|hermit|internet-shop|meme-shop|toaster|vip|cargo|chess = daily run --only STEP; daily routine|go|bridge|breakfast = daily run.");
         Console.WriteLine("  Removed: daily bribes-sample, send-items (no transfer commands), item-arbitrage (use 'arbitrage plan').");

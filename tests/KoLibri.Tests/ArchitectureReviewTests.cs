@@ -43,6 +43,53 @@ public sealed class ArchitectureReviewTests : IDisposable
     }
 
     [Fact]
+    public async Task Budget_holds_survive_rollover_until_booked_or_released()
+    {
+        var path = Path.Combine(_state.FullName, "usage.json");
+        var rollover = new DateTimeOffset(2026, 11, 22, 3, 30, 0, TimeSpan.Zero);
+        var now = rollover.AddSeconds(-1);
+        var firstLedger = new UsageLedger(path, () => now);
+        var secondLedger = new UsageLedger(path, () => now);
+        var firstGuard = new BudgetGuard([new Budget(Main, 1_000)], firstLedger);
+        var secondGuard = new BudgetGuard([new Budget(Main, 1_000)], secondLedger);
+        var first = new GuardedAction(Main, GuardedActionKind.MallBuy, "first") { Meat = 600 };
+        var second = first with { Summary = "second" };
+        var released = first with { Summary = "released", Meat = 100 };
+        var fitsAfterRelease = first with { Summary = "fits after release", Meat = 400 };
+        firstLedger.Record(Main, 300, 0);
+        Assert.True((await firstGuard.CheckAsync(first, default)).Allowed);
+        Assert.True((await firstGuard.CheckAsync(released, default)).Allowed);
+
+        now = rollover;
+        secondLedger.Record(new AccountId("another"), 1, 0);
+        Assert.Equal(0, secondLedger.MeatSpentToday(Main));
+        Assert.False((await secondGuard.CheckAsync(second, default)).Allowed);
+        await firstGuard.CompletedAsync(first, succeeded: true, default);
+        Assert.Equal(600, secondLedger.MeatSpentToday(Main));
+        Assert.False((await secondGuard.CheckAsync(fitsAfterRelease, default)).Allowed);
+        await firstGuard.CompletedAsync(released, succeeded: false, default);
+        Assert.True((await secondGuard.CheckAsync(fitsAfterRelease, default)).Allowed);
+    }
+
+    [Fact]
+    public async Task An_abandoned_budget_hold_is_dropped_at_the_second_rollover()
+    {
+        // A process that reserved and then died never settles; its hold may block one more day, not forever.
+        var path = Path.Combine(_state.FullName, "usage.json");
+        var rollover = new DateTimeOffset(2026, 11, 22, 3, 30, 0, TimeSpan.Zero);
+        var now = rollover.AddSeconds(-1);
+        var crashed = new BudgetGuard([new Budget(Main, 1_000)], new UsageLedger(path, () => now));
+        var full = new GuardedAction(Main, GuardedActionKind.MallBuy, "full") { Meat = 1_000 };
+        Assert.True((await crashed.CheckAsync(full, default)).Allowed);
+
+        var later = new BudgetGuard([new Budget(Main, 1_000)], new UsageLedger(path, () => now));
+        now = rollover;
+        Assert.False((await later.CheckAsync(full with { Summary = "next day" }, default)).Allowed);
+        now = rollover.AddDays(1);
+        Assert.True((await later.CheckAsync(full with { Summary = "day after" }, default)).Allowed);
+    }
+
+    [Fact]
     public async Task Cancelled_inventory_verification_counts_a_confirmed_purchase_against_the_budget()
     {
         using var cancellation = new CancellationTokenSource();
@@ -69,6 +116,29 @@ public sealed class ArchitectureReviewTests : IDisposable
         Assert.Equal("MallBuy:completed", audit.Read()[^1].Kind);
         await Assert.ThrowsAsync<ActionDeniedException>(() => session.Mall.BuyAsync(quote));
         Assert.Single(MallKit.Purchases(kol));
+    }
+
+    [Fact]
+    public async Task Cancelled_in_flight_KMail_counts_attached_meat_against_the_library_budget()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var ledger = new UsageLedger(Path.Combine(_state.FullName, "usage.json"));
+        var guard = new BudgetGuard([new Budget(Main, 100, null)], ledger);
+        var kol = new FakeKol().On("POST sendmessage.php", (_, _) =>
+        {
+            cancellation.Cancel();
+            throw new OperationCanceledException(cancellation.Token);
+        });
+        await using var client = TestClient.Create(kol, guard: guard, state: _state.FullName);
+        await using var session = await client.OpenAsync("main");
+        var mail = new MailMessage("recipient", "test") { Meat = 100 };
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.Mail.SendAsync(mail, cancellation.Token));
+
+        Assert.True(Mailbox.MayHaveDispatched(error));
+        Assert.Equal(100, ledger.MeatSpentToday(Main));
+        await Assert.ThrowsAsync<ActionDeniedException>(() => session.Mail.SendAsync(mail));
+        Assert.Equal(1, kol.Count("POST", "sendmessage.php"));
     }
 
     [Fact]
@@ -221,6 +291,33 @@ public sealed class ArchitectureReviewTests : IDisposable
         Assert.Equal(ArbitrageStepStatus.NotSent, Assert.Single(result.Steps).Status);
         Assert.Equal(0, ledger.CountedToday("main"));
         Assert.Empty(MallKit.Purchases(kol));
+    }
+
+    [Fact]
+    public async Task Arbitrage_rechecks_the_new_day_budget_at_the_Mall_POST()
+    {
+        var clock = new MallKit.Clock(MallKit.Now);
+        var path = Path.Combine(_state.FullName, "arbitrage.json");
+        var ledger = new ArbitrageSpendLedger(path, clock);
+        var other = new ArbitrageSpendLedger(path, clock);
+        var kol = new FakeKol().On("POST mall.php", MallKit.SearchPage(100)).On("GET api.php?what=inventory", (_, _) =>
+        {
+            Assert.Equal(100, ledger.ReservedAmount("main"));
+            clock.Value = MallKit.Now.AddDays(1);
+            Assert.True(other.TryReserve("main", 1_000, 1_000, out _, out _));
+            return FakeKol.Html("{}");
+        });
+        await using var client = TestClient.Create(kol, state: _state.FullName);
+        await using var session = await client.OpenAsync("main");
+        var settings = new ItemArbitrageSettings { ReferencePrice = 300, UnitsPerRun = 1, Budget = 1_000, MeatReserve = 0 };
+        var plan = await ItemArbitrageService.PlanAsync(session, MallKit.Clover, settings);
+        Assert.Single(plan.Steps);
+
+        var result = await new ItemArbitrageExecutor(session, ledger, "main", settings).ExecuteAsync(plan);
+
+        Assert.Equal(ArbitrageStepStatus.NotSent, Assert.Single(result.Steps).Status);
+        Assert.Empty(MallKit.Purchases(kol));
+        Assert.Equal(1_000, ledger.CountedToday("main"));
     }
 
     [Fact]

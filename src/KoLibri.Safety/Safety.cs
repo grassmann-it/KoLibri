@@ -267,7 +267,7 @@ namespace KoLibri.Safety
             if (turns > 0 && (turns > (turnLimit ?? int.MaxValue) || usedTurns > (turnLimit ?? int.MaxValue) - turns))
                 return (GuardDecision.Deny($"Daily turn budget for '{action.Account}' would be exceeded ({usedTurns} spent or reserved, {turns} requested)."), null);
             if (exists) return (GuardDecision.Allow, null);
-            holds.Add(id, new Hold(scope, meat, turns));
+            holds.Add(id, new Hold(scope, meat, turns, day));
             map[key] = current with { Holds = holds };
             Save(map);
             return (GuardDecision.Allow, () => Settle(action, succeeded: false, scope));
@@ -277,7 +277,7 @@ namespace KoLibri.Safety
         {
             if (!Reservations.TryGetValue(action, out var id)) return;
             using var fileLock = Json.Lock(_path);
-            var map = Load();
+            var map = LoadToday(out _);
             foreach (var (key, row) in map)
             {
                 if (row.Holds is null || !row.Holds.TryGetValue(id.Value, out var cost)
@@ -292,7 +292,8 @@ namespace KoLibri.Safety
         }
 
         private sealed record ReservationId(Guid Value);
-        private sealed record Hold(Guid Scope, long Meat, int Turns);
+        /// <summary>A reservation and the KoL day it was made on (null in files written before this field).</summary>
+        private sealed record Hold(Guid Scope, long Meat, int Turns, string? Day = null);
         private sealed record Usage(long Meat, int Turns, Dictionary<Guid, Hold>? Holds = null);
 
         private Usage Read(AccountId account)
@@ -308,8 +309,29 @@ namespace KoLibri.Safety
             var map = Load();
             day = KolDay(_now());
             var prefix = day + "|";
-            foreach (var stale in map.Keys.Where(k => !k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+            // Carry open reservations forward, so a send that started just before rollover still counts and can be
+            // settled. A hold made before yesterday belongs to a process that ended without settling (crash, kill);
+            // it is dropped so it cannot block the account for good.
+            var yesterday = KolDay(_now().AddDays(-1));
+            foreach (var (stale, usage) in map.Where(row => !row.Key.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+            {
                 map.Remove(stale);
+                if (usage.Holds is not { Count: > 0 }) continue;
+                var separator = stale.IndexOf('|');
+                if (separator < 0) continue;
+                var key = prefix + stale[(separator + 1)..];
+                var current = Current(map, key);
+                var holds = current.Holds ?? new();
+                var staleDay = stale[..separator];
+                foreach (var (id, hold) in usage.Holds)
+                {
+                    var made = hold.Day ?? staleDay;
+                    if (string.CompareOrdinal(made, yesterday) < 0) continue;
+                    holds[id] = hold with { Day = made };
+                }
+                if (holds.Count == 0) continue;
+                map[key] = current with { Holds = holds };
+            }
             return map;
         }
 

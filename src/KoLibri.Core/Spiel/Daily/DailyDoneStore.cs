@@ -50,7 +50,7 @@ public sealed class DailyDoneStore
     public bool IsDone(string account, string action)
     {
         var key = Key(account, action);
-        lock (_gate) return Transact(map => map.TryGetValue(key, out var day) && day == KolDay(_clock.GetUtcNow()), write: false);
+        lock (_gate) return Transact(map => map.TryGetValue(key, out var day) && day == KolDay(_clock.GetUtcNow()));
     }
 
     public void MarkDone(string account, string action)
@@ -64,7 +64,21 @@ public sealed class DailyDoneStore
                     map.Remove(stale);
                 map[key] = today;
                 return true;
-            }, write: true);
+            }, shouldWrite: changed => changed);
+    }
+
+    internal bool Resolve(string account, string pending, string? confirmed)
+    {
+        var key = Key(account, pending);
+        var today = KolDay(_clock.GetUtcNow());
+        lock (_gate)
+            return Transact(map =>
+            {
+                if (map.GetValueOrDefault(key) != today) return false;
+                if (confirmed is not null) map[Key(account, confirmed)] = today;
+                map.Remove(key);
+                return true;
+            }, shouldWrite: changed => changed);
     }
 
     /// <summary>Actions marked done today for an account (for the KoLibri facade's DailyMarkers).</summary>
@@ -75,7 +89,7 @@ public sealed class DailyDoneStore
         lock (_gate)
             return Transact(map => (IReadOnlyList<string>)map
                 .Where(kv => kv.Value == today && kv.Key.StartsWith(prefix, StringComparison.Ordinal))
-                .Select(kv => kv.Key[prefix.Length..]).OrderBy(k => k, StringComparer.Ordinal).ToArray(), write: false);
+                .Select(kv => kv.Key[prefix.Length..]).OrderBy(k => k, StringComparer.Ordinal).ToArray());
     }
 
     internal DateTimeOffset Now => _clock.GetUtcNow();
@@ -116,14 +130,14 @@ public sealed class DailyDoneStore
     /// <summary>Reads, changes and writes the marker file as one step that is serialized across processes
     /// (an exclusive lock file) and replaces the file atomically, so concurrent CLI/MCP/Desktop writers cannot
     /// overwrite each other's markers.</summary>
-    private T Transact<T>(Func<Dictionary<string, string>, T> body, bool write)
+    private T Transact<T>(Func<Dictionary<string, string>, T> body, Func<T, bool>? shouldWrite = null)
     {
         if (_path is null) return body(_memory);
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_path))!);
         using var gate = AcquireLock();
         var map = Load();
         var result = body(map);
-        if (write)
+        if (shouldWrite?.Invoke(result) == true)
         {
             var temp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             File.WriteAllText(temp, JsonSerializer.Serialize(map));
@@ -148,13 +162,16 @@ public sealed class DailyDoneStore
     {
         try
         {
-            return File.Exists(_path)
-                ? JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(_path!)) ?? new()
-                : new();
+            return JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(_path!))
+                ?? throw new JsonException("Expected a map of daily markers.");
         }
-        catch (Exception ex) when (ex is IOException or JsonException)
+        catch (FileNotFoundException)
         {
             return new();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+        {
+            throw new InvalidOperationException($"The daily marker file '{_path}' could not be read. Daily marker changes were stopped.", exception);
         }
     }
 }

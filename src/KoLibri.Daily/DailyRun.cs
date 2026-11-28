@@ -22,6 +22,7 @@ public sealed record DailyRunLive
     public bool DayShortenerDoneToday { get; init; }
     public bool CampfireLeafDoneToday { get; init; }
     public bool HermitDoneToday { get; init; }
+    public bool HermitTradeUnclear { get; init; }
     internal int HermitCloversDoneToday { get; init; }
     public bool BaconMachineUsedToday { get; init; }
     public IReadOnlyList<string> MemeItemsDoneToday { get; init; } = Array.Empty<string>();
@@ -86,6 +87,13 @@ public sealed record MemeShopRun(string Verdict, IReadOnlyList<MemeShopStep> Ste
     public PurchaseStatus? BaconStatus { get; init; }
 }
 
+internal sealed class MemeShopCanceledException(OperationCanceledException inner, int baconBought, long baconSpent)
+    : OperationCanceledException(inner.Message, inner, inner.CancellationToken)
+{
+    public int BaconBought { get; } = baconBought;
+    public long BaconSpent { get; } = baconSpent;
+}
+
 /// <summary>What one sent step did: state (done, already, failed), KoL's message and what was gained (items, Meat, effects).</summary>
 public sealed record DailyStepReport(string Step, string? Option, string State, string Message, IReadOnlyList<string> Gains);
 
@@ -115,6 +123,7 @@ public static class DailyRun
         public const string BaconMachine = "bacon-machine";
         public const string CampfireLeaf = "campfire-leaf";
         public const string HermitClovers = "hermit-clovers";
+        internal const string HermitCloversUnclear = HermitClovers + ":unclear";
         internal static string HermitClover(int trade) => $"{HermitClovers}:{trade}";
         public static string MemeBuy(string itemName) => "meme-buy:" + itemName.ToLowerInvariant();
     }
@@ -157,6 +166,7 @@ public static class DailyRun
             DayShortenerDoneToday = daily.IsDone(Markers.DayShortener),
             CampfireLeafDoneToday = daily.IsDone(Markers.CampfireLeaf),
             HermitDoneToday = daily.IsDone(Markers.HermitClovers),
+            HermitTradeUnclear = daily.IsDone(Markers.HermitCloversUnclear),
             HermitCloversDoneToday = ConfirmedClovers(daily),
             BaconMachineUsedToday = daily.IsDone(Markers.BaconMachine),
             MemeItemsDoneToday = MemeShopCatalog.DailyItems.Select(i => i.Name).Where(n => daily.IsDone(Markers.MemeBuy(n))).ToArray(),
@@ -205,7 +215,7 @@ public static class DailyRun
             steps.Add(new DailyStep("choice", "choice-day-shortner", DayShortenerLeafCost.ToString(CultureInfo.InvariantCulture)));
 
         // 2. Hermit: count trades confirmed today towards the requested daily total.
-        if (!skipHermit && !live.HermitDoneToday)
+        if (!skipHermit && !live.HermitDoneToday && !live.HermitTradeUnclear)
         {
             var target = Math.Clamp(options.HermitCloversWanted, 0, HermitDailyStock);
             var remaining = target - live.HermitCloversDoneToday;
@@ -276,10 +286,17 @@ public static class DailyRun
         var unclear = false;
         foreach (var step in plan.Steps)
         {
-            var (accepted, message, stepUnclear) = await ExecuteMemeStepAsync(session, pulls,
-                new DailyStep("choice", step.ChoiceId, step.OptionId), cancellationToken).ConfigureAwait(false);
-            steps.Add(new MemeShopStep(step.Description, accepted, message, stepUnclear));
-            if (stepUnclear) { unclear = true; break; }
+            try
+            {
+                var (accepted, message, stepUnclear) = await ExecuteMemeStepAsync(session, pulls,
+                    new DailyStep("choice", step.ChoiceId, step.OptionId), cancellationToken).ConfigureAwait(false);
+                steps.Add(new MemeShopStep(step.Description, accepted, message, stepUnclear));
+                if (stepUnclear) { unclear = true; break; }
+            }
+            catch (OperationCanceledException exception) when (spent > 0)
+            {
+                throw new MemeShopCanceledException(exception, bought, spent);
+            }
         }
         return new MemeShopRun(unclear ? "Unclear" : plan.Verdict, steps, bought, spent, 0, unclear) { BaconStatus = baconStatus };
     }
@@ -317,45 +334,27 @@ public static class DailyRun
             }
             try
             {
-                var clover = step.Id == "choice-clover";
-                var leaves = step.Id == "choice-day-shortner" ? DayShortenerLeafCost : 1;
-                using var tradeLock = clover
-                    ? await session.Daily.LockActionAsync(Markers.HermitClovers, cancellationToken).ConfigureAwait(false)
-                    : null;
-                var cloversDone = 0;
-                if (clover)
+                if (step.Id == "choice-clover")
                 {
-                    var target = Math.Clamp(options?.HermitCloversWanted ?? step.HermitCloverTarget ?? HermitDailyStock, 0, HermitDailyStock);
-                    cloversDone = ConfirmedClovers(session.Daily);
-                    if (cloversDone >= target) continue;
-                    if (step.Option is not (null or "1"))
-                        throw new InvalidOperationException("Pro Schritt ist genau ein Kleeblatt vorgesehen.");
+                    var target = options?.HermitCloversWanted ?? step.HermitCloverTarget ?? HermitDailyStock;
+                    var (accepted, problem) = await ExecuteHermitTradeAsync(session, pulls, step, target, cancellationToken).ConfigureAwait(false);
+                    if (accepted) executed++;
+                    if (problem is not null) failed.Add($"{step.Id}:{step.Option} ({problem})");
+                    continue;
                 }
-                else if (step.Option is { } amount && (!int.TryParse(amount, out var parsed) || parsed != leaves))
+                var leaves = step.Id == "choice-day-shortner" ? DayShortenerLeafCost : 1;
+                if (step.Option is { } amount && (!int.TryParse(amount, out var parsed) || parsed != leaves))
                     throw new InvalidOperationException($"Dieser Schritt erfordert genau {leaves} Blätter.");
-                var result = clover ? await pulls.TradeCloverAsync(cancellationToken).ConfigureAwait(false)
-                    : await pulls.BurnLeavesAsync(leaves, cancellationToken).ConfigureAwait(false);
+                var result = await pulls.BurnLeavesAsync(leaves, cancellationToken).ConfigureAwait(false);
                 if (!result.IsSuccess)
                     failed.Add($"{step.Id}:{step.Option} (http-{result.StatusCode})");
                 else if (!Confirmed(step.Id, result.Body))
-                {
-                    // HTTP success alone is not the reward: without it on the page no daily marker is set.
-                    var reason = clover && result.Body.Contains("Hermit Permit", StringComparison.OrdinalIgnoreCase)
-                        ? "KoL verlangt eine Hermit Permit."
-                        : "unklar: KoLs Antwort bestätigt den Erhalt nicht. Kein Tagesmarker gesetzt.";
-                    failed.Add($"{step.Id}:{step.Option} ({reason})");
-                }
+                    failed.Add($"{step.Id}:{step.Option} (unklar: KoLs Antwort bestätigt den Erhalt nicht. Kein Tagesmarker gesetzt.)");
                 else
                 {
                     executed++;
                     if (step.Id == "choice-day-shortner") session.Daily.MarkDone(Markers.DayShortener);
                     if (step.Id == "choice-campfire") session.Daily.MarkDone(Markers.CampfireLeaf);
-                    if (clover)
-                    {
-                        var count = cloversDone + 1;
-                        session.Daily.MarkDone(Markers.HermitClover(count));
-                        if (count == HermitDailyStock) session.Daily.MarkDone(Markers.HermitClovers);
-                    }
                 }
             }
             catch (OperationCanceledException) { throw; }
@@ -389,6 +388,51 @@ public static class DailyRun
         }
         return new DailyRunResult(executed > 0, executed + failed.Count, executed, failed) { Steps = reports };
     }
+
+    private static async Task<(bool Accepted, string? Problem)> ExecuteHermitTradeAsync(
+        KolibriSession session, FreePulls pulls, DailyStep step, int target, CancellationToken cancellationToken)
+    {
+        var daily = session.Daily;
+        using var tradeLock = await daily.LockActionAsync(Markers.HermitClovers, cancellationToken).ConfigureAwait(false);
+        await session.Character.GetStatusAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        var done = ConfirmedClovers(daily);
+        if (done >= Math.Clamp(target, 0, HermitDailyStock)) return (false, null);
+        if (daily.IsDone(Markers.HermitCloversUnclear))
+            return (false, "unklar: Ein früherer Hermit-Tausch muss geprüft und aufgelöst werden.");
+        if (step.Option is not (null or "1"))
+            throw new InvalidOperationException("Pro Schritt ist genau ein Kleeblatt vorgesehen.");
+
+        var day = daily.GameDay;
+        var result = await pulls.TradeCloverAsync(() =>
+        {
+            if (daily.GameDay != day) throw new InvalidOperationException("KoL-Tageswechsel vor dem Hermit-Tausch.");
+            daily.MarkDone(Markers.HermitCloversUnclear);
+        }, cancellationToken).ConfigureAwait(false);
+        if (result.IsSuccess && Confirmed(step.Id, result.Body))
+        {
+            ConfirmHermitTrade(daily, done);
+            return (true, null);
+        }
+        if (result.IsSuccess && Regex.IsMatch(result.Body,
+                @"\b(?:Hermit Permit required|You don't have enough Hermit Permits|You need an? Hermit Permit)\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+        {
+            daily.Resolve(Markers.HermitCloversUnclear, confirmed: null);
+            return (false, "KoL verlangt eine Hermit Permit.");
+        }
+        return (false, $"unklar: KoLs Antwort (HTTP {result.StatusCode}) bestätigt den Hermit-Tausch nicht.");
+    }
+
+    internal static async Task<bool> ResolveHermitTradeAsync(KolibriSession session, bool traded, CancellationToken cancellationToken = default)
+    {
+        var daily = session.Daily;
+        using var tradeLock = await daily.LockActionAsync(Markers.HermitClovers, cancellationToken).ConfigureAwait(false);
+        return traded ? ConfirmHermitTrade(daily, ConfirmedClovers(daily)) : daily.Resolve(Markers.HermitCloversUnclear, confirmed: null);
+    }
+
+    private static bool ConfirmHermitTrade(DailyMarkers daily, int done)
+        => daily.Resolve(Markers.HermitCloversUnclear,
+            done + 1 >= HermitDailyStock ? Markers.HermitClovers : Markers.HermitClover(done + 1));
 
     private static int ConfirmedClovers(DailyMarkers daily)
     {
@@ -478,9 +522,10 @@ internal sealed class FreePulls(KolibriSession session)
         catch (UnexpectedPageException e) when (e.Page.Kind == PageKind.Error) { return new RawAnswer(e.Page.StatusCode, e.Page.Html, null); }
     }
 
-    private async Task<RawAnswer> PostAsync(string pathAndQuery, IReadOnlyDictionary<string, string> form, CancellationToken ct)
+    private async Task<RawAnswer> PostAsync(string pathAndQuery, IReadOnlyDictionary<string, string> form, CancellationToken ct,
+        Action? beforeDispatch = null)
     {
-        try { return Answer(pathAndQuery, await session.PostAsync(pathAndQuery, form, cancellationToken: ct).ConfigureAwait(false)); }
+        try { return Answer(pathAndQuery, await session.PostAsync(pathAndQuery, form, RequestLane.Auto, ct, beforeDispatch).ConfigureAwait(false)); }
         catch (UnexpectedPageException e) when (e.Page.Kind == PageKind.Error) { return new RawAnswer(e.Page.StatusCode, e.Page.Html, null); }
     }
 
@@ -492,13 +537,13 @@ internal sealed class FreePulls(KolibriSession session)
         return new RawAnswer(page.StatusCode, page.Html, location);
     }
 
-    public Task<RawAnswer> TradeCloverAsync(CancellationToken ct)
+    public Task<RawAnswer> TradeCloverAsync(Action beforeDispatch, CancellationToken ct)
         => PostAsync("hermit.php", new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["action"] = "trade",
             ["whichitem"] = DailyRun.Ids.ElevenLeafClover.ToString(CultureInfo.InvariantCulture),
             ["quantity"] = "1"
-        }, ct);
+        }, ct, beforeDispatch);
 
     /// <summary>Visits the pile of burning leaves first (KoL only accepts the choice there), then burns 1 or 222 leaves.</summary>
     public async Task<RawAnswer> BurnLeavesAsync(int leaves, CancellationToken ct)

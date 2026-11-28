@@ -13,6 +13,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="KolLibri.Cli" />
+    <InternalsVisibleTo Include="KolLibri.Mcp" />
     <InternalsVisibleTo Include="KoLibri.Tests" />
   </ItemGroup>
 </Project>

@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using KoLibri.Internal;
 using CoreSpiel = KoLibri.Core.Spiel;
 
@@ -106,9 +107,30 @@ namespace KoLibri
             }, Succeeded, cancellationToken);
         }
 
-        public Task<ActionResult> RestAsync(int times = 1, CancellationToken cancellationToken = default)
+        // KoL marks the dwelling icon with _free when the next campground rest is free.
+        private static readonly Regex FreeRestIcon = new(
+            @"<img\b[^>]*\s+src\s*=\s*['""]?[^\s'""<>]*/rest[\da-z](?:tp)?_free\.gif(?=[\s'"">])",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        internal Task<IDisposable> LockRestAsync(CancellationToken cancellationToken)
+            => _session.Daily.LockActionAsync("recovery-rest", cancellationToken);
+
+        internal async Task<bool> HasFreeRestAsync(CancellationToken cancellationToken)
+        {
+            var campground = await _session.GetPageAsync("campground.php", cancellationToken: cancellationToken).ConfigureAwait(false);
+            return campground.Url.AbsolutePath.EndsWith("/campground.php", StringComparison.OrdinalIgnoreCase)
+                && FreeRestIcon.IsMatch(campground.Html);
+        }
+
+        public async Task<ActionResult> RestAsync(int times = 1, CancellationToken cancellationToken = default)
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(times, 1);
+            using var restLock = await LockRestAsync(cancellationToken).ConfigureAwait(false);
+            return await RestLockedAsync(times, cancellationToken).ConfigureAwait(false);
+        }
+
+        internal Task<ActionResult> RestLockedAsync(int times, CancellationToken cancellationToken)
+        {
             var action = Guarded(GuardedActionKind.Rest, $"rest x{times}", null, times);
             return _session.GuardAsync(action, async () =>
             {

@@ -61,7 +61,7 @@ public partial class KolibriMcpServer
             live = new
             {
                 live.Leaves, live.Clovers, live.Permits, live.WorthlessItems, live.Bacon, live.BaconMachines, live.Meat,
-                live.CampfireLeafDoneToday, live.DayShortenerDoneToday, live.HermitDoneToday, live.BaconMachineUsedToday,
+                live.CampfireLeafDoneToday, live.DayShortenerDoneToday, live.HermitDoneToday, live.HermitTradeUnclear, live.BaconMachineUsedToday,
                 live.MemeItemsDoneToday
             },
             steps = steps.Select(s => new { kind = s.Kind, id = s.Id, option = s.Option }).ToArray(),

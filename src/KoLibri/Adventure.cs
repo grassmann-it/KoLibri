@@ -792,11 +792,6 @@ namespace KoLibri
 
         private readonly record struct RecoveryOutcome(Status Status, int AdventuresSpent, string? StopDetail);
 
-        // KoL marks the dwelling icon with _free when the next campground rest is free.
-        private static readonly Regex FreeRestIcon = new(
-            @"<img\b[^>]*\s+src\s*=\s*['""]?[^\s'""<>]*/rest[\da-z](?:tp)?_free\.gif(?=[\s'"">])",
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
-
         /// <summary>
         /// Asks the policy for steps before a new turn, runs each through <see cref="CharacterActions"/>, re-reads the status
         /// and repeats until the policy says None or the limit is reached. A step without progress ends the run: no guessing, no endless loop.
@@ -825,18 +820,14 @@ namespace KoLibri
                 if (step.Kind == RecoveryStepKind.Stop)
                     return new(status, spent, step.Reason ?? "The recovery policy asked to stop.");
                 using var restLock = step.Kind == RecoveryStepKind.Rest
-                    ? await _session.Daily.LockActionAsync("recovery-rest", cancellationToken).ConfigureAwait(false)
+                    ? await _session.Character.LockRestAsync(cancellationToken).ConfigureAwait(false)
                     : null;
-                if (restLock is not null && spent >= adventureBudget)
-                {
-                    var campground = await Get("campground.php", cancellationToken).ConfigureAwait(false);
-                    if (!campground.Url.AbsolutePath.EndsWith("/campground.php", StringComparison.OrdinalIgnoreCase)
-                        || !FreeRestIcon.IsMatch(campground.Html))
-                        return new(status, spent, "The MaxRecoveryAdventures budget is used up and KoL does not show a free campground rest. Stopping before resting.");
-                }
+                if (restLock is not null && spent >= adventureBudget
+                    && !await _session.Character.HasFreeRestAsync(cancellationToken).ConfigureAwait(false))
+                    return new(status, spent, "The MaxRecoveryAdventures budget is used up and KoL does not show a free campground rest. Stopping before resting.");
                 var result = step.Kind switch
                 {
-                    RecoveryStepKind.Rest => await _session.Character.RestAsync(1, cancellationToken).ConfigureAwait(false),
+                    RecoveryStepKind.Rest => await _session.Character.RestLockedAsync(1, cancellationToken).ConfigureAwait(false),
                     RecoveryStepKind.UseItem => await _session.Character.UseAsync(new ItemRef(step.Id), 1, cancellationToken).ConfigureAwait(false),
                     RecoveryStepKind.Cast => await _session.Character.CastAsync(new SkillRef(step.Id), step.Times, cancellationToken).ConfigureAwait(false),
                     _ => throw new InvalidOperationException($"Unsupported recovery step {step.Kind}.")
@@ -845,11 +836,12 @@ namespace KoLibri
                 log.Add(step);
                 if (step.Kind == RecoveryStepKind.UseItem) inventory = null;
                 var after = await _session.StatusAsync(cancellationToken).ConfigureAwait(false);
-                var cost = Math.Max(0, status.Adventures - after.Adventures);
+                var before = restLock is null ? status : result.Before ?? status;
+                var cost = Math.Max(0, before.Adventures - after.Adventures);
                 spent += cost;
                 if (result.Status is ActionStatus.Rejected or ActionStatus.Unclear || result.Completed < 1)
                     return new(after, spent, $"Recovery step {Describe(step)} failed: {result.Rejection ?? result.Status.ToString()}");
-                if (!MadeProgress(status, after))
+                if (!MadeProgress(before, after))
                     return new(after, spent, $"Recovery step {Describe(step)} brought no progress (HP, MP and effects unchanged); stopping instead of repeating it.");
                 if (spent > adventureBudget)
                     return new(after, spent, "Recovery cost more adventures than the remaining MaxRecoveryAdventures budget. Stopping recovery.");

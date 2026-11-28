@@ -108,7 +108,11 @@ namespace KoLibri
         }
 
         /// <summary>POST; fügt "pwd" automatisch hinzu, wenn es fehlt.</summary>
-        public async Task<Page> PostAsync(string path, IReadOnlyDictionary<string, string> form, RequestLane lane = RequestLane.Auto, CancellationToken cancellationToken = default)
+        public Task<Page> PostAsync(string path, IReadOnlyDictionary<string, string> form, RequestLane lane = RequestLane.Auto, CancellationToken cancellationToken = default)
+            => PostAsync(path, form, lane, cancellationToken, beforeDispatch: null);
+
+        internal async Task<Page> PostAsync(string path, IReadOnlyDictionary<string, string> form, RequestLane lane,
+            CancellationToken cancellationToken, Action? beforeDispatch)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(path);
             ArgumentNullException.ThrowIfNull(form);
@@ -133,7 +137,7 @@ namespace KoLibri
             {
                 var pwd = passwordHash ?? await GetPasswordHashAsync(cancellationToken).ConfigureAwait(false);
                 orderedFields.Add(new("pwd", pwd));
-                return await SendAsync(HttpMethod.Post, uri, orderedFields, lane, cancellationToken).ConfigureAwait(false);
+                return await SendAsync(HttpMethod.Post, uri, orderedFields, lane, cancellationToken, beforeDispatch).ConfigureAwait(false);
             }, _ => true, cancellationToken).ConfigureAwait(false);
         }
 
@@ -391,11 +395,12 @@ namespace KoLibri
         /// Sends one request (no guard) and follows redirects inside the allowlist. A login page triggers one
         /// reconnect with the stored password, but only read-lane requests are repeated afterwards.
         /// </summary>
-        internal async Task<Page> SendAsync(HttpMethod method, Uri uri, IReadOnlyList<KeyValuePair<string, string>>? form, RequestLane lane, CancellationToken cancellationToken)
+        internal async Task<Page> SendAsync(HttpMethod method, Uri uri, IReadOnlyList<KeyValuePair<string, string>>? form, RequestLane lane,
+            CancellationToken cancellationToken, Action? beforeDispatch = null)
         {
             ThrowIfDisposed();
             var effective = EffectiveLane(method, uri, lane);
-            var page = await ActAsync(() => SendOnceAsync(method, uri, form, lane, cancellationToken)).ConfigureAwait(false);
+            var page = await ActAsync(() => SendOnceAsync(method, uri, form, lane, cancellationToken, beforeDispatch)).ConfigureAwait(false);
             if (page.Kind == PageKind.LoginRequired)
             {
                 var expired = Expire();
@@ -419,7 +424,8 @@ namespace KoLibri
             _ => page
         };
 
-        private async Task<Page> SendOnceAsync(HttpMethod method, Uri uri, IReadOnlyList<KeyValuePair<string, string>>? form, RequestLane lane, CancellationToken cancellationToken)
+        private async Task<Page> SendOnceAsync(HttpMethod method, Uri uri, IReadOnlyList<KeyValuePair<string, string>>? form, RequestLane lane,
+            CancellationToken cancellationToken, Action? beforeDispatch = null)
         {
             var http = Http; // keep all redirects on one cookie/User-Agent pair
             var current = uri;
@@ -430,6 +436,7 @@ namespace KoLibri
                 using var request = new HttpRequestMessage(currentMethod, current);
                 if (currentForm is not null) request.Content = new FormUrlEncodedContent(currentForm);
                 request.Options.Set(SessionPipeline.LaneKey, lane);
+                if (redirect == 0 && beforeDispatch is not null) request.Options.Set(SessionPipeline.BeforeDispatchKey, beforeDispatch);
                 using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
                 var status = (int)response.StatusCode;
                 if (status is >= 300 and < 400 && response.Headers.Location is { } location)
@@ -478,6 +485,11 @@ namespace KoLibri
                 var result = await body().ConfigureAwait(false);
                 ok = succeeded(result);
                 return result;
+            }
+            catch (CoreSpiel.KoLMailCanceledAfterSendException) when (action.Kind == GuardedActionKind.SendMail)
+            {
+                ok = true; // KMail may already have delivered the attached meat.
+                throw;
             }
             finally
             {

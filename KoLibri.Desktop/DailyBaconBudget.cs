@@ -1,4 +1,6 @@
 
+using KoLibri.Daily;
+
 namespace KoLibri.Desktop;
 
 /// <summary>What a BACON top-up in the daily routine may spend, derived from the mall limits in the settings.</summary>
@@ -42,11 +44,44 @@ public static class DailyBaconBudget
         => !budget.Allowed || budget.MaxUnitPrice <= 0 ? 0
             : (int)Math.Min(budget.Units, budget.SpendCap / budget.MaxUnitPrice);
 
+    internal static async Task<PurchaseResult> BuyAsync(KolibriSession session, DesktopSettings settings,
+        MallSpendLedger ledger, string account, BaconTopUpBudget budget, long meatReserve, CancellationToken cancellationToken)
+    {
+        var reservation = budget.Reservation;
+        var sending = false;
+        long spent = 0;
+        var unclear = false;
+        try
+        {
+            var order = new PurchaseOrder(DailyRun.Ids.Bacon, AffordableUnits(budget), budget.MaxUnitPrice)
+                { MeatReserve = meatReserve };
+            var quote = await session.Mall.QuoteAsync(order, cancellationToken);
+            var result = await session.Mall.BuyAsync(quote, _ =>
+            {
+                if (!ledger.BeginSend(ref reservation, (long)settings.Get("meatPerDay"), out var error))
+                    return ValueTask.FromResult(GuardDecision.Deny(error ?? "The spend ledger refused the purchase."));
+                sending = true;
+                return ValueTask.FromResult(GuardDecision.Allow);
+            }, cancellationToken);
+            spent = result.MeatSpent;
+            unclear = result.Status == PurchaseStatus.Unclear;
+            return result;
+        }
+        catch
+        {
+            unclear = sending;
+            throw;
+        }
+        finally
+        {
+            Finish(ledger, account, budget with { Reservation = reservation }, spent, unclear);
+        }
+    }
+
     /// <summary>Books the real spend and releases the rest of the reservation. An unclear outcome stays counted.</summary>
     public static void Finish(MallSpendLedger ledger, string account, BaconTopUpBudget budget, long spent, bool unclear)
     {
         if (!budget.Allowed) return;
-        // Booked on the KoL day of the reservation, so a top-up that ends after the rollover never touches the new day's reservations.
         var reservation = budget.Reservation;
         if (reservation.IsEmpty)
         {

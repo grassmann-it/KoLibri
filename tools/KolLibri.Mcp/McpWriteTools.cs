@@ -380,11 +380,20 @@ public partial class KolibriMcpServer
                     var meat = await actions.MeatAsync(role, ct).ConfigureAwait(false);
                     reserve = Math.Max(Math.Max(reserve, grant?.Rights.GetValueOrDefault(Rights.MallBuy)?.MeatReserve ?? 0), meat - cap);
                 }
-                var r = await actions.MemeShopAsync(role, topUp, maxBacon, reserve, ct).ConfigureAwait(false);
-                held[0].Commit(r.StepsAccepted > 0 || r.BaconBought > 0 ? 1 : 0, r.Verdict);
-                if (topUp) held[1].Commit(r.BaconSpent, $"BACON x{r.BaconBought}");
-                return new { preview = false, role = role.ToString(), verdict = r.Verdict, stepsAccepted = r.StepsAccepted,
-                    baconBought = r.BaconBought, baconSpentMeat = r.BaconSpent, notes = r.Notes };
+                try
+                {
+                    var r = await actions.MemeShopAsync(role, topUp, maxBacon, reserve, ct).ConfigureAwait(false);
+                    if (topUp) held[1].Commit(r.BaconSpent, $"BACON x{r.BaconBought}");
+                    held[0].Commit(r.StepsAccepted > 0 || r.BaconBought > 0 ? 1 : 0, r.Verdict);
+                    return new { preview = false, role = role.ToString(), verdict = r.Verdict, stepsAccepted = r.StepsAccepted,
+                        baconBought = r.BaconBought, baconSpentMeat = r.BaconSpent, notes = r.Notes };
+                }
+                catch (MemeShopCanceledException exception) when (topUp)
+                {
+                    held[1].Commit(exception.BaconSpent, $"BACON x{exception.BaconBought}");
+                    held[0].Commit(1, "Meme shop cancelled after the BACON purchase.");
+                    throw;
+                }
             }).ConfigureAwait(false);
     }
 

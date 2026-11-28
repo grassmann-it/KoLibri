@@ -139,6 +139,52 @@ public sealed class RunRecoveryTests
     }
 
     [Fact]
+    public async Task Zero_budget_recovery_waits_for_direct_rest_then_checks_the_remaining_free_rest()
+    {
+        var state = Directory.CreateTempSubdirectory("kolibri-recovery-rest-");
+        try
+        {
+            var free = true;
+            var directKol = new FakeKol().On("POST campground.php", (_, _) =>
+            {
+                free = false;
+                return FakeKol.Html("You rest and feel much better.");
+            });
+            // The direct rest consumes the only free rest immediately when the held request is released.
+            var recoveryKol = new FakeKol { StatusHp = 40 }.On("GET campground.php", (_, _) => FakeKol.Html(free
+                ? "<img src='/otherimages/campground/rest4tp_free.gif'>"
+                : "<img src='/otherimages/campground/rest4tp.gif'>"));
+            using var held = new HeldActionLane(directKol, "/campground.php");
+            await using var directClient = TestClient.Create(held, state: state.FullName);
+            await using var recoveryClient = TestClient.Create(recoveryKol, state: state.FullName);
+            await using var direct = await directClient.OpenAsync("main");
+            await using var recovery = await recoveryClient.OpenAsync("main");
+            var directRest = direct.Character.RestAsync();
+            Task<RunResult> run;
+            try
+            {
+                await held.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                run = recovery.Adventure.RunAsync(new RunRequest(113, 1)
+                {
+                    Recovery = RecoveryPolicies.Simple(50, 0, [RecoveryStep.Rest], [])
+                });
+                Assert.False(run.IsCompleted);
+                Assert.Equal(0, recoveryKol.Count("GET", "campground.php"));
+            }
+            finally { held.Release.TrySetResult(); }
+
+            Assert.Equal(ActionStatus.Done, (await directRest).Status);
+            var result = await run;
+            Assert.Equal(RunStopReason.Recovery, result.StopReason);
+            Assert.Contains("MaxRecoveryAdventures budget is used up", result.Detail);
+            Assert.Equal(0, result.RecoveryAdventuresSpent);
+            Assert.Equal(1, recoveryKol.Count("GET", "campground.php"));
+            Assert.Equal(0, recoveryKol.Count("POST", "campground.php"));
+        }
+        finally { state.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task Rest_without_hp_gain_stops_with_recovery_after_one_try()
     {
         var farm = new Farm { Hp = 20, RestWorks = false };
