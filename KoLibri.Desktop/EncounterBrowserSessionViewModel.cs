@@ -368,6 +368,7 @@ public sealed class EncounterBrowserSessionViewModel : DesktopViewModel
             Choices = farmOptions?.BuildChoiceResolver(ChoiceTableFactory(), ChoiceResolverFactory) ?? ChoiceResolverFactory(),
             StopWhen = farmOptions is null ? _batchConditions : _batchConditions.Concat(farmOptions.BuildStops()).ToArray(),
             Recovery = farmOptions?.BuildRecovery() ?? RecoveryPolicies.None,
+            MaxRecoveryAdventures = Math.Max(0, farmOptions?.MaxRecoveryAdventures ?? 0),
             MaxRoundsPerFight = maxFightRounds > 0 ? maxFightRounds : 30
         }, cancellationToken);
         // "End run" while the batch was in flight: do not resurrect the ended session.

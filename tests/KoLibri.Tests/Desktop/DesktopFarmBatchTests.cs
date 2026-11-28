@@ -319,7 +319,7 @@ public sealed class DesktopFarmBatchTests
         kol.On("POST campground.php", (_, _) => { kol.StatusHp = 100; return FakeKol.Html("<html><body>You rest and feel much better.</body></html>"); });
         return WithSession(kol, async (session, browser) =>
         {
-            var farm = FarmOptions.Default with { HealBelowHpPercent = 50, HealSteps = new[] { RecoveryStep.Rest } };
+            var farm = FarmOptions.Default with { HealBelowHpPercent = 50, HealSteps = new[] { RecoveryStep.Rest }, MaxRecoveryAdventures = 1 };
             await session.RunTurnsAsync(browser, AdventureKit.Garden, 1, null, minimumHpPercent: 40, farm: farm);
 
             var posts = kol.Posts().Select(p => p.Path).ToArray();
