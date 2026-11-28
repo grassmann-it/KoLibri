@@ -35,6 +35,9 @@ public sealed class AutoCombatViewModel : DesktopViewModel
     private CombatTarget? _selectedTarget;
     private CombatOption? _selectedSkill;
     private CombatOption? _selectedItem;
+    private bool _targetEdited;
+    private bool _skillsEdited;
+    private bool _itemsEdited;
     private int _abortHpPercent = 30;
     private int _maxRounds = 20;
     private int _healBelowHpPercent;
@@ -55,8 +58,13 @@ public sealed class AutoCombatViewModel : DesktopViewModel
         Skills = new ObservableCollection<CombatOption>();
         Items = new ObservableCollection<CombatOption>();
         SelectedSkills = new ObservableCollection<CombatOption>();
-        SelectedSkills.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasConfiguration));
+        SelectedSkills.CollectionChanged += (_, _) =>
+        {
+            _skillsEdited = true;
+            OnPropertyChanged(nameof(HasConfiguration));
+        };
         SelectedItems = new ObservableCollection<CombatOption>();
+        SelectedItems.CollectionChanged += (_, _) => _itemsEdited = true;
     }
 
     public ObservableCollection<CombatTarget> Targets { get; }
@@ -87,6 +95,8 @@ public sealed class AutoCombatViewModel : DesktopViewModel
 
     public void RestoreSelection(DesktopCombatSettings settings)
     {
+        SelectedSkill = null;
+        SelectedItem = null;
         SelectedSkills.Clear();
         SelectedItems.Clear();
         SelectedTarget = Targets.FirstOrDefault(target => target.Id == settings.TargetId
@@ -95,17 +105,23 @@ public sealed class AutoCombatViewModel : DesktopViewModel
             SelectedSkill = Skills.FirstOrDefault(skill => skill.Id == id);
         foreach (var id in (settings.ItemIds ?? []).Distinct())
             SelectedItem = Items.FirstOrDefault(item => item.Id == id);
+        AcceptSavedSelection();
         OnPropertyChanged(nameof(PreviewText));
         OnPropertyChanged(nameof(HasConfiguration));
     }
 
+    internal void AcceptSavedSelection() => _targetEdited = _skillsEdited = _itemsEdited = false;
+
     public DesktopCombatSettings SaveSettings(DesktopCombatSettings previous, bool catalogLoaded)
-        => new()
+    {
+        var ready = catalogLoaded && LoadState == DesktopLoadState.Ready;
+        var saveTarget = ready && _targetEdited && Targets.Count > 0;
+        return previous with
         {
-            TargetId = catalogLoaded ? SelectedTarget?.Id : previous.TargetId,
-            TargetName = catalogLoaded ? SelectedTarget?.Name : previous.TargetName,
-            SkillIds = catalogLoaded ? SelectedSkills.Select(skill => skill.Id).ToArray() : previous.SkillIds,
-            ItemIds = catalogLoaded ? SelectedItems.Select(item => item.Id).ToArray() : previous.ItemIds,
+            TargetId = saveTarget ? SelectedTarget?.Id : previous.TargetId,
+            TargetName = saveTarget ? SelectedTarget?.Name : previous.TargetName,
+            SkillIds = ready && _skillsEdited && Skills.Count > 0 ? SelectedSkills.Select(skill => skill.Id).ToArray() : previous.SkillIds,
+            ItemIds = ready && _itemsEdited && Items.Count > 0 ? SelectedItems.Select(item => item.Id).ToArray() : previous.ItemIds,
             HealBelowHpPercent = HealBelowHpPercent,
             HealStepsText = HealStepsText,
             UpkeepEffectText = UpkeepEffectText,
@@ -117,6 +133,7 @@ public sealed class AutoCombatViewModel : DesktopViewModel
             UseChoiceDefaults = UseChoiceDefaults,
             ChoiceOverridesText = ChoiceOverridesText
         };
+    }
 
     /// <summary>The skills the engine will use, in order.</summary>
     public ObservableCollection<CombatOption> SelectedSkills { get; }
@@ -130,6 +147,7 @@ public sealed class AutoCombatViewModel : DesktopViewModel
         set
         {
             if (!SetProperty(ref _selectedTarget, value)) return;
+            _targetEdited = true;
             OnPropertyChanged(nameof(PreviewText));
             OnPropertyChanged(nameof(FarmSummary));
             OnPropertyChanged(nameof(FarmError));
@@ -427,7 +445,7 @@ public sealed class AutoCombatViewModel : DesktopViewModel
                     Detail = item.Name ?? string.Empty
                 });
             }
-            LoadState = Targets.Count == 0 ? DesktopLoadState.Empty : DesktopLoadState.Ready;
+            LoadState = Targets.Count + Skills.Count + Items.Count == 0 ? DesktopLoadState.Empty : DesktopLoadState.Ready;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -450,13 +468,17 @@ public sealed class AutoCombatViewModel : DesktopViewModel
     /// <summary>Removes a skill from the plan.</summary>
     public void RemoveSkill(CombatOption skill)
     {
-        if (SelectedSkills.Remove(skill)) OnPropertyChanged(nameof(PreviewText));
+        if (!SelectedSkills.Remove(skill)) return;
+        if (SelectedSkill == skill) SelectedSkill = null;
+        OnPropertyChanged(nameof(PreviewText));
     }
 
     /// <summary>Removes an item from the plan.</summary>
     public void RemoveItem(CombatOption item)
     {
-        if (SelectedItems.Remove(item)) OnPropertyChanged(nameof(PreviewText));
+        if (!SelectedItems.Remove(item)) return;
+        if (SelectedItem == item) SelectedItem = null;
+        OnPropertyChanged(nameof(PreviewText));
     }
 
     /// <summary>

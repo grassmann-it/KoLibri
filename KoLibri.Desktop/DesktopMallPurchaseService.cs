@@ -99,18 +99,83 @@ public sealed class DesktopMallPurchaseService
     /// <summary>The live service of one role: the session is looked up per purchase, so a re-login is picked up.</summary>
     public static DesktopMallPurchaseService ForRole(
         DesktopLiveDataProvider live, AccountRole role, DesktopMallPurchaseOptions? options = null)
+        => ForRole(live, role, options, null, null);
+
+    internal static async Task<DesktopMallPurchaseService?> OpenForConfirmationAsync(
+        DesktopLiveDataProvider live, AccountRole role, DesktopMallPurchaseOptions options, CancellationToken cancellationToken)
+    {
+        var session = await live.SessionAsync(role, cancellationToken).ConfigureAwait(false);
+        if (session is null) return null;
+        var playerId = session.Account.PlayerId
+            ?? (await session.Character.GetStatusAsync(true, cancellationToken).ConfigureAwait(false)).PlayerId;
+        if (playerId is not > 0)
+            throw new InvalidOperationException($"Die PlayerId für {role} konnte nicht bestätigt werden.");
+        return ForRole(live, role, options, session, playerId);
+    }
+
+    private static DesktopMallPurchaseService ForRole(DesktopLiveDataProvider live, AccountRole role,
+        DesktopMallPurchaseOptions? options, KolibriSession? confirmedSession, int? playerId)
     {
         ArgumentNullException.ThrowIfNull(live);
+        var confirmedName = confirmedSession?.Account.PlayerName;
+        const string identityChanged = "Spieler geändert: Diese Rolle ist nicht mehr mit der bestätigten PlayerId angemeldet.";
         return new DesktopMallPurchaseService(
             new LiveMallPurchaseReads(live, role),
             async (quote, beforeEachSend, ct) =>
             {
-                var session = await live.RequireSessionAsync(role, "buy in the mall", ct).ConfigureAwait(false);
-                return beforeEachSend is null
-                    ? await session.Mall.BuyAsync(quote, ct).ConfigureAwait(false)
-                    : await session.Mall.BuyAsync(quote, beforeEachSend, ct).ConfigureAwait(false);
+                if (playerId is null)
+                {
+                    var current = await live.RequireSessionAsync(role, "buy in the mall", ct).ConfigureAwait(false);
+                    return beforeEachSend is null
+                        ? await current.Mall.BuyAsync(quote, ct).ConfigureAwait(false)
+                        : await current.Mall.BuyAsync(quote, beforeEachSend, ct).ConfigureAwait(false);
+                }
+
+                var session = await live.SessionAsync(role, ct).ConfigureAwait(false);
+                if (session is null || !await MatchesConfirmationAsync(session, ct).ConfigureAwait(false))
+                    return RefuseIdentityChange(quote);
+
+                var sendAllowed = false;
+                try
+                {
+                    return await session.Mall.BuyAsync(quote, async token =>
+                    {
+                        if (!await MatchesConfirmationAsync(session, token).ConfigureAwait(false))
+                            return GuardDecision.Deny(identityChanged);
+                        var decision = beforeEachSend is null
+                            ? GuardDecision.Allow
+                            : await beforeEachSend(token).ConfigureAwait(false);
+                        sendAllowed = decision.Allowed;
+                        return decision;
+                    }, ct).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (!sendAllowed && !ct.IsCancellationRequested
+                    && exception is ObjectDisposedException or OperationCanceledException or KolibriException)
+                {
+                    // A re-login can dispose the old session while it is reading the offer.
+                    if (await MatchesConfirmationAsync(session, ct).ConfigureAwait(false)) throw;
+                    return RefuseIdentityChange(quote);
+                }
             },
             options);
+
+        async Task<bool> MatchesConfirmationAsync(KolibriSession session, CancellationToken ct)
+        {
+            var stored = await live.Accounts.FindAsync(role, ct).ConfigureAwait(false);
+            if (stored is not { HasSession: true }) return false;
+            if (stored.PlayerId is { } storedId && storedId != playerId) return false;
+            if (session.Account.PlayerId is { } sessionId) return sessionId == playerId && stored.PlayerId == playerId;
+            // Older saved cookies may lack an ID. Only reuse the session whose status supplied it.
+            return ReferenceEquals(session, confirmedSession)
+                && string.Equals(stored.PlayerName, confirmedName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        static PurchaseResult RefuseIdentityChange(PurchaseQuote quote)
+        {
+            var line = quote.Plan[0];
+            return new PurchaseResult(PurchaseStatus.Refused, 0, 0,
+                [new PurchaseLine(line.StoreId, line.UnitPrice, line.Quantity, 0, identityChanged)]);
+        }
     }
 
     public DesktopMallPurchaseOptions Options => _options;

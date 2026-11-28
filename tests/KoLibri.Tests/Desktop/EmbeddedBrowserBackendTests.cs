@@ -29,17 +29,26 @@ public sealed class EmbeddedBrowserBackendTests
     [Fact]
     public void Shutdown_guard_only_swallows_late_DBus_cancellation()
     {
-        var late = new TracedCancellation("   at Avalonia.Threading.Dispatcher.Send(...)\n   at Tmds.DBus.Protocol.DBusConnection.Observer.Emit(Exception exception)");
-        Assert.True(ShutdownGuard.IsLateDBusCancellation(late, dispatcherStopped: true));
+        const string lateTrace = "   at Avalonia.Threading.Dispatcher.Send(...)\n   at Tmds.DBus.Protocol.DBusConnection.Observer.Emit(Exception exception)";
+        var late = new TracedCancellation(lateTrace);
+        Assert.True(ShutdownGuard.IsLateDBusCancellation(late, lifetimeExiting: true));
         // While the app runs the same exception is a real error.
-        Assert.False(ShutdownGuard.IsLateDBusCancellation(late, dispatcherStopped: false));
+        Assert.False(ShutdownGuard.IsLateDBusCancellation(late, lifetimeExiting: false));
         // Other exceptions, or cancellations from elsewhere, still crash.
-        Assert.False(ShutdownGuard.IsLateDBusCancellation(new InvalidOperationException("boom"), dispatcherStopped: true));
-        Assert.False(ShutdownGuard.IsLateDBusCancellation(new TracedCancellation("   at KoLibri.Desktop.MainWindow.Load()"), dispatcherStopped: true));
-        Assert.False(ShutdownGuard.IsLateDBusCancellation(new TaskCanceledException(), dispatcherStopped: true));
+        Assert.False(ShutdownGuard.IsLateDBusCancellation(new InvalidOperationException("boom"), lifetimeExiting: true));
+        Assert.False(ShutdownGuard.IsLateDBusCancellation(new TaskCanceledException(), lifetimeExiting: true));
+        Assert.False(ShutdownGuard.IsLateDBusCancellation(new TracedOperationCancellation(lateTrace), lifetimeExiting: true));
+        Assert.False(ShutdownGuard.IsLateDBusCancellation(new TracedCancellation("   at KoLibri.Desktop.Callback()\n" + lateTrace), lifetimeExiting: true));
+        Assert.False(ShutdownGuard.IsLateDBusCancellation(new TracedCancellation(
+            "   at Avalonia.Threading.Dispatcher.Send(...)\n   at Tmds.DBus.Protocol.Callback()"), lifetimeExiting: true));
     }
 
     private sealed class TracedCancellation(string trace) : TaskCanceledException
+    {
+        public override string StackTrace => trace;
+    }
+
+    private sealed class TracedOperationCancellation(string trace) : OperationCanceledException
     {
         public override string StackTrace => trace;
     }

@@ -83,6 +83,14 @@ public sealed class AutoCombatViewModelTests
         viewModel.RemoveSkill(skill);
         Assert.Empty(viewModel.SelectedSkills);
         Assert.DoesNotContain("Trance", viewModel.PreviewText);
+        viewModel.SelectedSkill = skill;
+        Assert.Same(skill, Assert.Single(viewModel.SelectedSkills));
+
+        var item = new CombatOption { Id = "2", Name = "Bomb", Kind = "item", Detail = "" };
+        viewModel.SelectedItem = item;
+        viewModel.RemoveItem(item);
+        viewModel.SelectedItem = item;
+        Assert.Same(item, Assert.Single(viewModel.SelectedItems));
     }
 
     [Fact]
@@ -131,6 +139,65 @@ public sealed class AutoCombatViewModelTests
             Assert.True(restored.UseChoiceDefaults);
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Settings_save_preserves_combat_selection_before_during_and_after_an_unavailable_catalog_load(bool emptyCatalog)
+    {
+        var directory = Directory.CreateTempSubdirectory("kolibri-combat-settings-");
+        try
+        {
+            var store = new DesktopSettingsStore(Path.Combine(directory.FullName, "settings.json"));
+            var saved = new DesktopCombatSettings { TargetId = "42", TargetName = "Saved target", SkillIds = ["11", "22"], ItemIds = ["33"] };
+            store.Save(new DesktopSettings { Combat = saved });
+            var combat = new AutoCombatViewModel(emptyCatalog ? new MafiaDataLoader().Load(directory.FullName) : null);
+            var editor = new SettingsViewModel(store) { ReadCombatSettings = previous => combat.SaveSettings(previous, catalogLoaded: true) };
+            var savedDuringLoad = false;
+            combat.PropertyChanged += (_, change) =>
+            {
+                if (change.PropertyName != nameof(AutoCombatViewModel.IsLoading) || !combat.IsLoading) return;
+                SaveAndCheck();
+                savedDuringLoad = true;
+            };
+
+            SaveAndCheck();
+            await combat.LoadAsync();
+            Assert.True(savedDuringLoad);
+            Assert.Equal(DesktopLoadState.Empty, combat.LoadState);
+            combat.RestoreSelection(saved);
+            SaveAndCheck();
+
+            void SaveAndCheck()
+            {
+                editor.HpStopPercent = 45;
+                editor.Save.Execute(null);
+                var actual = store.Load();
+                Assert.Equal(45, actual.Get("hpStopPercent"));
+                Assert.Equal((saved.TargetId, saved.TargetName), (actual.Combat.TargetId, actual.Combat.TargetName));
+                Assert.Equal(saved.SkillIds, actual.Combat.SkillIds);
+                Assert.Equal(saved.ItemIds, actual.Combat.ItemIds);
+            }
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task A_loaded_catalog_only_replaces_combat_selection_fields_that_were_edited()
+    {
+        var combat = Build();
+        await combat.LoadAsync();
+        var saved = new DesktopCombatSettings { TargetId = "-1", TargetName = "Old target", SkillIds = ["-2"], ItemIds = ["-3"] };
+        combat.RestoreSelection(saved);
+
+        Assert.Equal(saved, combat.SaveSettings(saved, catalogLoaded: true));
+
+        combat.SelectedSkill = combat.Skills[0];
+        var edited = combat.SaveSettings(saved, catalogLoaded: true);
+        Assert.Equal((saved.TargetId, saved.TargetName), (edited.TargetId, edited.TargetName));
+        Assert.Equal(saved.ItemIds, edited.ItemIds);
+        Assert.Equal([combat.Skills[0].Id], edited.SkillIds);
     }
 
     [Fact]

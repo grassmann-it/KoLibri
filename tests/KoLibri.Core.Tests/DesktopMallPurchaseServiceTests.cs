@@ -1,8 +1,11 @@
+extern alias Facade;
+
 using System.Net;
 using System.Text;
 using KoLibri.Core.Basis;
 using KoLibri.Core.Markt;
 using Xunit;
+using Library = Facade::KoLibri;
 
 namespace KoLibri.Core.Tests;
 
@@ -44,6 +47,74 @@ public sealed class DesktopMallPurchaseServiceTests
             Assert.Contains("pwd=HASH", body);
             Assert.Contains("buying=1", body);
         }
+    }
+
+    [Theory]
+    [InlineData(1, 5)]
+    [InlineData(1, 1)]
+    [InlineData(0, 5)]
+    [InlineData(0, 0)]
+    public async Task Mall_reread_refuses_the_approved_purchase_when_the_shop_limit_dropped(int newLimit, int stock)
+    {
+        var searches = 0;
+        var posts = 0;
+        using var handler = new Handler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/mall.php" => ++searches == 1 ? Ok(Listing(4, 5)) : Ok(Listing(newLimit, stock)),
+            "/api.php" when request.RequestUri.Query.Contains("what=inventory") => Ok("{}"),
+            "/api.php" => Ok("""{"name":"Tester","playerid":"1001","meat":10000,"pwd":"0123456789abcdef"}"""),
+            "/mallstore.php" => throw new InvalidOperationException($"Unexpected purchase POST #{++posts}."),
+            _ => Ok("<html></html>")
+        });
+        var state = Directory.CreateTempSubdirectory("kolibri-mall-reread-");
+        try
+        {
+            await using var client = Library.KolibriClient.Create(new Library.KolibriOptions
+            {
+                HttpHandler = handler,
+                StateDirectory = state.FullName,
+                DataDirectory = Path.Combine(AppContext.BaseDirectory, "external", "kolmafia-data"),
+                AccountStore = new AccountStore(),
+                Limiter = new Library.LimiterOptions
+                {
+                    ActionInterval = TimeSpan.FromSeconds(1),
+                    ReadInterval = TimeSpan.FromMilliseconds(200),
+                    MaxPerSecond = 0
+                }
+            });
+            await using var session = await client.OpenAsync("main");
+            var quote = await session.Mall.QuoteAsync(new Library.PurchaseOrder(789, 3, 100));
+            Assert.Equal(3, quote.PlannedQuantity);
+
+            var result = await session.Mall.BuyAsync(quote);
+
+            Assert.Equal(2, searches);
+            Assert.Equal(0, posts);
+            Assert.Equal(Library.PurchaseStatus.Refused, result.Status);
+            Assert.Contains("Limit geändert", Assert.Single(result.Lines).Message);
+        }
+        finally { state.Delete(recursive: true); }
+
+        static string Listing(int limit, int quantity) => $"""
+            <center><b>Search Results:</b></center><div id="searchresults">
+            <a name="results_789"></a><table>
+            <tr id="item_789"><td><b>Item</b></td></tr>
+            <tr class="graybelow" id="stock_123_789"><td class="small store"><a href="mallstore.php?whichstore=123"><b>Shop</b></a></td>
+            <td class="small stock">{quantity}</td><td class="small">{limit}/day</td>
+            <td class="small price"><a href="mallstore.php?whichstore=123">100 Meat</a></td></tr>
+            </table></div>
+            """;
+    }
+
+    private sealed class AccountStore : Library.IAccountStore
+    {
+        public Task<IReadOnlyList<Library.AccountRecord>> LoadAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<Library.AccountRecord>>(
+                [new(new Library.Account(new Library.AccountId("main"), "Tester", 1001, null, []), "PHPSESSID=offline", null, null)]);
+
+        public Task SaveAsync(Library.AccountRecord record, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task DeleteAsync(Library.AccountId id, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private static MallPurchaseObservation State(long price, long meat, int qty, int inv, long spent = 0)

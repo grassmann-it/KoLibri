@@ -64,8 +64,6 @@ public sealed class MallBuyTicket : INotifyPropertyChanged
     public long Reserved { get; internal set; }
     /// <summary>The ledger reservation behind <see cref="Reserved"/> (account, KoL day, meat).</summary>
     internal SpendReservation Reservation { get; set; }
-    /// <summary>The daily limit the ticket was queued under; a reservation renewed after the day change checks it again.</summary>
-    internal long MaxDailySpend { get; set; }
     public long UnitPrice { get; internal set; }
     public int Received { get; internal set; }
     public bool Confirmed { get; internal set; }
@@ -115,13 +113,15 @@ public sealed class MallBuyQueue : IDisposable
     private readonly MallSpendLedger _ledger;
     private readonly SessionLogViewModel _log;
     private readonly Action<Action> _ui;
+    private readonly Func<DesktopMallPurchaseOptions>? _currentOptions;
     private readonly int _verifyReads;
     private readonly TimeSpan _verifyDelay;
     private readonly TimeSpan _batchWait;
     private readonly CancellationTokenSource _stop = new();
     private readonly object _gate = new();
-    private readonly Dictionary<string, Queue<(MallBuyTicket Ticket, IMallBuyEngine Engine)>> _queued = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Queue<(MallBuyTicket Ticket, IMallBuyEngine Engine, DesktopMallPurchaseOptions Options)>> _queued = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Task> _senders = new(StringComparer.Ordinal);
+    private readonly HashSet<MallBuyTicket> _unfinished = new();
     private readonly SemaphoreSlim _baselineGate = new(1, 1);
     private readonly List<MallBuyTicket> _pending = new();
     private readonly object _finishGate = new();
@@ -134,12 +134,14 @@ public sealed class MallBuyQueue : IDisposable
     private int _disposed;
 
     public MallBuyQueue(string account, MallSpendLedger ledger, SessionLogViewModel log, Action<Action>? ui = null,
-        int verifyReads = 2, TimeSpan? verifyDelay = null, TimeSpan? batchWait = null)
+        int verifyReads = 2, TimeSpan? verifyDelay = null, TimeSpan? batchWait = null,
+        Func<DesktopMallPurchaseOptions>? currentOptions = null)
     {
         _account = account;
         _ledger = ledger;
         _log = log;
         _ui = ui ?? (a => a());
+        _currentOptions = currentOptions;
         _verifyReads = verifyReads;
         _verifyDelay = verifyDelay ?? TimeSpan.FromSeconds(3);
         _batchWait = batchWait ?? TimeSpan.FromMilliseconds(1500);
@@ -191,9 +193,8 @@ public sealed class MallBuyQueue : IDisposable
         }
         ticket.Reservation = reservation;
         ticket.Reserved = max;
-        ticket.MaxDailySpend = options.MaxDailySpend;
-        _log.Purchase(string.Create(CultureInfo.InvariantCulture,
-            $"Queued #{ticket.Number}: {order.Quantity} x {order.ItemName} at up to {order.ShownUnitPrice:N0}, total up to {max:N0}."));
+        _log.Add(SessionLogKind.Purchase, string.Create(CultureInfo.InvariantCulture,
+            $"Queued #{ticket.Number}: {order.Quantity} x {order.ItemName} at up to {order.ShownUnitPrice:N0}, total up to {max:N0}."), _account);
         bool closing;
         lock (_gate)
         {
@@ -202,7 +203,8 @@ public sealed class MallBuyQueue : IDisposable
             {
                 var lane = order.ItemId;
                 if (!_queued.TryGetValue(lane, out var queue)) _queued[lane] = queue = new();
-                queue.Enqueue((ticket, engine));
+                _unfinished.Add(ticket);
+                queue.Enqueue((ticket, engine, options));
                 if (!_senders.ContainsKey(lane)) _senders[lane] = Task.Run(() => SendLoopAsync(lane));
             }
         }
@@ -232,7 +234,7 @@ public sealed class MallBuyQueue : IDisposable
         {
             while (!_stop.IsCancellationRequested)
             {
-                (MallBuyTicket Ticket, IMallBuyEngine Engine) next;
+                (MallBuyTicket Ticket, IMallBuyEngine Engine, DesktopMallPurchaseOptions Options) next;
                 lock (_gate)
                 {
                     if (!_queued.TryGetValue(lane, out var queue) || !queue.TryDequeue(out next))
@@ -242,8 +244,9 @@ public sealed class MallBuyQueue : IDisposable
                         return;
                     }
                 }
-                await SendOneAsync(next.Ticket, next.Engine).ConfigureAwait(false);
+                await SendOneAsync(next.Ticket, next.Engine, next.Options).ConfigureAwait(false);
             }
+            lock (_gate) _senders.Remove(lane);
         }
         catch (Exception exception)
         {
@@ -252,7 +255,7 @@ public sealed class MallBuyQueue : IDisposable
         }
     }
 
-    private async Task SendOneAsync(MallBuyTicket ticket, IMallBuyEngine engine)
+    private async Task SendOneAsync(MallBuyTicket ticket, IMallBuyEngine engine, DesktopMallPurchaseOptions approvedOptions)
     {
         var token = _stop.Token;
         Ui(() => { ticket.State = MallBuyState.Sending; ticket.Message = "Sending"; });
@@ -291,7 +294,7 @@ public sealed class MallBuyQueue : IDisposable
         }
 
         // Recheck the reservation after the baseline read in case the day changed or it was reconciled elsewhere.
-        var earlyDecision = CheckReservation();
+        var earlyDecision = CheckReservation((_currentOptions?.Invoke() ?? approvedOptions).MaxDailySpend);
         if (!earlyDecision.Allowed)
         {
             Finish(ticket, MallBuyState.NotSent, earlyDecision.Reason!);
@@ -351,19 +354,23 @@ public sealed class MallBuyQueue : IDisposable
                 break;
         }
 
-        GuardDecision CheckReservation(bool beginSend = false)
+        GuardDecision CheckReservation(long dailyLimit, bool beginSend = false)
         {
             if (ticket.Reserved <= 0) return GuardDecision.Allow;
             var reservation = ticket.Reservation;
             var active = beginSend
-                ? _ledger.BeginSend(ref reservation, ticket.MaxDailySpend, out var error)
-                : _ledger.EnsureActiveOrRenew(ref reservation, ticket.MaxDailySpend, out error);
+                ? _ledger.BeginSend(ref reservation, dailyLimit, out var error)
+                : _ledger.EnsureActiveOrRenew(ref reservation, dailyLimit, out error);
             lock (_gate)
             {
                 ticket.Reservation = reservation;
                 if (reservation.IsEmpty) ticket.Reserved = 0;
             }
-            return active ? GuardDecision.Allow : GuardDecision.Deny(error ?? "the daily budget is used up.");
+            if (active) return GuardDecision.Allow;
+            var reason = error ?? "The daily budget is used up.";
+            return GuardDecision.Deny(dailyLimit < approvedOptions.MaxDailySpend
+                && reason.Contains("daily budget", StringComparison.OrdinalIgnoreCase)
+                ? $"Limit geändert: {reason}" : reason);
         }
 
         ValueTask<GuardDecision> BeforeSend(CancellationToken cancellationToken)
@@ -371,7 +378,10 @@ public sealed class MallBuyQueue : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             if (_ledger.IsNearRollover())
                 return ValueTask.FromResult(GuardDecision.Deny("KoL rollover is imminent. Try again after rollover."));
-            var decision = CheckReservation(beginSend: true);
+            var limits = _currentOptions?.Invoke() ?? approvedOptions;
+            if (ticket.Reserved > limits.MaxMeatPerPurchase || ticket.Order.Quantity > limits.MaxQuantityPerPurchase)
+                return ValueTask.FromResult(GuardDecision.Deny("Limit geändert: Das Ticket überschreitet das aktuelle Limit pro Kauf."));
+            var decision = CheckReservation(limits.MaxDailySpend, beginSend: true);
             if (decision.Allowed && (_ledger.IsNearRollover()
                 || (ticket.Reserved > 0 && !_ledger.IsCurrentDay(ticket.Reservation))))
                 decision = GuardDecision.Deny("KoL rollover is imminent. Try again after rollover.");
@@ -409,7 +419,10 @@ public sealed class MallBuyQueue : IDisposable
                 if (more && _verifyDelay > TimeSpan.Zero) await Task.Delay(_verifyDelay, _stop.Token).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException)
+        {
+            lock (_gate) _verifier = null;
+        }
         catch (Exception exception)
         {
             _log.Error($"Buy verification stopped: {MallPurchaseMessages.Describe(exception)}");
@@ -498,6 +511,7 @@ public sealed class MallBuyQueue : IDisposable
     {
         var settled = state is MallBuyState.Settled or MallBuyState.Partial;
         string? error = null;
+        string pendingMessage;
         lock (_finishGate)
         {
             if (retry && !_ledgerFinishes.ContainsKey(ticket)) return;
@@ -513,11 +527,12 @@ public sealed class MallBuyQueue : IDisposable
                 }
                 else _ledgerFinishes[ticket] = (state, message);
             }
+            pendingMessage = error is null ? message : $"{message} Spend ledger update pending; the reservation is still held. {error}";
+            var label = state == MallBuyState.NotSent ? "Not sent" : state.ToString();
+            _log.Add(settled && error is null ? SessionLogKind.Purchase : SessionLogKind.Error,
+                $"#{ticket.Number} {label}: {pendingMessage}", _account);
+            lock (_gate) _unfinished.Remove(ticket);
         }
-        var pendingMessage = error is null ? message : $"{message} Spend ledger update pending; the reservation is still held. {error}";
-        var label = state switch { MallBuyState.Settled => "Settled", MallBuyState.NotSent => "Not sent", _ => state.ToString() };
-        var line = $"#{ticket.Number} {label}: {pendingMessage}";
-        if (settled && error is null) _log.Purchase(line); else _log.Error(line);
         Ui(() => { ticket.State = state; ticket.Message = ticket.Reservation.IsEmpty ? message : pendingMessage; });
         Notify();
     }
@@ -540,8 +555,15 @@ public sealed class MallBuyQueue : IDisposable
         _stop.Cancel();
         var cleanup = FinishShutdownAsync();
         // Workers have a cancellation token and never need the UI dispatcher to finish.
-        if (!cleanup.Wait(TimeSpan.FromSeconds(2)))
-            _log.Error("The purchase queue is still stopping. Unresolved purchases stay reserved.");
+        if (cleanup.Wait(TimeSpan.FromSeconds(2))) return;
+        lock (_finishGate)
+        {
+            MallBuyTicket[] unfinished;
+            lock (_gate) unfinished = _unfinished.ToArray();
+            foreach (var ticket in unfinished)
+                _log.Add(SessionLogKind.Error,
+                    $"#{ticket.Number} Unclear at shutdown: the purchase was still stopping. Its reservation is still held.", _account);
+        }
     }
 
     private async Task FinishShutdownAsync()

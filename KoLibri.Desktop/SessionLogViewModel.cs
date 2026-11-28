@@ -88,12 +88,15 @@ public sealed class SessionLogViewModel : INotifyPropertyChanged
     /// <summary>Text after the filters, e.g. "3 of 12 shown"; empty when nothing is filtered out.</summary>
     public string FilterSummary => Visible.Count == Entries.Count ? "" : $"{Visible.Count:N0} of {Entries.Count:N0} shown";
 
-    public void Add(SessionLogKind kind, string? message)
+    public void Add(SessionLogKind kind, string? message) => Add(kind, message, role: null);
+
+    internal void Add(SessionLogKind kind, string? message, string? role)
     {
         if (string.IsNullOrWhiteSpace(message)) return;
-        var role = RoleProvider?.Invoke() ?? "";
-        var entry = new SessionLogEntry(_now(), kind, Scrub(message.Trim()), role);
-        if (_post is null) Append(entry, persist: true); else _post(() => Append(entry, persist: true));
+        var entry = new SessionLogEntry(_now(), kind, Scrub(message.Trim()), role ?? RoleProvider?.Invoke() ?? "");
+        // Shutdown can stop the dispatcher before it displays the last entries.
+        Persist(entry);
+        if (_post is null) Append(entry); else _post(() => Append(entry));
     }
 
     public void Search(string? message) => Add(SessionLogKind.Search, message);
@@ -135,7 +138,7 @@ public sealed class SessionLogViewModel : INotifyPropertyChanged
             foreach (var line in File.ReadLines(path))
             {
                 if (TryParse(line) is not { } entry) continue;
-                Append(entry, persist: false);
+                Append(entry);
                 loaded++;
             }
         }
@@ -170,7 +173,7 @@ public sealed class SessionLogViewModel : INotifyPropertyChanged
         Raise(nameof(FilterSummary));
     }
 
-    private void Append(SessionLogEntry entry, bool persist)
+    private void Append(SessionLogEntry entry)
     {
         Entries.Add(entry);
         if (Passes(entry)) Visible.Add(entry);
@@ -182,7 +185,6 @@ public sealed class SessionLogViewModel : INotifyPropertyChanged
             Entries.RemoveAt(0);
             if (Visible.Count > 0 && ReferenceEquals(Visible[0], old)) Visible.RemoveAt(0);
         }
-        if (persist) Persist(entry);
         Raise(nameof(Summary));
         Raise(nameof(FilterSummary));
     }

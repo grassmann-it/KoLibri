@@ -194,24 +194,25 @@ public partial class MainWindow
     /// </summary>
     private string? SaveDailyItemSettings(string cargoMode, string pocketText, bool playChess)
     {
-        var error = ValidateDailyCargo(cargoMode, pocketText);
-        if (_settings.DailyCargoPockets == pocketText && _settings.DailyPlayChess == playChess && _settings.DailyCargoMode == cargoMode) return error;
+        if (ValidateDailyCargo(cargoMode, pocketText) is { } error) return error;
+        if ((cargoMode != "list" || _settings.DailyCargoPockets == pocketText)
+            && _settings.DailyPlayChess == playChess && _settings.DailyCargoMode == cargoMode) return null;
         try
         {
             var fresh = _settingsStore.Load();
-            fresh.DailyCargoPockets = pocketText;
+            if (cargoMode == "list") fresh.DailyCargoPockets = pocketText;
             fresh.DailyPlayChess = playChess;
             fresh.DailyCargoMode = cargoMode;
             _settingsStore.Save(fresh);
+            _settings.DailyCargoPockets = fresh.DailyCargoPockets;
+            _settings.DailyPlayChess = playChess;
+            _settings.DailyCargoMode = cargoMode;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             _log.Error($"Daily-Optionen konnten nicht gespeichert werden: {exception.Message}");
         }
-        _settings.DailyCargoPockets = pocketText;
-        _settings.DailyPlayChess = playChess;
-        _settings.DailyCargoMode = cargoMode;
-        return error;
+        return null;
     }
 
     private static string? ValidateDailyCargo(string mode, string pocketText)
@@ -222,6 +223,7 @@ public partial class MainWindow
         try
         {
             var pockets = CargoPockets.Parse(pocketText);
+            if (pockets.Count == 0) return "Gib gültige Taschennummern von 1 bis 666 ein, getrennt durch Kommas.";
             var fight = pockets.FirstOrDefault(CargoPockets.StartsFight);
             return fight == 0 ? null : $"Tasche {CargoPockets.Describe(fight)} startet einen Kampf. Die Daily-Routine leert nur Taschen ohne Kampf.";
         }

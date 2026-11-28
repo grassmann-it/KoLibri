@@ -156,6 +156,12 @@ public partial class MainWindow
     /// </summary>
     private async Task StartLocationAsync(EncounterBrowserLocationRow row, int turns)
     {
+        if (AdventureLoginProblem() is { } problem)
+        {
+            UpdateEncounterActions();
+            UpdateEncounterStatus(problem);
+            return;
+        }
         if (_encounterBrowser is null) { UpdateEncounterStatus("The adventure catalog is not loaded."); return; }
         if (_encounterBrowser.IsOperating || _encounterBrowser.Session is not { IsSessionActive: false } session)
         {
@@ -289,10 +295,14 @@ public partial class MainWindow
         var pane = _encounterBrowser;
         var session = pane?.Session;
         var idle = pane is { IsOperating: false };
-        var canStart = idle && session is { IsSessionActive: false } && _locationPicker?.SelectedLocation is { Snarfblat: > 0 };
+        var startProblem = AdventureLoginProblem()
+            ?? (pane is null ? "The adventure catalog is not loaded."
+                : !idle ? "Wait for the current adventure operation to finish."
+                : session is not { IsSessionActive: false } ? "Resolve the current adventure before starting another one."
+                : _locationPicker?.SelectedLocation is not { Snarfblat: > 0 } ? "Select an adventure location." : null);
         var canFight = idle && session?.CanFight == true;
-        SetEnabled("EncounterBatchStart", canStart);
-        SetEnabled("EncounterStartButton", canStart);
+        SetStartButton("EncounterBatchStart", startProblem);
+        SetStartButton("EncounterStartButton", startProblem);
         SetEnabled("EncounterBatchContinue", idle && session?.CanContinue == true);
         SetEnabled("EncounterSubmitButton", idle && session?.CanSubmit == true && _encounterActionsGrid?.SelectedItem is EncounterBrowserActionRow);
         SetEnabled("EncounterRecheckButton", idle && session?.CanRecheck == true);
@@ -304,7 +314,22 @@ public partial class MainWindow
         {
             if (this.FindControl<Button>(name) is { } button) button.IsEnabled = enabled;
         }
+
+        void SetStartButton(string name, string? problem)
+        {
+            if (this.FindControl<Button>(name) is not { } button) return;
+            button.IsEnabled = problem is null;
+            ToolTip.SetTip(button, problem);
+            Avalonia.Automation.AutomationProperties.SetHelpText(button, problem);
+        }
     }
+
+    private string? AdventureLoginProblem() => _adventureLogin switch
+    {
+        { IsExpired: false } => null,
+        not null => "The KoL session has expired. Sign in again in Settings.",
+        _ => _adventureLoginProblem ?? $"Checking the {_selectedRole} session…"
+    };
 
     private void RefreshEncounterStepLog()
     {

@@ -510,7 +510,7 @@ public sealed class MallSearchViewModel : DesktopViewModel
                 ShopName = string.IsNullOrWhiteSpace(l.StoreName) ? $"Store #{shopId}" : l.StoreName,
                 UnitPrice = l.UnitPrice,
                 Stock = l.QuantityKnown ? l.Quantity : null,
-                LimitKind = l.LimitPerDay is > 0 ? MallLimitKind.Limited : l.LimitKnown ? MallLimitKind.Unlimited : MallLimitKind.Unknown,
+                LimitKind = l.LimitPerDay.HasValue ? MallLimitKind.Limited : l.LimitKnown ? MallLimitKind.Unlimited : MallLimitKind.Unknown,
                 DailyLimit = l.LimitPerDay,
                 PricegunMedian = median,
                 IsStale = stale,

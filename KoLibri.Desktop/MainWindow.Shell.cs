@@ -65,6 +65,7 @@ public partial class MainWindow
             if (args.PropertyName == nameof(SettingsViewModel.Status)
                 && model.Status.StartsWith("Saved", StringComparison.Ordinal))
             {
+                _autoCombat.AcceptSavedSelection();
                 ApplySettings(reload: true);
                 _log.Add(SessionLogKind.Info, "Settings saved.");
             }
@@ -84,7 +85,7 @@ public partial class MainWindow
     /// <summary>Applies what can change while the app runs. Request intervals and the pricegun policy apply at startup.</summary>
     private void ApplySettings(bool reload)
     {
-        if (reload) _settings = _settingsStore.Load();
+        if (reload) Volatile.Write(ref _settings, _settingsStore.Load());
         if (reload) _daily?.RebuildSteps();
         ApplyExperimentalVisibility();
         var variant = _settings.Theme switch
@@ -303,14 +304,14 @@ public partial class MainWindow
         var role = _selectedRole;
         if (!_mallQueues.TryGetValue(role, out var queue))
         {
-            queue = new MallBuyQueue(role.ToString(), _spendLedger, _log, action => Dispatcher.UIThread.Post(action));
+            queue = new MallBuyQueue(role.ToString(), _spendLedger, _log, action => Dispatcher.UIThread.Post(action),
+                currentOptions: () => DesktopMallPurchaseSettings.ToOptions(Volatile.Read(ref _settings)));
             _mallQueues.Add(role, queue);
         }
         return new MallPurchaseCoordinator(
             role.ToString(),
-            async cancellationToken => await _live.SessionAsync(role, cancellationToken) is null
-                ? null
-                : DesktopMallPurchaseService.ForRole(_live, role, DesktopMallPurchaseSettings.ToOptions(_settings)),
+            cancellationToken => DesktopMallPurchaseService.OpenForConfirmationAsync(
+                _live, role, DesktopMallPurchaseSettings.ToOptions(_settings), cancellationToken),
             new WindowMallPurchasePrompt(this),
             _log,
             _spendLedger,

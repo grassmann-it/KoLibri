@@ -120,13 +120,24 @@ async Task RunAsync()
                 if (set("mall-clover")) { await SeedCloverResults(window); await Pump(500); Shot(window, P("mall-clover")); }
                 if (set("mall-queued-buys")) { await SeedQueuedBuys(window); await Pump(900); Shot(window, P("mall-queued-buys")); }
             }
-            if (set("daily") || set("daily-stale"))
+            if (set("daily") || set("daily-stale") || set("daily-invalid-cargo"))
             {
                 await Section(window, "NavDaily");
                 if (set("daily")) { SeedDaily(window, stale: false); await Pump(400); Shot(window, P("daily")); }
                 SeedDaily(window, stale: true); await Pump(400); Shot(window, P("daily-stale"));
                 SeedDaily(window, stale: false);
-                CheckDailyOptions(window, settings);
+                await CheckDailyOptions(window, settings);
+                if (set("daily-invalid-cargo"))
+                {
+                    window.FindControl<TextBox>("DailyCargoPockets")!.Text = "abc";
+                    await Pump(400);
+                    var error = window.FindControl<TextBlock>("DailyItemError")!;
+                    if (!error.IsVisible || settings.Load().DailyCargoPockets != "621,484")
+                        throw new InvalidOperationException("Invalid Cargo pockets must show an error and keep the last saved list.");
+                    error.FindAncestorOfType<ScrollViewer>()?.ScrollToEnd();
+                    await Pump(300);
+                    Shot(window, P("daily-invalid-cargo"));
+                }
             }
             if (set("chat-mail")) { await Section(window, "NavCommunication"); Shot(window, P("chat-mail")); }
             if (set("browser") || set("browser-opening") || set("browser-error") || set("browser-system"))
@@ -194,7 +205,7 @@ async Task RunAsync()
     finally { try { tmp.Delete(true); } catch { } }
 }
 
-static void CheckDailyOptions(MainWindow window, DesktopSettingsStore settings)
+static async Task CheckDailyOptions(MainWindow window, DesktopSettingsStore settings)
 {
     var mode = window.FindControl<ComboBox>("DailyCargoMode")!;
     var pockets = window.FindControl<TextBox>("DailyCargoPockets")!;
@@ -203,6 +214,7 @@ static void CheckDailyOptions(MainWindow window, DesktopSettingsStore settings)
     mode.SelectedIndex = 1;
     pockets.Text = "621,484";
     chess.IsChecked = true;
+    await Pump(300);
     var saved = settings.Load();
     if (!pockets.IsEnabled || saved.DailyCargoMode != "list" || saved.DailyCargoPockets != "621,484" || !saved.DailyPlayChess)
         throw new InvalidOperationException("Daily options did not apply without running the routine.");

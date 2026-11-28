@@ -266,8 +266,12 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         UpdatePageState(_activeSection);
         SizeChanged += WindowSizeChanged;
         UpdateResponsiveLayout(Bounds.Width > 0 ? Bounds.Width : Width);
+        var sessionTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        sessionTimer.Tick += (_, _) => CheckAdventureLoginExpiry();
         Opened += async (_, _) =>
         {
+            _accounts.SessionChanged += AccountSessionChanged;
+            sessionTimer.Start();
             await ChooseSingleConfiguredRoleAsync();
             await StartupLoginAsync();
             await OpenSectionAsync(_activeSection);
@@ -275,6 +279,9 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         };
         Closed += (_, _) =>
         {
+            sessionTimer.Stop();
+            _accounts.SessionChanged -= AccountSessionChanged;
+            _sidebarVersion++;
             _navigationVersion++;
             _refreshCancellation?.Cancel();
             _encounterBrowser?.Dispose();
@@ -766,6 +773,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             }
             passwordBox.Text = string.Empty;
             ResetAccountViews();
+            _ = RefreshSidebarAsync();
             status.Text = "Connected";
             status.Foreground = ThemeBrush("SuccessBrush", Brushes.LightGreen);
             SetStatus($"{role} is logged in at KoL. Read-only data can be loaded now.");
@@ -847,6 +855,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     /// </summary>
     private void ResetAccountViews()
     {
+        InvalidateAdventureLogin();
         _encounterBrowser?.SelectAccount(_selectedRole);
         _locationPicker?.ClearAccess();
         _chatCursor = 0;
