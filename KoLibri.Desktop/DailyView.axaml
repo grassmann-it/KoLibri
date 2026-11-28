@@ -15,7 +15,7 @@
     <Border x:Name="DailyStepCard" Classes="card" Padding="0" IsVisible="False">
       <Grid RowDefinitions="Auto,Auto,*">
         <TextBlock Grid.Row="0" Text="Today's steps" Classes="h2" Margin="14,12,14,2" />
-        <TextBlock Grid.Row="1" Text="Rechtsklick auf einen Schritt öffnet die Aktionen. Vor dem Senden wird eine Bestätigung angezeigt."
+        <TextBlock Grid.Row="1" Text="Right-click a step for actions. You'll be asked to confirm before anything is sent."
                    Classes="muted" FontSize="12" Margin="14,0,14,8" TextWrapping="Wrap" />
         <ListBox x:Name="DailyStepList" Grid.Row="2" AutomationProperties.Name="Daily steps">
           <ListBox.ItemTemplate>
@@ -62,7 +62,7 @@
         <ListBox x:Name="DailyRows"
                  Grid.Row="1"
                  SelectionChanged="DailySelectionChanged"
-                 AutomationProperties.Name="Farm plan">
+                 AutomationProperties.Name="Daily briefing">
           <ListBox.ItemTemplate>
             <DataTemplate x:DataType="local:DailyBriefingRow">
               <Grid ColumnDefinitions="140,2*,3*,110" ColumnSpacing="10" Margin="0,3">
@@ -98,19 +98,19 @@
         <WrapPanel>
           <TextBlock Text="Cargo Cultist Shorts pocket" VerticalAlignment="Center" Margin="0,0,8,0" />
           <ComboBox x:Name="DailyCargoMode" SelectionChanged="DailyItemControlsChanged" Width="130" SelectedIndex="0" AutomationProperties.Name="Cargo pocket mode">
-            <ComboBoxItem Content="Nach Wert" Tag="auto" />
-            <ComboBoxItem Content="Liste" Tag="list" />
-            <ComboBoxItem Content="aus" Tag="off" />
+            <ComboBoxItem Content="By value" Tag="auto" />
+            <ComboBoxItem Content="List" Tag="list" />
+            <ComboBoxItem Content="Off" Tag="off" />
           </ComboBox>
-          <TextBox x:Name="DailyCargoPockets" TextChanged="DailyItemControlsChanged" IsEnabled="False" Width="160" Watermark="Liste: 621,484,54" Margin="8,0,0,0"
+          <TextBox x:Name="DailyCargoPockets" TextChanged="DailyItemControlsChanged" IsEnabled="False" Width="160" Watermark="e.g. 621,484,54" Margin="8,0,0,0"
                    AutomationProperties.Name="Cargo Cultist Shorts pockets"
-                   AutomationProperties.HelpText="Taschennummern sind im Modus „Liste“ verfügbar."
-                   ToolTip.ShowOnDisabled="True" ToolTip.Tip="Taschennummern sind im Modus „Liste“ verfügbar." />
+                   AutomationProperties.HelpText="Select List to enter pocket numbers."
+                   ToolTip.ShowOnDisabled="True" ToolTip.Tip="Select List to enter pocket numbers." />
           <CheckBox x:Name="DailyPlayChess" IsCheckedChanged="DailyItemControlsChanged" Content="Play the fancy chess set (a lost game costs 10 adventures)"
                     IsChecked="False" Margin="16,0,8,0" />
         </WrapPanel>
         <TextBlock x:Name="DailyCargoHint" Classes="muted" FontSize="12" TextWrapping="Wrap"
-                   Text="Nach Wert wählt die wertvollste volle Tasche ohne Kampf. Liste wählt die erste volle Tasche aus der Liste. Jede Tasche ist einmal pro Aufstieg verfügbar." />
+                   Text="By value picks the most valuable full pocket without a fight. List picks the first full pocket in your list. Each pocket can be emptied once per ascension." />
         <TextBlock x:Name="DailyItemError" Classes="error" FontSize="12" TextWrapping="Wrap" IsVisible="False" />
         <TextBlock x:Name="DailyStatusText"
                    Text="Nothing executed yet."

@@ -381,7 +381,7 @@ public sealed class MafiaDataLoader
         {
             Id = id,
             Name = name,
-            Type = GetString(row, "parent") ?? string.Empty,
+            ParentZoneId = GetString(row, "parent") ?? string.Empty,
             AccessItem = GetString(row, "accessItem") ?? string.Empty
         };
     }

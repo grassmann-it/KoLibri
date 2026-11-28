@@ -38,7 +38,7 @@ public partial class AdventuresView : UserControl
                 var target = new LocationMenuTarget(row.LocationId, row.DisplayName, row.Zone,
                     job?.Turns ?? AdventureJob.DefaultTurns, job?.ItemId);
                 return new LocationContextMenu(host, (location, turns) => AdventureHere?.Invoke(location, turns))
-                    .Build(target, entry.IsFavorite, () => Picker?.ToggleFavorite(row.LocationId));
+                    .Build(target, entry.IsFavorite, () => Picker?.ToggleFavorite(row.LocationId), canRunBatch: job is not null);
             }, preferSelection: true);
     }
 
@@ -62,6 +62,7 @@ public partial class AdventuresView : UserControl
         if (list is null || search is null) return;
         Picker = picker;
         list.ItemsSource = picker.Entries;
+        if (this.FindControl<Grid>("LocationPickerOptions") is { } options) options.DataContext = picker;
         var syncing = false;
 
         void ShowSelection()
@@ -85,6 +86,8 @@ public partial class AdventuresView : UserControl
         {
             if (e.PropertyName is nameof(LocationPickerViewModel.Selected) or nameof(LocationPickerViewModel.EmptyMessage))
                 ShowSelection();
+            if (e.PropertyName == nameof(LocationPickerViewModel.SearchText) && search.Text != picker.SearchText)
+                search.Text = picker.SearchText;
         };
         picker.LocationChosen += (_, row) => LocationChosen?.Invoke(row);
         search.Text = picker.SearchText;

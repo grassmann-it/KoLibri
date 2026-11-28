@@ -308,8 +308,9 @@ public static class DesktopDailyItems
         var mode = settings.DailyCargoMode switch { "off" => CargoPocketMode.Off, "list" => CargoPocketMode.List, _ => CargoPocketMode.Auto };
         return new DailyRunOptions
         {
+            EnglishText = true,
             HermitCloversWanted = hermitClovers,
-            // "Nach Wert" ignores a saved list; "Liste" uses it (empty = nothing picked).
+            // "By value" ignores a saved list; "List" uses it (empty = nothing picked).
             CargoPockets = mode == CargoPocketMode.List ? pockets : Array.Empty<int>(),
             CargoMode = mode,
             PlayChess = settings.DailyPlayChess,

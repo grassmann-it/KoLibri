@@ -11,7 +11,14 @@ public sealed record EncounterBrowserLocationRow(
     int TurnCost,
     int EncounterCount,
     int MonsterCount,
-    string? Description = null);
+    string? Description = null)
+{
+    public string? ParentZoneId { get; init; }
+    public string? RootZone { get; init; }
+    public int RootZoneOrder { get; init; } = int.MaxValue;
+    public bool IsArchived { get; init; }
+    public string? AccessItem { get; init; }
+}
 
 /// <summary>One row in the monster list of the selected location.</summary>
 public sealed record EncounterBrowserMonsterRow(
@@ -209,20 +216,41 @@ public sealed class EncounterBrowserViewModel : DesktopViewModel
 
     private static IEnumerable<EncounterBrowserLocationRow> BuildLocations(KoLmafiaCatalog catalog)
     {
-        var byZone = catalog.Zones.ToDictionary(z => z.Id, z => z.Name, StringComparer.OrdinalIgnoreCase);
+        var byZone = catalog.Zones.Select((zone, order) => (Zone: zone, Order: order))
+            .ToDictionary(z => z.Zone.Id, StringComparer.OrdinalIgnoreCase);
+        var areas = catalog.Zones.ToDictionary(zone => zone.Id, zone =>
+        {
+            var root = byZone[zone.Id];
+            var accessItem = zone.AccessItem;
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { zone.Id };
+            while (byZone.TryGetValue(root.Zone.ParentZoneId, out var parent) && visited.Add(parent.Zone.Id))
+            {
+                root = parent;
+                if (string.IsNullOrWhiteSpace(accessItem)) accessItem = parent.Zone.AccessItem;
+            }
+            return (Zone: zone, Root: root.Zone, root.Order, AccessItem: accessItem);
+        }, StringComparer.OrdinalIgnoreCase);
+
         foreach (var adventure in catalog.Adventures)
         {
-            var zoneName = byZone.TryGetValue(adventure.Zone, out var name) ? name : adventure.Zone;
+            areas.TryGetValue(adventure.Zone, out var area);
             var encounterCount = adventure.MonsterNames.Count;
             yield return new EncounterBrowserLocationRow(
                 adventure.Id,
                 adventure.Name,
-                zoneName,
+                area.Zone?.Name ?? adventure.Zone,
                 adventure.Snarfblat,
                 adventure.TurnCost,
                 encounterCount,
                 encounterCount,
-                Description: adventure.Desc);
+                Description: adventure.Desc)
+            {
+                ParentZoneId = area.Zone?.ParentZoneId,
+                RootZone = area.Root?.Name,
+                RootZoneOrder = area.Root is null ? int.MaxValue : area.Order,
+                IsArchived = string.Equals(area.Root?.Id, "Removed", StringComparison.OrdinalIgnoreCase),
+                AccessItem = area.AccessItem
+            };
         }
     }
 

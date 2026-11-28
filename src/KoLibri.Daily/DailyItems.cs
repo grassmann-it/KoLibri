@@ -105,49 +105,66 @@ public static class DailyItems
         ArgumentNullException.ThrowIfNull(live);
         options ??= new DailyRunOptions();
         var notes = new List<DailyItemNote>();
-        void Add(string step, string text) => notes.Add(new DailyItemNote(step, text));
-        void AddExclusion(string step) => Add(step, options.Skip.Contains(step)
-            ? $"übersprungen (--skip {step})" : "nicht ausgewählt (--only)");
+        var english = options.EnglishText;
+        void Add(string step, string german, string englishText) => notes.Add(new DailyItemNote(step, english ? englishText : german));
+        void AddExclusion(string step)
+        {
+            if (options.Skip.Contains(step)) Add(step, $"übersprungen (--skip {step})", "Skipped in settings.");
+            else Add(step, "nicht ausgewählt (--only)", "Not selected.");
+        }
 
         if (live.HasToaster)
         {
             if (options.IsExcluded(StepNames.Toaster)) AddExclusion(StepNames.Toaster);
-            else if (live.ToasterDoneToday) Add(StepNames.Toaster, "heute schon getoastet");
-            else Add(StepNames.Toaster, "cheap toaster benutzen: 1x am Tag, gibt toast, kostet nichts");
+            else if (live.ToasterDoneToday) Add(StepNames.Toaster, "heute schon getoastet", "Already used today.");
+            else Add(StepNames.Toaster, "cheap toaster benutzen: 1x am Tag, gibt toast, kostet nichts", "One free toast per day.");
         }
         if (live.HasVipKey)
         {
             var done = live.KlawPullsDoneToday.Count;
             if (options.IsExcluded(StepNames.Vip)) AddExclusion(StepNames.Vip);
-            else if (done >= VipKlawDailyPulls) Add(StepNames.Vip, "Deluxe Mr. Klaw: heute schon 3x gezogen");
+            else if (done >= VipKlawDailyPulls) Add(StepNames.Vip, "Deluxe Mr. Klaw: heute schon 3x gezogen", "All three pulls used today.");
             else Add(StepNames.Vip, $"Deluxe Mr. Klaw im VIP-Raum: noch {VipKlawDailyPulls - done} von {VipKlawDailyPulls} Zügen, kostenlos. "
-                + "Hot Tub, Pool, Wahrsagerin und Fotoautomat bleiben manuell.");
+                + "Hot Tub, Pool, Wahrsagerin und Fotoautomat bleiben manuell.",
+                $"{VipKlawDailyPulls - done} of {VipKlawDailyPulls} free pulls left. The hot tub, pool table, fortune teller and photo booth are manual.");
         }
         if (live.HasCargoShorts)
         {
             var configured = options.CargoPockets ?? Array.Empty<int>();
             var refused = configured.Where(CargoPockets.StartsFight).ToArray();
             if (options.IsExcluded(StepNames.Cargo)) AddExclusion(StepNames.Cargo);
-            else if (live.CargoPocketDoneToday) Add(StepNames.Cargo, "heute schon eine Tasche geleert");
+            else if (live.CargoPocketDoneToday) Add(StepNames.Cargo, "heute schon eine Tasche geleert", "A pocket was already emptied today.");
             else if (CargoModeOf(options) == CargoPocketMode.Off)
-                Add(StepNames.Cargo, "aus (--cargo-pocket none): es wird keine Tasche gewählt");
+                Add(StepNames.Cargo, "aus (--cargo-pocket none): es wird keine Tasche gewählt", "Picking pockets is off.");
             else if (CargoModeOf(options) == CargoPocketMode.Auto)
                 Add(StepNames.Cargo, "nach Wert (--cargo-pocket auto): die wertvollste volle Tasche ohne Kampf und ohne Zug "
-                    + "(Items: Stück × Marktpreis, Meat: Betrag; Effekt-/Werte-Taschen zählen 0; bei Gleichstand gewinnt Meat). Jede Tasche geht nur einmal pro Aszension.");
-            else Add(StepNames.Cargo, "Tasche in dieser Reihenfolge (erste noch volle): "
-                + string.Join(", ", CargoPockets.Usable(configured).Select(CargoPockets.Describe)));
+                    + "(Items: Stück × Marktpreis, Meat: Betrag; Effekt-/Werte-Taschen zählen 0; bei Gleichstand gewinnt Meat). Jede Tasche geht nur einmal pro Aszension.",
+                    "Pick the most valuable full pocket without a fight or turn cost. Items use their market price, effects and stats count as zero, "
+                    + "and Meat wins ties. Each pocket can be emptied once per ascension.");
+            else
+            {
+                var pockets = string.Join(", ", CargoPockets.Usable(configured).Select(pocket => CargoPockets.Describe(pocket, english)));
+                Add(StepNames.Cargo, "Tasche in dieser Reihenfolge (erste noch volle): " + pockets,
+                    "Pick the first full pocket in this list: " + pockets);
+            }
             if (refused.Length > 0)
-                Add(StepNames.Cargo, "nicht gewählt, weil sie einen Kampf startet: " + string.Join(", ", refused.Select(CargoPockets.Describe)));
+            {
+                var fights = string.Join(", ", refused.Select(pocket => CargoPockets.Describe(pocket, english)));
+                Add(StepNames.Cargo, "nicht gewählt, weil sie einen Kampf startet: " + fights, "Fight pockets are skipped: " + fights);
+            }
         }
         if (live.HasFancyChessSet)
         {
             if (options.IsExcluded(StepNames.Chess)) AddExclusion(StepNames.Chess);
-            else if (live.FancyChessDoneToday) Add(StepNames.Chess, "heute schon gespielt");
+            else if (live.FancyChessDoneToday) Add(StepNames.Chess, "heute schon gespielt", "Already played today.");
             else if (!options.PlayChess)
-                Add(StepNames.Chess, "nur auf Wunsch (--chess): Sieg gibt Yeg's Glory (100 Züge), eine Niederlage kostet 10 Abenteuer; kein Kampf");
+                Add(StepNames.Chess, "nur auf Wunsch (--chess): Sieg gibt Yeg's Glory (100 Züge), eine Niederlage kostet 10 Abenteuer; kein Kampf",
+                    "Optional. A win grants Yeg's Glory for 100 turns. A loss costs 10 adventures. There is no fight.");
             else if (live.Adventures < ChessAdventuresNeeded)
-                Add(StepNames.Chess, $"braucht mindestens {ChessAdventuresNeeded} Abenteuer (hat {live.Adventures})");
-            else Add(StepNames.Chess, "fancy chess set: eine Partie (Niederlage kostet 10 Abenteuer)");
+                Add(StepNames.Chess, $"braucht mindestens {ChessAdventuresNeeded} Abenteuer (hat {live.Adventures})",
+                    $"Requires at least {ChessAdventuresNeeded} adventures. You have {live.Adventures}.");
+            else Add(StepNames.Chess, "fancy chess set: eine Partie (Niederlage kostet 10 Abenteuer)",
+                "Play one game. A loss costs 10 adventures.");
         }
         return notes;
     }
@@ -157,12 +174,12 @@ public static class DailyItems
         DailyRunOptions? options = null)
         => step.Id switch
         {
-            StepIds.Toaster => await UseToasterAsync(session, ct).ConfigureAwait(false),
-            StepIds.VipKlaw => await PullKlawAsync(session, int.TryParse(step.Option, out var pull) ? pull : 1, ct).ConfigureAwait(false),
+            StepIds.Toaster => await UseToasterAsync(session, ct, options?.EnglishText == true).ConfigureAwait(false),
+            StepIds.VipKlaw => await PullKlawAsync(session, int.TryParse(step.Option, out var pull) ? pull : 1, ct, options?.EnglishText == true).ConfigureAwait(false),
             StepIds.CargoPocket => string.Equals(step.Option, CargoAuto, StringComparison.OrdinalIgnoreCase)
                 ? await PickPocketAsync(session, null, ct, options).ConfigureAwait(false)
-                : await PickPocketAsync(session, CargoPockets.Parse(step.Option), ct).ConfigureAwait(false),
-            StepIds.FancyChess => await PlayChessAsync(session, ct).ConfigureAwait(false),
+                : await PickPocketAsync(session, CargoPockets.Parse(step.Option), ct, options).ConfigureAwait(false),
+            StepIds.FancyChess => await PlayChessAsync(session, ct, options?.EnglishText == true).ConfigureAwait(false),
             _ => DailyItemOutcome.Fail($"{step.Id}: unknown step")
         };
 
@@ -193,7 +210,7 @@ public static class DailyItems
     }
 
     /// <summary>KoLmafia UseItemRequest: "You push the lever and are rewarded with toast" (_toastSummoned).</summary>
-    internal static async Task<DailyItemOutcome> UseToasterAsync(KolibriSession session, CancellationToken ct)
+    internal static async Task<DailyItemOutcome> UseToasterAsync(KolibriSession session, CancellationToken ct, bool english = false)
     {
         var answer = await GetAsync(session, await UseUrlAsync(session, Ids.Toaster, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
         var body = answer.Body;
@@ -202,11 +219,11 @@ public static class DailyItems
             session.Daily.MarkDone(Markers.Toaster);
             return DailyItemOutcome.Done("toaster: toast erhalten") with { Gains = DailyGains.Parse(body) };
         }
-        return DailyItemOutcome.Fail($"toaster (unklar: KoL's answer shows no toast; no daily marker set) {Short(body)}");
+        return DailyItemOutcome.Fail($"toaster ({(english ? "unclear" : "unklar")}: KoL's answer shows no toast; no daily marker set) {Short(body)}");
     }
 
     /// <summary>KoLmafia ClanLoungeRequest KLAW: "claw slowly descends" counts a pull; "look greedy" means all three are used.</summary>
-    internal static async Task<DailyItemOutcome> PullKlawAsync(KolibriSession session, int pull, CancellationToken ct)
+    internal static async Task<DailyItemOutcome> PullKlawAsync(KolibriSession session, int pull, CancellationToken ct, bool english = false)
     {
         var form = new Dictionary<string, string>(StringComparer.Ordinal) { ["action"] = "klaw" };
         var answer = await PostAsync(session, "clan_viplounge.php", form, ct).ConfigureAwait(false);
@@ -224,14 +241,14 @@ public static class DailyItems
             for (var p = 1; p <= VipKlawDailyPulls; p++) session.Daily.MarkDone(Markers.VipKlaw(p));
             return DailyItemOutcome.AlreadyDone("vip-klaw: KoL says the three pulls are used up today");
         }
-        return DailyItemOutcome.Fail($"vip-klaw:{pull} (unklar: KoL's answer shows no Klaw pull; no daily marker set) {Short(body)}");
+        return DailyItemOutcome.Fail($"vip-klaw:{pull} ({(english ? "unclear" : "unklar")}: KoL's answer shows no Klaw pull; no daily marker set) {Short(body)}");
     }
 
     /// <summary>
     /// KoLmafia UseItemRequest FANCY_CHESS_SET: "You sit down at the chessboard" (played) or "Your poor heart can't handle"
     /// (already played today) set _fancyChessSetUsed; "You don't have time for a game of chess" means fewer than 10 adventures.
     /// </summary>
-    internal static async Task<DailyItemOutcome> PlayChessAsync(KolibriSession session, CancellationToken ct)
+    internal static async Task<DailyItemOutcome> PlayChessAsync(KolibriSession session, CancellationToken ct, bool english = false)
     {
         var answer = await GetAsync(session, await UseUrlAsync(session, Ids.FancyChessSet, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
         var body = answer.Body;
@@ -249,7 +266,7 @@ public static class DailyItems
         }
         if (Has(body, "You don't have time for a game of chess"))
             return DailyItemOutcome.Fail($"fancy-chess: needs at least {ChessAdventuresNeeded} adventures");
-        return DailyItemOutcome.Fail($"fancy-chess (unklar: KoL's answer shows no game; no daily marker set) {Short(body)}");
+        return DailyItemOutcome.Fail($"fancy-chess ({(english ? "unclear" : "unklar")}: KoL's answer shows no game; no daily marker set) {Short(body)}");
     }
 
     /// <summary>
@@ -261,6 +278,8 @@ public static class DailyItems
         DailyRunOptions? options = null)
     {
         var stateDirectory = options?.StateDirectory;
+        var english = options?.EnglishText == true;
+        var unclear = english ? "unclear" : "unklar";
         var auto = wanted is null;
         var usable = CargoPockets.Usable(wanted);
         if (!auto && usable.Count == 0) return DailyItemOutcome.Fail("cargo-pocket: no pocket configured (fight pockets are never picked)");
@@ -272,7 +291,7 @@ public static class DailyItems
         }
         var available = CargoPockets.AvailablePockets(html);
         if (available is null)
-            return DailyItemOutcome.Fail($"cargo-pocket (unklar: the pocket page did not open; nothing picked) {Short(html)}");
+            return DailyItemOutcome.Fail($"cargo-pocket ({unclear}: the pocket page did not open; nothing picked) {Short(html)}");
         var stateFile = StateFile(stateDirectory, PocketStateFile);
         if (stateFile is not null) CargoPocketState.Save(stateFile, session.Account.Id.Value, session.Daily.GameDay, available);
         int pocket;
@@ -299,7 +318,7 @@ public static class DailyItems
             {
                 await LeavePocketsAsync(session, ct).ConfigureAwait(false);
                 return DailyItemOutcome.Fail("cargo-pocket: all configured pockets are already emptied this ascension ("
-                    + string.Join(",", usable) + "); configure more (--cargo-pocket)");
+                    + string.Join(",", usable) + (english ? "). Add more pockets to the list." : "); configure more (--cargo-pocket)"));
             }
         }
 
@@ -336,7 +355,7 @@ public static class DailyItems
                 CargoPocketState.Save(stateFile, session.Account.Id.Value, session.Daily.GameDay, available.Where(p => p != pocket).ToHashSet());
         }
         else
-            outcome = DailyItemOutcome.Fail($"cargo-pocket {pocket} (unklar: KoL's answer shows no result; no daily marker set) {Short(body)}");
+            outcome = DailyItemOutcome.Fail($"cargo-pocket {pocket} ({unclear}: KoL's answer shows no result; no daily marker set) {Short(body)}");
 
         if (CargoPockets.StillInChoice(body)) await LeavePocketsAsync(session, ct).ConfigureAwait(false);
         return outcome;
@@ -397,9 +416,10 @@ public static class DailyItems
         // Usable: read today or yesterday (the list is saved after each pick, so yesterday's list is today's state). Older
         // lists, lists without a day (before 0.5.x) and an unknown ascension change count as unknown.
         var fresh = saved is { } s && s.Day >= today.AddDays(-CargoPocketState.MaxAgeDays) ? s : null;
-        var source = fresh is null ? CargoPocketState.UnknownSource : $"cache {fresh.Day:yyyy-MM-dd}";
+        var source = fresh is null ? null : $"cache {fresh.Day:yyyy-MM-dd}";
         return CargoPocketValue.RankAsync(fresh?.Pockets,
-            PriceBook(session, dir, priceLookups ?? options?.CargoPriceLookups ?? CargoPocketValue.DefaultPriceLookups), cancellationToken, source);
+            PriceBook(session, dir, priceLookups ?? options?.CargoPriceLookups ?? CargoPocketValue.DefaultPriceLookups),
+            cancellationToken, source, options?.EnglishText == true);
     }
 
     private static bool Has(string? body, string text) => body?.Contains(text, StringComparison.OrdinalIgnoreCase) == true;
@@ -413,7 +433,7 @@ public static class DailyItems
     }
 }
 
-/// <summary>One preview note of an item step (step name, German text).</summary>
+/// <summary>One preview note of an item step.</summary>
 public sealed record DailyItemNote(string Step, string Text);
 
 internal sealed record DailyItemOutcome(bool Confirmed, bool Already, string Message)
@@ -467,11 +487,16 @@ public static class CargoPockets
 
     /// <summary>"621 (917 Meat)", "565 (Kampf: mountain man)" or "123 (siehe Wiki)".</summary>
     public static string Describe(int pocket)
+        => Describe(pocket, english: false);
+
+    internal static string Describe(int pocket, bool english)
     {
         var p = pocket.ToString(CultureInfo.InvariantCulture);
-        if (FightPockets.TryGetValue(pocket, out var monster)) return $"{p} (Kampf: {monster})";
+        if (FightPockets.TryGetValue(pocket, out var monster))
+            return english ? $"{p} (Fight: {monster})" : $"{p} (Kampf: {monster})";
         if (Known.TryGetValue(pocket, out var spoiler)) return $"{p} ({spoiler})";
-        return CargoPocketValue.Pocket(pocket) is { } data ? $"{p} ({data.Content})" : $"{p} (Inhalt siehe Wiki)";
+        if (CargoPocketValue.Pocket(pocket) is { } data) return $"{p} ({data.Content})";
+        return english ? $"{p} (see wiki for contents)" : $"{p} (Inhalt siehe Wiki)";
     }
 
     public static string SuggestionText(int count = 6)

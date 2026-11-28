@@ -72,15 +72,32 @@ async Task RunAsync()
 
             SeedFixtures(window);
             if (set("settings-signin")) Shot(window, P("settings-signin"));
-            if (set("adventures") || set("adventures-choice") || set("picker-empty") || set("picker-skel") || set("picker-favorites"))
+            var pickerScenarios = new[] { "picker-empty", "picker-skel", "picker-christmas", "picker-show-all", "picker-access", "picker-favorites" };
+            if (set("adventures") || set("adventures-choice") || pickerScenarios.Any(set))
                 await Section(window, "NavAdventure");
             Shot(window, P("adventures"));
-            if ((set("picker-empty") || set("picker-skel") || set("picker-favorites")) && Priv<LocationPickerViewModel?>(window, "_locationPicker") is { } picker)
+            if (pickerScenarios.Any(set))
             {
-                // Location picker: closed zones, the search "skel", then favorites and recently used on top.
+                var picker = Priv<LocationPickerViewModel?>(window, "_locationPicker")
+                    ?? throw new InvalidOperationException("The location picker did not load.");
                 var search = window.FindControl<TextBox>("EncounterFilterBox")!;
+                var showAll = window.FindControl<CheckBox>("LocationPickerShowAll")!;
+                var list = window.FindControl<ListBox>("EncounterLocationsGrid")!;
                 Shot(window, P("picker-empty"));
                 search.Text = "skel"; await Pump(400); Shot(window, P("picker-skel"));
+                search.Text = "Christmas";
+                await Pump(400);
+                list.ScrollIntoView(picker.Entries.Last(entry => entry.IsHeader));
+                await Pump(400); Shot(window, P("picker-christmas"));
+                search.Text = "";
+                showAll.IsChecked = true;
+                await Pump(400);
+                if (!picker.ShowAllLocations || picker.Entries.Last().Section != LocationPickerViewModel.ArchiveSection)
+                    throw new InvalidOperationException("Show all did not reveal the archive.");
+                picker.Move(-1);
+                await Pump(400); Shot(window, P("picker-show-all"));
+                showAll.IsChecked = false;
+                search.Text = "speakeasy"; await Pump(400); Shot(window, P("picker-access"));
                 search.Text = "";
                 foreach (var id in new[] { "adventure=439:The Skeleton Store", "adventure=264:The Defiled Nook" })
                     picker.ToggleFavorite(id);
@@ -88,6 +105,8 @@ async Task RunAsync()
                     picker.MarkUsed(id);
                 picker.Select("adventure=439:The Skeleton Store");
                 picker.SetAccess(264, false, "The Cyrpt is not open yet.");
+                await Pump(400);
+                list.ScrollIntoView(0);
                 await Pump(400); Shot(window, P("picker-favorites"));
             }
             if (w == 1280 && !dark && set("adventures-choice"))
@@ -375,12 +394,12 @@ static void SeedDaily(MainWindow w, bool stale)
     if (!stale)
         foreach (var (surface, action, detail, state) in new[]
         {
-            ("Toaster", "Use the cheap toaster", "cheap toaster benutzen: 1x am Tag, gibt toast, kostet nichts", "open"),
-            ("VIP Lounge", "Deluxe Mr. Klaw (3x)", "Deluxe Mr. Klaw im VIP-Raum: noch 3 von 3 Zügen, kostenlos.", "open"),
-            ("Cargo Shorts", "Empty one pocket", "Tasche in dieser Reihenfolge (erste noch volle): 621 (917 Meat), 484 (872 Meat)", "open"),
-            ("Cargo #1", "Tasche 4: onyx knight", "1 × 25,000 = 25,000 Meat (Pricegun)", "chosen"),
-            ("Cargo #2", "Tasche 621: 917 Meat", "917 Stück = 917 Meat (Meat (fest))", "candidate"),
-            ("Chess set", "Play one game (opt-in)", "nur auf Wunsch (--chess): eine Niederlage kostet 10 Abenteuer; kein Kampf", "skipped"),
+            ("Toaster", "Use the cheap toaster", "One free toast per day.", "open"),
+            ("VIP Lounge", "Deluxe Mr. Klaw (3x)", "3 of 3 free pulls left.", "open"),
+            ("Cargo Shorts", "Empty one pocket", "Pick the first full pocket in this list: 621 (917 Meat), 484 (872 Meat)", "open"),
+            ("Cargo #1", "Pocket 4: onyx knight", "1 × 25,000 = 25,000 Meat (Pricegun)", "chosen"),
+            ("Cargo #2", "Pocket 621: 917 Meat", "917 × 1 = 917 Meat (fixed Meat)", "candidate"),
+            ("Chess set", "Play one game (opt-in)", "Optional. A loss costs 10 adventures.", "skipped"),
         }) daily.Rows.Add(new DailyBriefingRow { Surface = surface, Description = action, Detail = detail, State = state });
     typeof(DailyBriefingViewModel).GetProperty(nameof(DailyBriefingViewModel.SessionStale))!.SetValue(daily, stale);
 }

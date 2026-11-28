@@ -47,6 +47,7 @@ public sealed record DailyRunOptions
     /// <summary>"campfire", "hermit", "internet-shop", "toaster", "vip", "cargo", "chess".</summary>
     public IReadOnlySet<string> Skip { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     internal IReadOnlySet<string> Only { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    internal bool EnglishText { get; init; }
 
     internal bool IsExcludedByOnly(string step) => Only.Count > 0 && !Only.Contains(step);
     internal bool IsExcluded(string step) => Skip.Contains(step) || IsExcludedByOnly(step);
@@ -314,7 +315,9 @@ public static class DailyRun
         var choiceSteps = steps.Where(s => s.Kind == "choice").ToArray();
         var itemSteps = steps.Where(s => s.Kind == "daily").ToArray();
         if (choiceSteps.Length == 0 && itemSteps.Length == 0) return new DailyRunResult(false, 0, 0, Array.Empty<string>());
-        var pulls = new FreePulls(session);
+        var english = options?.EnglishText == true;
+        var unclear = english ? "unclear" : "unklar";
+        var pulls = new FreePulls(session, english);
         var failed = new List<string>();
         var reports = new List<DailyStepReport>();
         var executed = 0;
@@ -329,13 +332,13 @@ public static class DailyRun
                 reports.Add(new DailyStepReport(step.Id, step.Option,
                     meme.Accepted ? "done" : meme.Already ? "already" : "failed", meme.Message, Array.Empty<string>()));
                 if (meme.Accepted) executed++;
-                else if (meme.Unclear) failed.Add($"{step.Id}:{step.Option} (unklar: {meme.Message})");
+                else if (meme.Unclear) failed.Add($"{step.Id}:{step.Option} ({unclear}: {meme.Message})");
                 else if (!meme.Already) failed.Add($"{step.Id}:{step.Option} ({meme.Message})");
                 continue;
             }
             if (step.Id is not ("choice-clover" or "choice-campfire" or "choice-day-shortner"))
             {
-                failed.Add($"{step.Id}:{step.Option} (unbekannter Schritt)");
+                failed.Add($"{step.Id}:{step.Option} ({(english ? "unknown step" : "unbekannter Schritt")})");
                 continue;
             }
             try
@@ -343,19 +346,21 @@ public static class DailyRun
                 if (step.Id == "choice-clover")
                 {
                     var target = options?.HermitCloversWanted ?? step.HermitCloverTarget ?? HermitDailyStock;
-                    var (accepted, problem) = await ExecuteHermitTradeAsync(session, pulls, step, target, cancellationToken).ConfigureAwait(false);
+                    var (accepted, problem) = await ExecuteHermitTradeAsync(session, pulls, step, target, english, cancellationToken).ConfigureAwait(false);
                     if (accepted) executed++;
                     if (problem is not null) failed.Add($"{step.Id}:{step.Option} ({problem})");
                     continue;
                 }
                 var leaves = step.Id == "choice-day-shortner" ? DayShortenerLeafCost : 1;
                 if (step.Option is { } amount && (!int.TryParse(amount, out var parsed) || parsed != leaves))
-                    throw new InvalidOperationException($"Dieser Schritt erfordert genau {leaves} Blätter.");
+                    throw new InvalidOperationException(english ? $"This step requires exactly {leaves} leaves." : $"Dieser Schritt erfordert genau {leaves} Blätter.");
                 var result = await pulls.BurnLeavesAsync(leaves, cancellationToken).ConfigureAwait(false);
                 if (!result.IsSuccess)
                     failed.Add($"{step.Id}:{step.Option} (http-{result.StatusCode})");
                 else if (!Confirmed(step.Id, result.Body))
-                    failed.Add($"{step.Id}:{step.Option} (unklar: KoLs Antwort bestätigt den Erhalt nicht. Kein Tagesmarker gesetzt.)");
+                    failed.Add(english
+                        ? $"{step.Id}:{step.Option} (unclear: KoL did not confirm receipt. No daily marker was set.)"
+                        : $"{step.Id}:{step.Option} (unklar: KoLs Antwort bestätigt den Erhalt nicht. Kein Tagesmarker gesetzt.)");
                 else
                 {
                     executed++;
@@ -395,7 +400,7 @@ public static class DailyRun
     }
 
     private static async Task<(bool Accepted, string? Problem)> ExecuteHermitTradeAsync(
-        KolibriSession session, FreePulls pulls, DailyStep step, int target, CancellationToken cancellationToken)
+        KolibriSession session, FreePulls pulls, DailyStep step, int target, bool english, CancellationToken cancellationToken)
     {
         var daily = session.Daily;
         using var tradeLock = await daily.LockActionAsync(Markers.HermitClovers, cancellationToken).ConfigureAwait(false);
@@ -403,14 +408,17 @@ public static class DailyRun
         var done = ConfirmedClovers(daily);
         if (done >= Math.Clamp(target, 0, HermitDailyStock)) return (false, null);
         if (daily.IsDone(Markers.HermitCloversUnclear))
-            return (false, "unklar: Ein früherer Hermit-Tausch muss geprüft und aufgelöst werden.");
+            return (false, english ? "unclear: Check and reconcile the previous Hermit trade."
+                : "unklar: Ein früherer Hermit-Tausch muss geprüft und aufgelöst werden.");
         if (step.Option is not (null or "1"))
-            throw new InvalidOperationException("Pro Schritt ist genau ein Kleeblatt vorgesehen.");
+            throw new InvalidOperationException(english ? "Each step trades for exactly one clover."
+                : "Pro Schritt ist genau ein Kleeblatt vorgesehen.");
 
         var day = daily.GameDay;
         var result = await pulls.TradeCloverAsync(() =>
         {
-            if (daily.GameDay != day) throw new InvalidOperationException("KoL-Tageswechsel vor dem Hermit-Tausch.");
+            if (daily.GameDay != day) throw new InvalidOperationException(english ? "KoL rolled over before the Hermit trade."
+                : "KoL-Tageswechsel vor dem Hermit-Tausch.");
             daily.MarkDone(Markers.HermitCloversUnclear);
         }, cancellationToken).ConfigureAwait(false);
         if (result.IsSuccess && Confirmed(step.Id, result.Body))
@@ -423,9 +431,10 @@ public static class DailyRun
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
         {
             daily.Resolve(Markers.HermitCloversUnclear, confirmed: null);
-            return (false, "KoL verlangt eine Hermit Permit.");
+            return (false, english ? "KoL requires a Hermit Permit." : "KoL verlangt eine Hermit Permit.");
         }
-        return (false, $"unklar: KoLs Antwort (HTTP {result.StatusCode}) bestätigt den Hermit-Tausch nicht.");
+        return (false, english ? $"unclear: KoL's response (HTTP {result.StatusCode}) did not confirm the Hermit trade."
+            : $"unklar: KoLs Antwort (HTTP {result.StatusCode}) bestätigt den Hermit-Tausch nicht.");
     }
 
     internal static async Task<bool> ResolveHermitTradeAsync(KolibriSession session, bool traded, CancellationToken cancellationToken = default)
@@ -521,7 +530,7 @@ internal sealed record FreePullResult(int StatusCode, bool Accepted, string Body
 /// <summary>
 /// The daily requests of 0.4's FreePullDispatcher on the public session API.
 /// </summary>
-internal sealed class FreePulls(KolibriSession session)
+internal sealed class FreePulls(KolibriSession session, bool english = false)
 {
     private async Task<RawAnswer> GetAsync(string pathAndQuery, CancellationToken ct)
     {
@@ -561,10 +570,12 @@ internal sealed class FreePulls(KolibriSession session)
         if (!visit.IsSuccess) return visit;
         var amount = leaves.ToString(CultureInfo.InvariantCulture);
         var form = BurningLeavesPage.BurnForm(visit.Body, amount)
-            ?? throw new InvalidOperationException("KoL zeigt kein Formular zum Verbrennen von Blättern.");
+            ?? throw new InvalidOperationException(english ? "KoL did not show the form for burning leaves."
+                : "KoL zeigt kein Formular zum Verbrennen von Blättern.");
         var page = BurningLeavesPage.Parse(visit.Body);
         if (leaves > page.Leaves)
-            throw new InvalidOperationException($"Für den Brand sind {leaves} Blätter nötig. KoL zeigt {page.Leaves} an.");
+            throw new InvalidOperationException(english ? $"Burning requires {leaves} leaves. KoL shows {page.Leaves}."
+                : $"Für den Brand sind {leaves} Blätter nötig. KoL zeigt {page.Leaves} an.");
         form["leaves"] = amount;
         return await PostAsync("choice.php", form, ct).ConfigureAwait(false);
     }

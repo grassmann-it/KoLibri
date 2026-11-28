@@ -76,6 +76,12 @@ public partial class MainWindow
                 RefreshEncounterStepLog();
             };
 
+        if (this.FindControl<NumericUpDown>("EncounterBatchTurns") is { } budget)
+            budget.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == NumericUpDown.TextProperty) UpdateEncounterActions();
+            };
+
         if (this.FindControl<Button>("EncounterBatchStart") is { } runTurns)
             runTurns.Click += async (_, _) =>
             {
@@ -127,28 +133,19 @@ public partial class MainWindow
         if (_adventuresView is not null)
         {
             _adventuresView.AdventureHere = (target, turns) => _ = AdventureAtAsync(target, turns);
-            _adventuresView.CurrentJob = () => AdventureJob.TryCreate(
-                this.FindControl<NumericUpDown>("EncounterBatchTurns")?.Value,
-                this.FindControl<TextBox>("EncounterBatchItem")?.Text, 0, 0, out _);
+            _adventuresView.CurrentJob = () => ReadAdventureTurns() is { } turns
+                ? AdventureJob.TryCreate(turns, this.FindControl<TextBox>("EncounterBatchItem")?.Text, 0, 0, out _)
+                : null;
         }
     }
 
-    /// <summary>The job the form currently describes (turns, item stop, combat limits); null with a status message when invalid.</summary>
-    private AdventureJob? ReadAdventureJob()
-    {
-        var job = AdventureJob.TryCreate(
-            this.FindControl<NumericUpDown>("EncounterBatchTurns")?.Value,
-            this.FindControl<TextBox>("EncounterBatchItem")?.Text,
-            _autoCombat.MaxRounds, _autoCombat.AbortHpPercent, out var error);
-        if (job is null) UpdateEncounterStatus(error ?? "The adventure settings are not valid.");
-        if (job is null) return null;
-        if (!_autoCombat.TryBuildFarmOptions(out var farm, out var farmError))
-        {
-            UpdateEncounterStatus($"Auto-combat farm settings (Settings → Combat): {farmError}");
-            return null;
-        }
-        return job with { CombatRules = _autoCombat.BuildBatchPolicy(), Farm = farm };
-    }
+    private const string AdventureTurnsRequired = "Enter a whole number from 1 to 1,000.";
+    private const string SpecialRouteMessage = "This location cannot be started directly (special route).";
+
+    private int? ReadAdventureTurns()
+        => this.FindControl<NumericUpDown>("EncounterBatchTurns") is { } field
+            && int.TryParse(field.Text, field.ParsingNumberStyle, field.NumberFormat, out var turns)
+            && turns is >= 1 and <= 1000 ? turns : null;
 
     /// <summary>
     /// Starts one adventure (turns = 1, "Adventure here") or the form's job at a location. The
@@ -156,6 +153,11 @@ public partial class MainWindow
     /// </summary>
     private async Task StartLocationAsync(EncounterBrowserLocationRow row, int turns)
     {
+        if (row.Snarfblat <= 0)
+        {
+            UpdateEncounterStatus(SpecialRouteMessage);
+            return;
+        }
         if (AdventureLoginProblem() is { } problem)
         {
             UpdateEncounterActions();
@@ -176,8 +178,25 @@ public partial class MainWindow
             await _encounterBrowser.StartAdventureAsync(row);
             return;
         }
+        if (ReadAdventureTurns() is not { } budget)
+        {
+            UpdateEncounterStatus(AdventureTurnsRequired);
+            return;
+        }
+        var job = AdventureJob.TryCreate(budget, this.FindControl<TextBox>("EncounterBatchItem")?.Text,
+            _autoCombat.MaxRounds, _autoCombat.AbortHpPercent, out var error);
+        if (job is null)
+        {
+            UpdateEncounterStatus(error ?? "The adventure settings are not valid.");
+            return;
+        }
         await LoadCombatCatalogAsync(CancellationToken.None);
-        if (ReadAdventureJob() is not { } job) return;
+        if (!_autoCombat.TryBuildFarmOptions(out var farm, out var farmError))
+        {
+            UpdateEncounterStatus($"Auto-combat farm settings (Settings → Combat): {farmError}");
+            return;
+        }
+        job = job with { CombatRules = _autoCombat.BuildBatchPolicy(), Farm = farm };
         _locationPicker?.MarkUsed(row.LocationId);
         _encounterBrowser.ApplyApprovalToken(Guid.NewGuid().ToString("N"));
         await _encounterBrowser.RunJobAsync(row, job);
@@ -295,13 +314,22 @@ public partial class MainWindow
         var pane = _encounterBrowser;
         var session = pane?.Session;
         var idle = pane is { IsOperating: false };
-        var startProblem = AdventureLoginProblem()
+        var location = _locationPicker?.SelectedLocation;
+        var turns = ReadAdventureTurns();
+        var startProblem = location is { Snarfblat: <= 0 }
+            ? SpecialRouteMessage
+            : AdventureLoginProblem()
             ?? (pane is null ? "The adventure catalog is not loaded."
                 : !idle ? "Wait for the current adventure operation to finish."
                 : session is not { IsSessionActive: false } ? "Resolve the current adventure before starting another one."
-                : _locationPicker?.SelectedLocation is not { Snarfblat: > 0 } ? "Select an adventure location." : null);
+                : location is null ? "Select an adventure location." : null);
         var canFight = idle && session?.CanFight == true;
-        SetStartButton("EncounterBatchStart", startProblem);
+        if (this.FindControl<TextBlock>("EncounterBatchStartLabel") is { } label)
+        {
+            var run = turns switch { 1 => "Run 1 turn", { } count => $"Run {count} turns", _ => "Run turns" };
+            label.Text = location is null ? run : $"{run} at {location.DisplayName}";
+        }
+        SetStartButton("EncounterBatchStart", startProblem ?? (turns is null ? AdventureTurnsRequired : null));
         SetStartButton("EncounterStartButton", startProblem);
         SetEnabled("EncounterBatchContinue", idle && session?.CanContinue == true);
         SetEnabled("EncounterSubmitButton", idle && session?.CanSubmit == true && _encounterActionsGrid?.SelectedItem is EncounterBrowserActionRow);

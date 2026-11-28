@@ -27,7 +27,7 @@ public sealed class LocationPickerViewModelTests
         var p = Picker();
         Assert.All(p.Entries, e => Assert.True(e.IsHeader));
         Assert.Equal(new[] { "Cyrpt", "Town", "Woods" }, p.Entries.Select(e => e.Label));
-        Assert.Equal(2, p.Entries.First(e => e.Label == "Town").Count);
+        Assert.Equal(1, p.Entries.First(e => e.Label == "Town").Count);
         Assert.Null(p.Selected);
     }
 
@@ -208,7 +208,9 @@ public sealed class LocationPickerViewModelTests
     {
         var p = Picker();
         p.SearchText = "daily";
-        Assert.Equal("· special route", p.Entries[1].Detail);
+        Assert.Equal(LocationPickerViewModel.ArchiveSection, p.Entries[1].Section);
+        Assert.Contains("Special route", p.Entries[1].Detail);
+        Assert.DoesNotContain("· 0", p.Entries[1].Detail);
         Assert.Equal("The Daily Dungeon", p.Entries[1].AccessibleName);
     }
 
@@ -245,5 +247,69 @@ public sealed class LocationPickerViewModelTests
         Assert.Equal("Seaside Town", hit.Section);
         Assert.Same(hit, p.Selected); // ahead of "The Tower of Procedurally-Generated Skeletons"
         Assert.Contains(p.Entries, e => e.IsLocation && e.Location!.Snarfblat == 317);
+    }
+
+    [Fact]
+    public void DefaultHidesArchiveAndSpecialRoutesAndGroupsItemGatedLocationsUnderRoots()
+    {
+        var all = AdventureKit.Browser().Locations;
+        var archived = all.First(r => r.IsArchived);
+        var special = all.First(r => r.Snarfblat == 0 && !r.IsArchived);
+        var p = new LocationPickerViewModel(all, new[] { archived.LocationId }, new[] { special.LocationId });
+        var headers = p.Entries.ToArray();
+        Assert.DoesNotContain(headers, e => e.Section == LocationPickerViewModel.ArchiveSection);
+        Assert.Equal(new[] { "Seaside Town", "Nearby Plains" }, headers.Take(2).Select(e => e.Section));
+        Assert.DoesNotContain(headers, e => e.Section == "Speakeasy");
+        foreach (var header in headers) Assert.True(p.ToggleZone(header.Section));
+
+        Assert.All(Locations(p), r => { Assert.False(r.IsArchived); Assert.True(r.Snarfblat > 0); });
+        Assert.Equal(all.Count(r => !r.IsArchived && r.Snarfblat > 0), Locations(p).Count());
+        var bar = Assert.Single(p.Entries, e => e.Location?.Zone == "Speakeasy");
+        Assert.Equal("Seaside Town", bar.Section);
+        Assert.Contains("Speakeasy · Requires deed to Oliver's Place", bar.Detail);
+        var desert = Assert.Single(Locations(p), r => r.Snarfblat == 373);
+        Assert.Equal("Grimstone", desert.ParentZoneId);
+        Assert.Equal("grimstone mask", desert.AccessItem);
+    }
+
+    [Fact]
+    public void ChristmasSearchShowsTheMarkedArchiveLastAndPrefersRegularLocations()
+    {
+        var all = AdventureKit.Browser().Locations;
+        var christmas = Assert.Single(all, r => r.DisplayName == "Christmas Island");
+        Assert.True(christmas.IsArchived); // Holiday Islands is nested below Removed.
+        var regular = Row("fixture:road-to-christmas", "The Road to Christmas", "Town", 9999);
+        var p = new LocationPickerViewModel(all.Append(regular), new[] { christmas.LocationId });
+
+        p.SearchText = "Christmas";
+
+        Assert.Equal(LocationPickerViewModel.ArchiveSection, p.Entries.Last(e => e.IsHeader).Section);
+        var hit = Assert.Single(p.Entries, e => e.Location == christmas);
+        Assert.Equal(LocationPickerViewModel.ArchiveSection, hit.Section);
+        Assert.Contains("· Archive", hit.Detail);
+        Assert.Same(regular, p.SelectedLocation);
+
+        p.SearchText = "Christmas Island";
+        Assert.Same(christmas, p.SelectedLocation);
+    }
+
+    [Fact]
+    public void ShowAllExposesArchiveAndSpecialRoutesAndCanRestoreTheDefault()
+    {
+        var all = AdventureKit.Browser().Locations;
+        var p = new LocationPickerViewModel(all);
+        p.ShowAllLocations = true;
+        var archive = p.Entries[^1];
+        Assert.Equal(LocationPickerViewModel.ArchiveSection, archive.Section);
+        Assert.Equal(all.Count(r => r.IsArchived || r.Snarfblat == 0), archive.Count);
+        Assert.True(p.ToggleZone(archive.Section));
+        Assert.Contains(Locations(p), r => r.IsArchived);
+        Assert.Contains(Locations(p), r => r.Snarfblat == 0 && !r.IsArchived);
+
+        p.ShowAllLocations = false;
+        Assert.DoesNotContain(p.Entries, e => e.Section == archive.Section);
+        Assert.True(p.Select(all.First(r => r.IsArchived).LocationId));
+        Assert.True(p.ShowAllLocations);
+        Assert.True(p.SelectedLocation!.IsArchived);
     }
 }

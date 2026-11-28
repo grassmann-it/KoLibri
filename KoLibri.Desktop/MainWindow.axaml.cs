@@ -629,7 +629,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             _adventureKnucklebonesLabel.Text = $"— / {(int)_settings.Get("dailyKnucklebonesTarget"):N0}";
             _adventurePlanSummary.Text = $"Sign {role} in under Settings → Accounts first.";
             _adventurePlanAdvisories.Text = "No session snapshot available.";
-            SetStatus($"Sign in as {role} under Settings → Accounts to load the farm plan.");
+            SetStatus($"Sign in as {role} under Settings → Accounts to start an adventure.");
             return;
         }
 
@@ -669,7 +669,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _adventurePlanAdvisories.Text = plan.Advisories.Count == 0
             ? "No warnings. Every execution stays bound to approval and verification."
             : string.Join(Environment.NewLine, plan.Advisories);
-        SetStatus("Adventure plan refreshed. No adventure or combat action was sent.");
+        SetStatus("Adventure status refreshed.");
     }
 
     private readonly List<KoLChatMessage> _chatMessages = new();

@@ -71,13 +71,19 @@ public static class CargoPocketValue
     /// Ranks the pockets that are still full (<paramref name="available"/>; null = unknown, all pockets count) with prices from
     /// <paramref name="book"/>. Pure apart from the lookups the book makes.
     /// </summary>
-    public static async Task<CargoRanking> RankAsync(IReadOnlySet<int>? available, CargoPriceBook book, CancellationToken cancellationToken = default,
+    public static Task<CargoRanking> RankAsync(IReadOnlySet<int>? available, CargoPriceBook book, CancellationToken cancellationToken = default,
         string? pocketsSource = null)
+        => RankAsync(available, book, cancellationToken, pocketsSource, english: false);
+
+    internal static async Task<CargoRanking> RankAsync(IReadOnlySet<int>? available, CargoPriceBook book, CancellationToken cancellationToken,
+        string? pocketsSource, bool english)
     {
-        pocketsSource ??= available is null ? CargoPocketState.UnknownSource : "live";
+        pocketsSource ??= available is not null ? "live" : english ? "unknown until the pick" : CargoPocketState.UnknownSource;
         ArgumentNullException.ThrowIfNull(book);
         var pockets = CargoPocketData.All.Where(p => !p.StartsFight && p.HasValue && (available is null || available.Contains(p.Number))).ToArray();
-        if (pockets.Length == 0) return CargoRanking.Empty("keine volle Tasche mit Meat oder Items mehr") with { PocketsSource = pocketsSource };
+        if (pockets.Length == 0)
+            return CargoRanking.Empty(english ? "No full pockets with Meat or items remain." : "keine volle Tasche mit Meat oder Items mehr")
+                with { PocketsSource = pocketsSource };
 
         // 1. Pricegun (cache first, then up to the lookup budget; favourites first).
         var items = pockets.SelectMany(p => p.Items.Select(i => (Item: i, p.Type))).Where(x => x.Item.Tradeable)
@@ -93,10 +99,33 @@ public static class CargoPocketValue
 
         var chosen = ranked.FirstOrDefault(c => c.Value > 0);
         book.Save();
-        return new CargoRanking(ranked.Take(TopCount).ToArray(), chosen, available is not null, book.Lookups,
-            available is null ? "Taschenstand unbekannt: die Liste rechnet mit allen Taschen; beim Ziehen wird die Taschen-Seite live gelesen und neu gerechnet" : null)
+        CargoCandidate Display(CargoCandidate candidate) => english
+            ? candidate with { Source = EnglishPriceSource(candidate.Source) } : candidate;
+        var note = available is not null ? null : english
+            ? "Pocket contents are ranked as if all pockets are full. The ranking is recalculated from the live pocket list before picking."
+            : "Taschenstand unbekannt: die Liste rechnet mit allen Taschen; beim Ziehen wird die Taschen-Seite live gelesen und neu gerechnet";
+        return new CargoRanking(ranked.Take(TopCount).Select(Display).ToArray(), chosen is null ? null : Display(chosen),
+            available is not null, book.Lookups, note)
         { PocketsSource = pocketsSource };
     }
+
+    private static string EnglishPriceSource(string sources)
+        => string.Join(", ", sources.Split(", ").Select(source =>
+        {
+            // Cached prices can include a date in the original German format.
+            var dated = source.Split(" vom ", 2);
+            var name = dated[0] switch
+            {
+                "Meat (fest)" => "fixed Meat",
+                "Autosell (kein Marktpreis)" => "Autosell (no market price)",
+                "Autosell (nicht handelbar)" => "Autosell (untradeable)",
+                "kein Preis" => "no price",
+                "nicht handelbar" => "untradeable",
+                "Mall (billigstes Angebot)" => "Mall (lowest listing)",
+                _ => dated[0]
+            };
+            return dated.Length == 1 ? name : $"{name} from {dated[1]}";
+        }));
 
     private static IReadOnlyList<CargoCandidate> Rank(IEnumerable<CargoPocket> pockets, CargoPriceBook book)
         => pockets.Select(p => Candidate(p, book))

@@ -109,7 +109,7 @@ public sealed class DesktopMallPurchaseService
         var playerId = session.Account.PlayerId
             ?? (await session.Character.GetStatusAsync(true, cancellationToken).ConfigureAwait(false)).PlayerId;
         if (playerId is not > 0)
-            throw new InvalidOperationException($"Die PlayerId für {role} konnte nicht bestätigt werden.");
+            throw new InvalidOperationException($"Could not confirm the player ID for {role}.");
         return ForRole(live, role, options, session, playerId);
     }
 
@@ -118,7 +118,7 @@ public sealed class DesktopMallPurchaseService
     {
         ArgumentNullException.ThrowIfNull(live);
         var confirmedName = confirmedSession?.Account.PlayerName;
-        const string identityChanged = "Spieler geändert: Diese Rolle ist nicht mehr mit der bestätigten PlayerId angemeldet.";
+        const string identityChanged = "Player changed. This role is no longer signed in with the confirmed player ID.";
         return new DesktopMallPurchaseService(
             new LiveMallPurchaseReads(live, role),
             async (quote, beforeEachSend, ct) =>

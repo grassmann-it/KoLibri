@@ -77,7 +77,7 @@ public partial class DailyView : UserControl
         this.FindControl<Border>("DailyBriefingTable")!.IsVisible = !stale && _model?.HasPlan == true;
         var run = this.FindControl<Button>("DailyRunButton")!;
         var reason = _itemError ?? (stale || _model?.HasPlan != true
-            ? "Melde dich an und lade das Daily-Briefing." : null);
+            ? "Sign in and refresh the daily briefing." : null);
         run.IsEnabled = reason is null && _model?.LoadState != DesktopLoadState.Loading;
         ToolTip.SetTip(run, reason);
         Avalonia.Automation.AutomationProperties.SetHelpText(run, reason);

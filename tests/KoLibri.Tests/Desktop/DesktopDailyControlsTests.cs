@@ -72,7 +72,7 @@ public sealed class DesktopDailyControlsTests
                 pockets.Text = "621,484";
                 await WaitUntil(() => settings.Load().DailyCargoPockets == "621,484" && !error.IsVisible);
                 pockets.Text = "abc";
-                await WaitUntil(() => error.IsVisible && error.Text?.Contains("gültige Taschennummern") == true);
+                await WaitUntil(() => error.IsVisible && error.Text?.Contains("valid pocket numbers") == true);
                 Assert.Equal("621,484", settings.Load().DailyCargoPockets);
                 mode.SelectedIndex = 0;
                 await WaitUntil(() => settings.Load().DailyCargoMode == "auto" && !error.IsVisible);
@@ -88,6 +88,22 @@ public sealed class DesktopDailyControlsTests
                 var batch = window.FindControl<Button>("EncounterBatchStart")!;
                 Assert.True(adventure.Picker!.Select("adventure=439:The Skeleton Store"));
                 await WaitUntil(() => once.IsEffectivelyVisible && once.IsEnabled && batch.IsEnabled);
+                var turns = window.FindControl<NumericUpDown>("EncounterBatchTurns")!;
+                var label = window.FindControl<TextBlock>("EncounterBatchStartLabel")!;
+                Assert.Equal(100, turns.Value);
+                Assert.Equal("Run 100 turns at The Skeleton Store", label.Text);
+                turns.Value = 7;
+                Assert.Equal("Run 7 turns at The Skeleton Store", label.Text);
+                turns.Text = "";
+                Assert.False(batch.IsEnabled);
+                Assert.True(once.IsEnabled);
+                turns.Text = "9";
+                Assert.True(batch.IsEnabled);
+                Assert.Equal("Run 9 turns at The Skeleton Store", label.Text);
+                Assert.True(adventure.Picker.Select("clan_gym=MUSCLE:Pump Up Muscle"));
+                Assert.Contains("special route", ToolTip.GetTip(batch)?.ToString());
+                Assert.False(once.IsEnabled);
+                Assert.True(adventure.Picker.Select("adventure=439:The Skeleton Store"));
 
                 var role = window.FindControl<ComboBox>("AccountRoleSelector")!;
                 role.SelectedIndex = 1;

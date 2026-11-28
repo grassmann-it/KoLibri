@@ -55,7 +55,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
     }
 
     public string SessionBannerText => SessionStale
-        ? $"Die Sitzung für {_role} ist abgelaufen. Melde dich erneut an, um die heutigen Schritte zu laden."
+        ? $"The session for {_role} has expired. Sign in again to load today's steps."
         : string.Empty;
 
     /// <summary>Lucky Surprise Eggs in the last loaded inventory.</summary>
@@ -97,7 +97,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
             if (live is null)
             {
                 SessionStale = _provider is not null && await _provider.HasExpiredSessionAsync(_role, cancellationToken);
-                SnapshotText = SessionStale ? "Die Sitzung ist abgelaufen. Bitte anmelden." : "Keine Sitzung. Bitte anmelden.";
+                SnapshotText = SessionStale ? "The session has expired. Sign in again." : "Sign in to load today's steps.";
                 Rows.Clear();
                 Steps.Clear();
                 _lastLive = null;
@@ -115,7 +115,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
             Rows.Clear();
             Rows.Add(BuildRow("Campfire", "Burn a leaf",
                 live.Leaves > 0
-                    ? $"{live.Leaves} Leaves vorhanden"
+                    ? $"{live.Leaves} leaves available"
                     : "no leaves — the day cannot be advanced",
                 live.Leaves > 0 ? "open" : "skipped"));
             Rows.Add(BuildRow("Hermit", "Open 11-leaf clovers",
@@ -123,7 +123,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
                     ? $"{live.Clovers} Clovers, {live.Permits} Permits, {live.WorthlessItems} worthless items"
                     : "no clovers in the inventory",
                 live.Clovers > 0 ? "open" : "skipped"));
-            Rows.Add(BuildRow("Internet-Shop", "Claim the free pulls",
+            Rows.Add(BuildRow("Internet Meme Shop", "Claim the free pulls",
                 "3 free pulls (egg, internet bacon, BACON machine)",
                 "open"));
             foreach (var row in ItemRows(live.Run, _settings())) Rows.Add(row);
@@ -151,7 +151,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
             Rows.Clear();
             Steps.Clear();
             _lastLive = null;
-            SnapshotText = "Die Sitzung ist abgelaufen. Bitte anmelden.";
+            SnapshotText = "The session has expired. Sign in again.";
             ErrorMessage = SessionBannerText;
             LoadState = DesktopLoadState.Error;
         }
@@ -173,7 +173,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
 
     /// <summary>
     /// Rows for the daily items the account owns (toaster, VIP Klaw, Cargo Cultist Shorts, fancy chess set), with the
-    /// same planning and notes as <c>daily run</c>. Items the account does not own get no row.
+    /// same planning as <c>daily run</c>. Items the account does not own get no row.
     /// </summary>
     internal static IEnumerable<DailyBriefingRow> ItemRows(global::KoLibri.Daily.DailyRunLive run, DesktopSettings settings)
     {
@@ -212,7 +212,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            return new[] { BuildRow("Cargo (Wert)", "Ranking not available", exception.Message, "skipped") };
+            return new[] { BuildRow("Cargo value", "Ranking unavailable", exception.Message, "skipped") };
         }
     }
 
@@ -223,13 +223,13 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
         foreach (var c in ranking.Top)
         {
             rank++;
-            var unit = c.UnitPrice is { } u ? $"{c.Quantity} × {u:N0}" : $"{c.Quantity} Stück";
-            if (rank == 1) yield return BuildRow("Cargo (Wert)", "Taschenstand", ranking.PocketsSource, "open");
-            yield return BuildRow($"Cargo #{rank}", $"Tasche {c.Pocket}: {c.Content}", $"{unit} = {c.Value:N0} Meat ({c.Source})",
+            var unit = c.UnitPrice is { } u ? $"{c.Quantity} × {u:N0}" : $"{c.Quantity} units";
+            if (rank == 1) yield return BuildRow("Cargo value", "Pocket availability", ranking.PocketsSource, "open");
+            yield return BuildRow($"Cargo #{rank}", $"Pocket {c.Pocket}: {c.Content}", $"{unit} = {c.Value:N0} Meat ({c.Source})",
                 ranking.Chosen?.Pocket == c.Pocket ? "chosen" : "candidate");
         }
         if (ranking.Note is { } note)
-            yield return BuildRow("Cargo (Wert)", "Hinweis", note, "open");
+            yield return BuildRow("Cargo value", "Ranking note", note, "open");
     }
 
     private static DailyBriefingRow BuildRow(string surface, string description, string detail, string state)
