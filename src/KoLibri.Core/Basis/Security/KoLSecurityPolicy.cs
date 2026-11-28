@@ -155,6 +155,21 @@ public static class KoLHtmlResponseClassifier
         return string.IsNullOrWhiteSpace(text) ? KoLHtmlResponseKind.Empty : KoLHtmlResponseKind.Content;
     }
 
+    internal static void ThrowIfLoginPage(HttpResponseMessage response, string? body = null)
+    {
+        var location = response.Headers.Location;
+        var redirectPath = location?.IsAbsoluteUri == true ? location.AbsolutePath : location?.OriginalString.Split('?', '#')[0];
+        if ((int)response.StatusCode is 401 or 403
+            || ((int)response.StatusCode is >= 300 and < 400
+                && string.Equals(redirectPath?.Split('/')[^1], "login.php", StringComparison.OrdinalIgnoreCase))
+            || Classify(body) == KoLHtmlResponseKind.LoginPage)
+            throw new KoLHtmlResponseException(KoLHtmlResponseKind.LoginPage, "KoL returned a login page.");
+    }
+
+    internal static bool IsActionFailure(Exception exception, CancellationToken cancellationToken)
+        => exception is not (KoLSecurityException or KoLHtmlResponseException { Kind: KoLHtmlResponseKind.LoginPage })
+           && (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested);
+
     public static void EnsureContent(string? html, Uri? sourceUri = null)
     {
         var kind = Classify(html);

@@ -253,8 +253,7 @@ public sealed class PirateKeyClientTests
                 return response;
             });
         using var _ = http;
-        var result = await client.AssembleAsync(1);
-        Assert.True(result.Unclear);
+        await Assert.ThrowsAsync<KoLSecurityException>(() => client.AssembleAsync(1));
         Assert.DoesNotContain(handler.Requests, r => r.Host == "evil.example");
     }
 

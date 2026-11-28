@@ -91,13 +91,16 @@ namespace KoLibri
 
         /// <summary>Preisverlauf von pricegun.loathers.net (gecacht, gedrosselt). Null bei Fehler.</summary>
         public Task<PriceHistory?> GetPriceHistoryAsync(ItemRef item, CancellationToken cancellationToken = default)
-            => _session.Client.GetPriceHistoryAsync(item, cancellationToken);
+        {
+            _session.ThrowIfDisposed();
+            return _session.Client.GetPriceHistoryAsync(item, cancellationToken);
+        }
 
-        internal static async Task<PriceHistory?> FetchPriceHistoryAsync(KolibriClient client, ItemRef item, CancellationToken cancellationToken)
+        internal static async Task<PriceHistory?> FetchPriceHistoryAsync(CoreMarkt.PricegunReadClient pricegun, ItemRef item, CancellationToken cancellationToken)
         {
             try
             {
-                var snapshot = await client.Pricegun.FetchAsync(item.Id.ToString(CultureInfo.InvariantCulture), false, cancellationToken)
+                var snapshot = await pricegun.FetchAsync(item.Id.ToString(CultureInfo.InvariantCulture), false, cancellationToken)
                     .ConfigureAwait(false);
                 if (snapshot.Sales.Count == 0 && snapshot.IsStale) return null;
                 var points = snapshot.Sales.OrderBy(s => s.SoldAt).Select(s => new PricePoint(s.SoldAt, s.UnitPrice, s.Quantity)).ToArray();
@@ -200,7 +203,8 @@ namespace KoLibri
             var status = await _session.Character.GetStatusAsync(true, cancellationToken).ConfigureAwait(false);
             var inventoryBefore = await _session.Inventory.GetAsync(true, cancellationToken).ConfigureAwait(false);
             var hash = await _session.GetPasswordHashAsync(cancellationToken).ConfigureAwait(false);
-            var buyer = new CoreMarkt.MallBuyClient(_session.Http, _session.Client.Options.BaseUri);
+            var (http, credentials) = _session.GetTransport();
+            var buyer = new CoreMarkt.MallBuyClient(http, _session.Client.Options.BaseUri);
 
             var bought = 0;
             long spent = 0;
@@ -258,7 +262,7 @@ namespace KoLibri
                 try
                 {
                     result = await SessionPipeline.WithMallSendGateAsync(
-                        () => _session.ActAsync(() => buyer.BuyAsync(_session.Credentials, planned.StoreId, order.Item.Id,
+                        () => _session.ActAsync(() => buyer.BuyAsync(credentials, planned.StoreId, order.Item.Id,
                             current.UnitPrice, quantity, hash, cancellationToken)),
                         beforeEachSend, () => attemptedPost = true).ConfigureAwait(false);
                 }
@@ -266,6 +270,12 @@ namespace KoLibri
                 {
                     lines.Add(new PurchaseLine(planned.StoreId, current.UnitPrice, quantity, 0, exception.Message));
                     refused = true;
+                    break;
+                }
+                catch (Exception exception) when (bought > 0)
+                {
+                    unclear = true;
+                    lines.Add(new PurchaseLine(planned.StoreId, current.UnitPrice, quantity, 0, exception.Message));
                     break;
                 }
                 if (result.Unverified)
@@ -293,7 +303,8 @@ namespace KoLibri
                 if (delta > 0)
                     _session.RaiseItems(new[] { new InventoryItem(order.Item, fresh.Name, delta) }, ItemSource.Mall);
             }
-            catch (KolibriException)
+            // A receipt still counts if verification fails or is cancelled.
+            catch (Exception exception) when (exception is KolibriException || bought > 0 || unclear)
             {
                 unclear |= bought > 0;
             }
@@ -305,7 +316,7 @@ namespace KoLibri
                 unclear |= meatDelta > spent;
                 spent = Math.Max(spent, meatDelta);
             }
-            catch (KolibriException)
+            catch (Exception exception) when (exception is KolibriException || bought > 0 || unclear)
             {
                 unclear |= bought > 0;
             }
@@ -324,6 +335,7 @@ namespace KoLibri
                     ? new MallListing(store, l.StoreName ?? l.SellerName ?? store.ToString(CultureInfo.InvariantCulture), id, l.Price,
                         l.Quantity, l.PurchaseLimit)
                     {
+                        SellerName = l.SellerName,
                         LimitKnown = l.LimitKind != CoreMarkt.MallLimitKind.Unknown || l.PurchaseLimit is > 0,
                         QuantityKnown = l.QuantityKnown
                     }
@@ -337,6 +349,8 @@ namespace KoLibri
 
     public sealed record MallListing(int StoreId, string StoreName, ItemRef Item, long UnitPrice, int Quantity, int? LimitPerDay)
     {
+        /// <summary>Character who owns the store, when the mall page shows the name.</summary>
+        public string? SellerName { get; init; }
         /// <summary>False when KoL's page did not show whether the store has a daily limit (LimitPerDay is then null but not "unlimited").</summary>
         public bool LimitKnown { get; init; } = true;
         /// <summary>False when the stock could not be read from the page.</summary>
@@ -398,8 +412,9 @@ namespace KoLibri
             };
             return _session.GuardAsync(action, async () =>
             {
+                var (http, credentials) = _session.GetTransport();
                 var outcome = await _session.ActAsync(() => CoreMarkt.ShopStocker.AddAsync(
-                    new CoreSpiel.StoreLister(_session.Http, _session.Client.Options.BaseUri), _session.Credentials,
+                    new CoreSpiel.StoreLister(http, _session.Client.Options.BaseUri), credentials,
                     ct => _session.MallReader.FetchOwnShopAsync(true, ct), item.Id, quantity, (int)price, limitPerDay, cancellationToken))
                     .ConfigureAwait(false);
                 var status = outcome.Confirmed ? ActionStatus.Done : outcome.Unclear ? ActionStatus.Unclear : ActionStatus.Rejected;
@@ -634,21 +649,21 @@ namespace KoLibri
             => exception is CoreSpiel.KoLMailCanceledAfterSendException;
 
         public Task SaveAsync(string messageId, CancellationToken cancellationToken = default)
-            => ChangeAsync(GuardedActionKind.Other, $"save kmail {messageId}", hash =>
+            => ChangeAsync($"save kmail {messageId}", hash =>
                 _session.Reader.SaveInboxMessageAsync(messageId, hash, cancellationToken), cancellationToken);
 
         public Task DeleteAsync(MailFolder folder, string messageId, CancellationToken cancellationToken = default)
         {
             var core = CoreFolder(folder);
-            return ChangeAsync(GuardedActionKind.Other, $"delete kmail {messageId}", hash =>
+            return ChangeAsync($"delete kmail {messageId}", hash =>
                 _session.Reader.DeleteMailboxMessageAsync(core, messageId, hash, cancellationToken), cancellationToken,
                 binding: $"{core}:{messageId}");
         }
 
-        private Task ChangeAsync(GuardedActionKind kind, string summary, Func<string, Task> change, CancellationToken cancellationToken,
+        private Task ChangeAsync(string summary, Func<string, Task> change, CancellationToken cancellationToken,
             string? binding = null)
         {
-            var action = new GuardedAction(_session.Account.Id, kind, summary) { Path = "messages.php", Binding = binding };
+            var action = new GuardedAction(_session.Account.Id, GuardedActionKind.SendMail, summary) { Path = "messages.php", Binding = binding };
             return _session.GuardAsync(action, async () =>
             {
                 var hash = await _session.GetPasswordHashAsync(cancellationToken).ConfigureAwait(false);

@@ -117,16 +117,17 @@ public sealed class CharacterActionClient
         using var body = new FormUrlEncodedContent(fields);
         using var response = await _http.PostAsync(uri, body, cancellationToken).ConfigureAwait(false);
         _security.EnsureResponseUri(uri, response.RequestMessage?.RequestUri);
+        KoLHtmlResponseClassifier.ThrowIfLoginPage(response);
         if (response.StatusCode is >= HttpStatusCode.MultipleChoices and < HttpStatusCode.BadRequest)
             throw new InvalidOperationException("The character action returned a redirect. Refresh the account before trying again.");
         response.EnsureSuccessStatusCode();
         var responseText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (KoLHtmlResponseClassifier.Classify(responseText) == KoLHtmlResponseKind.LoginPage)
-            throw new KoLHtmlResponseException(KoLHtmlResponseKind.LoginPage, "KoL returned a login page.");
+        KoLHtmlResponseClassifier.ThrowIfLoginPage(response, responseText);
         CharacterActionSnapshot snapshot;
         try { snapshot = await ReadAsync(cancellationToken).ConfigureAwait(false); }
-        catch (Exception ex) when (ex is HttpRequestException or KoLHtmlResponseException or InvalidOperationException
-            or System.Text.Json.JsonException or TimeoutException or IOException)
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException
+            or System.Text.Json.JsonException or TimeoutException or IOException or TaskCanceledException
+            && KoLHtmlResponseClassifier.IsActionFailure(ex, cancellationToken))
         {
             throw new CharacterActionOutcomeUnknownException(action, ex);
         }
@@ -206,7 +207,13 @@ public sealed class CharacterActionClient
         for (var i = 0; i < times; i++)
         {
             CharacterActionSnapshot after;
-            try { after = await ExecuteAsync(new CastCharacterSkill(skillId, 1), cancellationToken).ConfigureAwait(false); }
+            var cast = new CastCharacterSkill(skillId, 1);
+            try
+            {
+                after = await ExecuteAsync(cast, cancellationToken).ConfigureAwait(false);
+                if (after.Status.IsStale && after.RejectionReason is null && !CastSaid.IsMatch(after.ResponseExcerpt ?? ""))
+                    throw new CharacterActionOutcomeUnknownException(cast, new InvalidOperationException("KoL status is stale."));
+            }
             catch (CharacterActionOutcomeUnknownException unknown) when (confirmed > 0)
             {
                 problem = unknown.Message;
@@ -258,7 +265,7 @@ public sealed class CharacterActionClient
         {
             CharacterActionSnapshot after;
             try { after = await ExecuteAsync(new RestAtCampground(), cancellationToken).ConfigureAwait(false); }
-            catch (Exception e)
+            catch (Exception e) when (KoLHtmlResponseClassifier.IsActionFailure(e, cancellationToken))
             {
                 // Rests confirmed so far stay in the result; this one was possibly sent, so it is unclear, and
                 // the remaining ones are not started.

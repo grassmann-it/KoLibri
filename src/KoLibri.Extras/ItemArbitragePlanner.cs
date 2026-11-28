@@ -18,7 +18,7 @@ public sealed record MallOffer(string ItemId, string StoreId, string? StoreName,
         listing.StoreId.ToString(System.Globalization.CultureInfo.InvariantCulture),
         listing.StoreName, listing.UnitPrice, listing.Quantity, listing.LimitPerDay)
     {
-        SellerName = listing.StoreName,
+        SellerName = listing.SellerName,
         QuantityKnown = listing.QuantityKnown,
         LimitKind = listing.LimitPerDay is > 0 ? MallLimitKind.Limited : listing.LimitKnown ? MallLimitKind.Unlimited : MallLimitKind.Unknown
     };

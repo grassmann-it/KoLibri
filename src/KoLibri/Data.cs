@@ -212,9 +212,9 @@ namespace KoLibri
         private readonly CoreSpiel.DailyDoneStore _store;
         private readonly Func<string> _accountKey;
 
-        internal DailyMarkers(string? stateDirectory, Func<string> accountKey, TimeProvider? clock = null)
+        internal DailyMarkers(CoreSpiel.DailyDoneStore store, Func<string> accountKey)
         {
-            _store = new CoreSpiel.DailyDoneStore(stateDirectory is null ? null : Path.Combine(stateDirectory, "daily-done.json"), clock);
+            _store = store;
             _accountKey = accountKey;
         }
 
@@ -223,8 +223,11 @@ namespace KoLibri
         public void MarkDone(string key) => _store.MarkDone(_accountKey(), Key(key));
         public IReadOnlyList<string> DoneToday() => _store.DoneToday(_accountKey());
 
-        internal Task<FileStream> LockActionAsync(string action, CancellationToken cancellationToken)
-            => _store.LockActionAsync(action, cancellationToken);
+        internal Task<IDisposable> LockActionAsync(string action, CancellationToken cancellationToken)
+        {
+            _accountKey(); // also checks that the owning session is alive
+            return _store.LockActionAsync(action, cancellationToken);
+        }
 
         private static string Key(string key)
         {
@@ -338,8 +341,5 @@ namespace KoLibri.Internal
             }
             return list;
         }
-
-        public static bool IsLoginPage(Exception exception)
-            => exception is CoreBasis.KoLHtmlResponseException { Kind: CoreBasis.KoLHtmlResponseKind.LoginPage };
     }
 }

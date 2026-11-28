@@ -4,7 +4,11 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
+#if KOLIBRI_CORE
 namespace KoLibri.Core.Markt;
+#else
+namespace KoLibri.Extras;
+#endif
 
 /// <summary>The ledger cannot be read or written; spending stays blocked until that is fixed.</summary>
 public sealed class SpendLedgerException(string message, Exception? inner = null) : IOException(message, inner);
@@ -87,10 +91,15 @@ public class FileSpendLedger
     private readonly TimeSpan _lockTimeout;
     private readonly Func<int, bool> _isOwnerAlive;
 
+#if KOLIBRI_CORE
     protected FileSpendLedger(string? path, TimeProvider? clock, int lockTimeoutMs = DefaultLockTimeoutMs)
         : this(path, clock, lockTimeoutMs, isOwnerAlive: null) { }
 
     protected FileSpendLedger(string? path, TimeProvider? clock, int lockTimeoutMs, Func<int, bool>? isOwnerAlive)
+#else
+    protected FileSpendLedger(string? path, TimeProvider? clock, int lockTimeoutMs = DefaultLockTimeoutMs,
+        Func<int, bool>? isOwnerAlive = null)
+#endif
     {
         if (lockTimeoutMs is < MinLockTimeoutMs or > MaxLockTimeoutMs)
             throw new ArgumentOutOfRangeException(nameof(lockTimeoutMs),

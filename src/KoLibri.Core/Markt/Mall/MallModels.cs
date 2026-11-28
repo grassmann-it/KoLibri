@@ -302,7 +302,7 @@ public sealed class KoLMallReadClient : IMallReadClient
             lock (_cacheGate) _cache[normalized] = page;
             return page;
         }
-        catch
+        catch (Exception exception) when (KoLHtmlResponseClassifier.IsActionFailure(exception, CancellationToken.None))
         {
             lock (_cacheGate)
             {
@@ -374,7 +374,7 @@ public sealed class KoLMallReadClient : IMallReadClient
                 return _ownShopCache.ToArray();
             }
         }
-        catch
+        catch (Exception exception) when (KoLHtmlResponseClassifier.IsActionFailure(exception, CancellationToken.None))
         {
             lock (_cacheGate)
             {
@@ -420,10 +420,11 @@ public sealed class KoLMallReadClient : IMallReadClient
             _security.EnsureResponseUri(uri, response.RequestMessage?.RequestUri);
             if (response.Headers.Location is { } location && !response.IsSuccessStatusCode)
             {
-                _security.ResolveRedirect(uri, location.ToString());
-                var target = new Uri(uri, location);
+                var target = _security.ResolveRedirect(uri, location.ToString());
+                KoLHtmlResponseClassifier.ThrowIfLoginPage(response);
                 using var follow = await _http.GetAsync(target, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 _security.EnsureResponseUri(target, follow.RequestMessage?.RequestUri);
+                KoLHtmlResponseClassifier.ThrowIfLoginPage(follow);
                 follow.EnsureSuccessStatusCode();
                 var followBody = await follow.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 KoLHtmlResponseClassifier.EnsureContent(followBody, target);
@@ -479,11 +480,12 @@ public sealed class KoLMallReadClient : IMallReadClient
                 // KoL redirects the mall search to the result page. The
                 // client never follows redirects (so cookies can't leak
                 // cross-host), so we follow the location ourselves.
-                _security.ResolveRedirect(uri, location.ToString());
-                var target = new Uri(uri, location);
+                var target = _security.ResolveRedirect(uri, location.ToString());
+                KoLHtmlResponseClassifier.ThrowIfLoginPage(response);
                 using var follow = new HttpRequestMessage(HttpMethod.Get, target);
                 using var followed = await _http.SendAsync(follow, cancellationToken).ConfigureAwait(false);
                 _security.EnsureResponseUri(target, followed.RequestMessage?.RequestUri);
+                KoLHtmlResponseClassifier.ThrowIfLoginPage(followed);
                 followed.EnsureSuccessStatusCode();
                 var followBody = await followed.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 KoLHtmlResponseClassifier.EnsureContent(followBody, target);

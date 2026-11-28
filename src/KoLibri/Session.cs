@@ -14,21 +14,21 @@ namespace KoLibri
         private const int MaxRedirects = 5;
         private readonly SemaphoreSlim _reconnectGate = new(1, 1);
         private readonly object _gate = new();
+        private readonly HashSet<RelayServer> _relays = new();
         private AccountRecord _record;
         private HttpClient _http;
         private CoreSpiel.KoLAccountReadClient _read;
         private CoreMarkt.KoLMallReadClient _mallRead;
         private string? _passwordHash;
-        private bool _expired;
-        private bool _disposed;
+        private volatile bool _expired;
+        private volatile bool _disposed;
 
         internal KolibriSession(KolibriClient client, AccountRecord record, string userAgent)
         {
             Client = client;
-            _record = record;
-            UserAgent = userAgent;
+            _record = record with { UserAgent = userAgent };
             Events = new KolibriEvents();
-            (_http, _read, _mallRead) = BuildClients(record.CookieHeader ?? string.Empty);
+            (_http, _read, _mallRead) = BuildClients(record.Account.Id, record.CookieHeader ?? string.Empty, userAgent);
             Character = new CharacterActions(this);
             Inventory = new InventoryReader(this);
             Adventure = new Adventurer(this);
@@ -36,13 +36,23 @@ namespace KoLibri
             Shop = new Shop(this);
             Mail = new Mailbox(this);
             PirateKeys = new PirateKeys(this);
-            Daily = new DailyMarkers(client.Options.StateDirectory, DailyKey);
+            Daily = new DailyMarkers(client.DailyStore, DailyKey);
         }
 
-        public Account Account => AccountRegistry.ToAccount(_record);
+        public Account Account
+        {
+            get { lock (_gate) return AccountRegistry.ToAccount(_record); }
+        }
         public KolibriEvents Events { get; }
-        public bool IsExpired => _expired || string.IsNullOrWhiteSpace(_record.CookieHeader)
-            || (_record.ExpiresAt is { } at && at <= DateTimeOffset.UtcNow);
+        public bool IsExpired
+        {
+            get
+            {
+                lock (_gate)
+                    return _expired || string.IsNullOrWhiteSpace(_record.CookieHeader)
+                        || (_record.ExpiresAt is { } at && at <= DateTimeOffset.UtcNow);
+            }
+        }
 
         public CharacterActions Character { get; }
         public InventoryReader Inventory { get; }
@@ -54,17 +64,24 @@ namespace KoLibri
         public DailyMarkers Daily { get; }
 
         internal KolibriClient Client { get; }
-        internal string UserAgent { get; private set; }
-        internal HttpClient Http { get { lock (_gate) return _http; } }
-        internal CoreSpiel.KoLAccountReadClient Reader { get { lock (_gate) return _read; } }
-        internal CoreMarkt.KoLMallReadClient MallReader { get { lock (_gate) return _mallRead; } }
-        internal CoreBasis.AccountCredentials Credentials => new()
+        internal HttpClient Http { get { lock (_gate) { ThrowIfDisposed(); return _http; } } }
+        internal CoreSpiel.KoLAccountReadClient Reader { get { lock (_gate) { ThrowIfDisposed(); return _read; } } }
+        internal CoreMarkt.KoLMallReadClient MallReader { get { lock (_gate) { ThrowIfDisposed(); return _mallRead; } } }
+
+        internal (HttpClient Http, CoreBasis.AccountCredentials Credentials) GetTransport()
         {
-            CookieHeader = _record.CookieHeader,
-            Username = _record.Account.PlayerName,
-            UserAgent = UserAgent,
-            ExpiresAt = _record.ExpiresAt
-        };
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                return (_http, new CoreBasis.AccountCredentials
+                {
+                    CookieHeader = _record.CookieHeader,
+                    Username = _record.Account.PlayerName,
+                    UserAgent = _record.UserAgent,
+                    ExpiresAt = _record.ExpiresAt
+                });
+            }
+        }
 
         /// <summary>
         /// GET auf eine relative KoL-Seite. Nur bekannte Lesepfade (Allowlist in KoLRequestLanes) laufen ohne Guard in der
@@ -142,46 +159,63 @@ namespace KoLibri
 
         public async Task<string> GetPasswordHashAsync(CancellationToken cancellationToken = default)
         {
-            if (_passwordHash is { } known) return known;
-            try
+            cancellationToken.ThrowIfCancellationRequested();
+            HttpClient http;
+            lock (_gate)
             {
-                var hash = await CoreBasis.KoLPwdHashResolver.RequireAsync(Http, _record.CookieHeader ?? string.Empty, cancellationToken).ConfigureAwait(false);
-                return _passwordHash = hash;
+                ThrowIfDisposed();
+                if (_expired || string.IsNullOrWhiteSpace(_record.CookieHeader))
+                    throw new SessionExpiredException(_record.Account.Id);
+                if (_passwordHash is { } known) return known;
+                http = _http;
             }
-            catch (InvalidOperationException exception)
+            var hash = await ActAsync(() => CoreBasis.KoLPwdHashResolver.ResolveAsync(http, cancellationToken)).ConfigureAwait(false)
+                ?? throw new KolibriException("KoL did not expose a request hash for this session. Sign in again; nothing was sent.");
+            lock (_gate)
             {
-                throw new KolibriException(exception.Message, exception);
+                ThrowIfDisposed();
+                if (http != _http)
+                    throw new KolibriException("The session changed while reading the request hash. Try again.");
+                return _passwordHash = hash;
             }
         }
 
         /// <summary>Neu anmelden mit gespeichertem Passwort. Wirft SessionExpiredException ohne Passwort.</summary>
         public async Task ReconnectAsync(CancellationToken cancellationToken = default)
         {
+            ThrowIfDisposed();
             await _reconnectGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                ThrowIfDisposed();
                 var stored = await Client.FindRecordAsync(_record.Account.Id.Value, byIdOnly: true, cancellationToken).ConfigureAwait(false) ?? _record;
                 var password = stored.Password ?? _record.Password;
                 if (string.IsNullOrEmpty(password))
-                {
-                    _expired = true;
-                    throw new SessionExpiredException(_record.Account.Id);
-                }
+                    throw Expire();
+
                 var login = await Client.LoginCoreAsync(stored.Account.PlayerName, password, cancellationToken).ConfigureAwait(false);
-                var renewed = stored with { CookieHeader = login.CookieHeader, ExpiresAt = login.ExpiresAt, Password = password };
-                await Client.SaveLoginAsync(renewed, cancellationToken).ConfigureAwait(false);
-                if (_record.CookieHeader is { } old) CoreBasis.KoLPwdHashResolver.Forget(old);
-                // The new cookie only works with the User-Agent of the login that made it.
-                UserAgent = Client.LoginUserAgent;
-                var (http, read, mall) = BuildClients(renewed.CookieHeader ?? string.Empty);
+                var userAgent = Client.LoginUserAgent;
+                var (http, read, mall) = BuildClients(stored.Account.Id, login.CookieHeader ?? string.Empty, userAgent);
                 HttpClient previous;
-                lock (_gate)
+                try
                 {
-                    previous = _http;
-                    (_http, _read, _mallRead) = (http, read, mall);
-                    _record = renewed;
-                    _passwordHash = null;
-                    _expired = false;
+                    ThrowIfDisposed();
+                    var renewed = await Client.SaveReconnectAsync(stored.Account, login.CookieHeader, login.ExpiresAt, cancellationToken)
+                        .ConfigureAwait(false);
+                    lock (_gate)
+                    {
+                        ThrowIfDisposed();
+                        previous = _http;
+                        (_http, _read, _mallRead) = (http, read, mall);
+                        _record = renewed;
+                        _passwordHash = null;
+                        _expired = false;
+                    }
+                }
+                catch
+                {
+                    http.Dispose();
+                    throw;
                 }
                 previous.Dispose();
             }
@@ -195,31 +229,49 @@ namespace KoLibri
         public Task<RelayServer> StartRelayAsync(RelayOptions? options = null, CancellationToken cancellationToken = default)
         {
             options ??= new RelayOptions();
-            cancellationToken.ThrowIfCancellationRequested();
-            var session = new CoreBasis.AccountSession(
-                new CoreBasis.AccountProfile { Id = _record.Account.Id.Value, DisplayName = _record.Account.PlayerName, Role = CoreBasis.AccountRole.Main },
-                Credentials);
-            var host = CoreBasis.RelayHost.Start(session, options.Port, options.LogPath, options.UseBrowserUserAgent, options.Output,
-                upstreamHandler: Client.Options.HttpHandler is null ? null : new NonDisposingHandler(Client.Options.HttpHandler),
-                kolOrigin: Client.Options.BaseUri.GetLeftPart(UriPartial.Authority),
-                limiter: Client.Limiter,
-                sessionCheck: options.SessionCheck);
-            return Task.FromResult(new RelayServer(host));
-        }
-
-        public ValueTask DisposeAsync()
-        {
-            HttpClient http;
             lock (_gate)
             {
-                if (_disposed) return ValueTask.CompletedTask;
-                _disposed = true;
-                http = _http;
+                ThrowIfDisposed();
+                cancellationToken.ThrowIfCancellationRequested();
+                var session = new CoreBasis.AccountSession(
+                    new CoreBasis.AccountProfile { Id = _record.Account.Id.Value, DisplayName = _record.Account.PlayerName, Role = CoreBasis.AccountRole.Main },
+                    GetTransport().Credentials);
+                var logPath = options.LogPath ?? (Client.StateDirectory is { } state ? Path.Combine(state, "relay-log.jsonl") : null);
+                var host = CoreBasis.RelayHost.Start(session, options.Port, logPath, options.UseBrowserUserAgent, options.Output,
+                    upstreamHandler: Client.Options.HttpHandler is null ? null : new NonDisposingHandler(Client.Options.HttpHandler),
+                    kolOrigin: Client.Options.BaseUri.GetLeftPart(UriPartial.Authority),
+                    limiter: Client.Limiter,
+                    sessionCheck: options.SessionCheck);
+                var relay = new RelayServer(host, ForgetRelay);
+                _relays.Add(relay);
+                return Task.FromResult(relay);
             }
-            http.Dispose();
-            Client.Forget(this);
-            return ValueTask.CompletedTask;
         }
+
+        private void ForgetRelay(RelayServer relay)
+        {
+            lock (_gate) _relays.Remove(relay);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            RelayServer[] relays;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _passwordHash = null;
+                relays = _relays.ToArray();
+                _relays.Clear();
+            }
+            _http.Dispose();
+            foreach (var relay in relays) await relay.DisposeAsync().ConfigureAwait(false);
+            await _reconnectGate.WaitAsync().ConfigureAwait(false);
+            _reconnectGate.Release();
+            Client.Forget(this);
+        }
+
+        internal void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
 
         // ------------------------------------------------------------------ internals
 
@@ -231,6 +283,7 @@ namespace KoLibri
         /// </summary>
         private string DailyKey()
         {
+            ThrowIfDisposed();
             var account = _record.Account;
             if (account.Id.Value is not ("main" or "mallbot")) return account.Id.Value;
             var role = account.Id.Value == "main" ? "Main" : "Mallbot";
@@ -244,15 +297,12 @@ namespace KoLibri
         /// <summary>A read through the core read client: one reconnect on a login page, never stale data.</summary>
         internal async Task<T> ReadAsync<T>(Func<CoreSpiel.KoLAccountReadClient, Task<T>> read, CancellationToken cancellationToken)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
             T result;
-            try { result = await read(Reader).ConfigureAwait(false); }
-            catch (Exception exception) when (Mapping.IsLoginPage(exception))
+            try { result = await ActAsync(() => read(Reader)).ConfigureAwait(false); }
+            catch (SessionExpiredException) when (Client.Options.MayAutoReconnect)
             {
-                _expired = true;
-                if (!Client.Options.MayAutoReconnect) throw new SessionExpiredException(_record.Account.Id);
                 await ReconnectAsync(cancellationToken).ConfigureAwait(false);
-                result = await read(Reader).ConfigureAwait(false);
+                result = await ActAsync(() => read(Reader)).ConfigureAwait(false);
             }
             if (result is CoreSpiel.KoLStatusSnapshot { IsStale: true } or CoreSpiel.KoLInventorySnapshot { IsStale: true })
                 throw new KolibriException("KoL could not be read just now; only an older copy is available, so nothing is assumed.");
@@ -264,12 +314,25 @@ namespace KoLibri
         /// <summary>A core call that changes the account: a login page ends it, nothing is repeated.</summary>
         internal async Task<T> ActAsync<T>(Func<Task<T>> call)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ThrowIfDisposed();
             try { return await call().ConfigureAwait(false); }
-            catch (Exception exception) when (Mapping.IsLoginPage(exception))
+            catch (CoreBasis.KoLHtmlResponseException exception) when (exception.Kind == CoreBasis.KoLHtmlResponseKind.LoginPage)
+            {
+                throw Expire(exception);
+            }
+            catch (Exception exception) when (exception is CoreBasis.KoLSecurityException or CoreBasis.KoLHtmlResponseException or CoreMarkt.MallSearchParseException)
+            {
+                throw new KolibriException(exception.Message, exception);
+            }
+        }
+
+        private SessionExpiredException Expire(Exception? inner = null)
+        {
+            lock (_gate)
             {
                 _expired = true;
-                throw new SessionExpiredException(_record.Account.Id);
+                _passwordHash = null;
+                return new SessionExpiredException(_record.Account.Id, inner);
             }
         }
 
@@ -290,9 +353,9 @@ namespace KoLibri
                || a.Spleen != b.Spleen || a.FamiliarId != b.FamiliarId || !a.Effects.SequenceEqual(b.Effects);
 
 
-        private (HttpClient, CoreSpiel.KoLAccountReadClient, CoreMarkt.KoLMallReadClient) BuildClients(string cookieHeader)
+        private (HttpClient, CoreSpiel.KoLAccountReadClient, CoreMarkt.KoLMallReadClient) BuildClients(AccountId account, string cookieHeader, string userAgent)
         {
-            var http = SessionPipeline.CreateHttpClient(Client, _record.Account.Id, cookieHeader, UserAgent, this);
+            var http = SessionPipeline.CreateHttpClient(Client, account, cookieHeader, userAgent, this);
             var resolver = Client.Data.ItemNameResolver;
             var read = new CoreSpiel.KoLAccountReadClient(http, Client.Options.BaseUri, securityPolicy: Client.Policy, itemNameResolver: resolver)
             {
@@ -304,6 +367,7 @@ namespace KoLibri
 
         internal Uri BuildUri(string path, IReadOnlyDictionary<string, string>? query)
         {
+            ThrowIfDisposed();
             var relative = path.TrimStart('/');
             if (query is { Count: > 0 })
             {
@@ -311,7 +375,8 @@ namespace KoLibri
                 relative += (relative.Contains('?') ? "&" : "?") + q;
             }
             var uri = new Uri(Client.Options.BaseUri, relative);
-            Client.Policy.EnsureAllowed(uri, "KoLibri request");
+            try { Client.Policy.EnsureAllowed(uri, "KoLibri request"); }
+            catch (CoreBasis.KoLSecurityException exception) { throw new KolibriException(exception.Message, exception); }
             return uri;
         }
 
@@ -328,19 +393,20 @@ namespace KoLibri
         /// </summary>
         internal async Task<Page> SendAsync(HttpMethod method, Uri uri, IReadOnlyList<KeyValuePair<string, string>>? form, RequestLane lane, CancellationToken cancellationToken)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ThrowIfDisposed();
             var effective = EffectiveLane(method, uri, lane);
-            var page = await SendOnceAsync(method, uri, form, lane, cancellationToken).ConfigureAwait(false);
+            var page = await ActAsync(() => SendOnceAsync(method, uri, form, lane, cancellationToken)).ConfigureAwait(false);
             if (page.Kind == PageKind.LoginRequired)
             {
-                _expired = true;
+                var expired = Expire();
                 if (effective == RequestLane.Read && Client.Options.MayAutoReconnect && !string.IsNullOrEmpty(_record.Password ?? (await Client.FindRecordAsync(_record.Account.Id.Value, true, cancellationToken).ConfigureAwait(false))?.Password))
                 {
                     await ReconnectAsync(cancellationToken).ConfigureAwait(false);
-                    page = await SendOnceAsync(method, uri, form, lane, cancellationToken).ConfigureAwait(false);
+                    page = await ActAsync(() => SendOnceAsync(method, uri, form, lane, cancellationToken)).ConfigureAwait(false);
                     if (page.Kind != PageKind.LoginRequired) return Check(page);
+                    expired = Expire();
                 }
-                throw new SessionExpiredException(_record.Account.Id);
+                throw expired;
             }
             return Check(page);
         }
@@ -355,6 +421,7 @@ namespace KoLibri
 
         private async Task<Page> SendOnceAsync(HttpMethod method, Uri uri, IReadOnlyList<KeyValuePair<string, string>>? form, RequestLane lane, CancellationToken cancellationToken)
         {
+            var http = Http; // keep all redirects on one cookie/User-Agent pair
             var current = uri;
             var currentMethod = method;
             var currentForm = form;
@@ -363,15 +430,16 @@ namespace KoLibri
                 using var request = new HttpRequestMessage(currentMethod, current);
                 if (currentForm is not null) request.Content = new FormUrlEncodedContent(currentForm);
                 request.Options.Set(SessionPipeline.LaneKey, lane);
-                using var response = await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
                 var status = (int)response.StatusCode;
                 if (status is >= 300 and < 400 && response.Headers.Location is { } location)
                 {
-                    if (PageClassifier.IsLogin(location))
+                    var destination = Client.Policy.ResolveRedirect(current, location.OriginalString);
+                    if (PageClassifier.IsLogin(destination))
                         return new Page(current, status, string.Empty, PageKind.LoginRequired, DateTimeOffset.UtcNow);
                     if (redirect >= MaxRedirects)
                         throw new KolibriException("KoL exceeded the redirect limit.");
-                    current = Client.Policy.ResolveRedirect(current, location.OriginalString);
+                    current = destination;
                     // A redirect after a POST is followed with GET, like a browser does.
                     currentMethod = HttpMethod.Get;
                     currentForm = null;
@@ -386,6 +454,17 @@ namespace KoLibri
         /// <summary>Runs <paramref name="body"/> under the configured <see cref="IActionGuard"/>.</summary>
         internal async Task<T> GuardAsync<T>(GuardedAction action, Func<Task<T>> body, Func<T, bool> succeeded, CancellationToken cancellationToken)
         {
+            ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
+            try { return await RunGuardedAsync(action, body, succeeded, cancellationToken).ConfigureAwait(false); }
+            catch (CoreSpiel.CharacterActionOutcomeUnknownException exception)
+            {
+                throw new KolibriException(exception.Message, exception);
+            }
+        }
+
+        private async Task<T> RunGuardedAsync<T>(GuardedAction action, Func<Task<T>> body, Func<T, bool> succeeded, CancellationToken cancellationToken)
+        {
             var guard = Client.Options.ActionGuard;
             if (guard is null) return await body().ConfigureAwait(false);
             var decision = await guard.CheckAsync(action, cancellationToken).ConfigureAwait(false);
@@ -394,6 +473,8 @@ namespace KoLibri
             var ok = false;
             try
             {
+                ThrowIfDisposed();
+                cancellationToken.ThrowIfCancellationRequested();
                 var result = await body().ConfigureAwait(false);
                 ok = succeeded(result);
                 return result;
@@ -459,7 +540,13 @@ namespace KoLibri
     {
         private readonly CoreBasis.RelayHost _host;
 
-        internal RelayServer(CoreBasis.RelayHost host) => _host = host;
+        private readonly Action<RelayServer> _onDispose;
+
+        internal RelayServer(CoreBasis.RelayHost host, Action<RelayServer> onDispose)
+        {
+            _host = host;
+            _onDispose = onDispose;
+        }
 
         public Uri BaseUri => new(_host.Origin + "/");
         /// <summary>URL, die den Browser anmeldet und auf <paramref name="path"/> weiterleitet.</summary>
@@ -467,6 +554,7 @@ namespace KoLibri
         public ValueTask DisposeAsync()
         {
             _host.Dispose();
+            _onDispose(this);
             return ValueTask.CompletedTask;
         }
     }

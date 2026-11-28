@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using KoLibri.Extras;
 
@@ -46,9 +47,13 @@ public partial class KolibriMcpServer
         // Only market data is read. The account's meat is private account data (right account.status), so
         // it is not read here: the caller may pass availableMeat, and kol_mall_buy checks the real meat.
         await using var session = await _accounts.OpenAsync(role, cancellationToken).ConfigureAwait(false);
+        var accounts = await _accounts.Client.Accounts.ListAsync(cancellationToken).ConfigureAwait(false);
+        var ownNames = accounts.Select(a => a.PlayerName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var ownIds = accounts.Where(a => a.PlayerId.HasValue)
+            .Select(a => a.PlayerId!.Value.ToString(CultureInfo.InvariantCulture)).ToHashSet(StringComparer.Ordinal);
         var plan = await ItemArbitrageService.PlanAsync(
-            session, itemId, settings, NullableLongProperty(arguments, "availableMeat"),
-            refresh: BoolProperty(arguments, "forceRefresh"), cancellationToken: cancellationToken).ConfigureAwait(false);
+            session, itemId, settings, NullableLongProperty(arguments, "availableMeat"), ownNames,
+            refresh: BoolProperty(arguments, "forceRefresh"), cancellationToken: cancellationToken, ownStoreIds: ownIds).ConfigureAwait(false);
         return new
         {
             readOnly = true,

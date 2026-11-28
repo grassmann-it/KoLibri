@@ -1,6 +1,5 @@
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using KoLibri.Safety.Access;
@@ -10,13 +9,14 @@ namespace KoLibri.Desktop;
 /// <summary>The "Agents" page: approved AI clients, their limits, today's usage and a revoke button.</summary>
 public partial class MainWindow
 {
-    private void LoadAgents()
+    internal void LoadAgents(GrantStore? store = null, UsageLedger? ledger = null)
     {
         var list = this.FindControl<StackPanel>("AgentsList");
         if (list is null) return;
         list.Children.Clear();
-        var grants = new GrantStore().List();
-        var ledger = new UsageLedger();
+        store ??= new GrantStore();
+        var grants = store.List();
+        ledger ??= new UsageLedger();
         if (grants.Count == 0)
         {
             list.Children.Add(new TextBlock
@@ -27,10 +27,10 @@ public partial class MainWindow
             return;
         }
         foreach (var grant in grants.OrderByDescending(g => g.CreatedAt))
-            list.Children.Add(AgentCard(grant, ledger));
+            list.Children.Add(AgentCard(grant, store, ledger));
     }
 
-    private Control AgentCard(Grant grant, UsageLedger ledger)
+    private Control AgentCard(Grant grant, GrantStore store, UsageLedger ledger)
     {
         var now = DateTimeOffset.UtcNow;
         var state = grant.RevokedAt is not null ? "revoked" : grant.ExpiresAt <= now ? "expired" : "active";
@@ -57,8 +57,8 @@ public partial class MainWindow
             lines.Children.Add(new TextBlock { Text = $"• {right}: {string.Join(", ", parts)}", FontSize = 12 });
         }
 
-        var revoke = new Button { Content = "Revoke", VerticalAlignment = VerticalAlignment.Top, IsEnabled = state == "active", Tag = grant.Id };
-        revoke.Click += RevokeAgentClick;
+        var revoke = new Button { Content = "Revoke", VerticalAlignment = VerticalAlignment.Top, IsEnabled = state == "active" };
+        revoke.Click += async (_, _) => await RevokeAgentAsync(grant.Id, store, ledger);
         var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 12 };
         row.Children.Add(lines);
         Grid.SetColumn(revoke, 1);
@@ -66,12 +66,10 @@ public partial class MainWindow
         return new Border { Classes = { "card" }, Padding = new Thickness(12), Child = row };
     }
 
-    private void RevokeAgentClick(object? sender, RoutedEventArgs e)
-    {
-        if (sender is Button { Tag: string id })
+    private Task RevokeAgentAsync(string id, GrantStore store, UsageLedger ledger)
+        => RunBusyOperationAsync("Revoking agent grant", async cancellationToken =>
         {
-            new GrantStore().Revoke(id);
-            LoadAgents();
-        }
-    }
+            await Task.Run(() => store.Revoke(id, cancellationToken), cancellationToken);
+            LoadAgents(store, ledger);
+        }, refreshSidebar: false);
 }

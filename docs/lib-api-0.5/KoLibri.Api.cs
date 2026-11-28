@@ -65,8 +65,8 @@ namespace KoLibri
     public sealed class LimiterOptions
     {
         /// <summary>Mindestabstand zwischen zwei verändernden Requests (Lane Action, seriell).</summary>
-        public TimeSpan ActionInterval { get; init; } = TimeSpan.FromSeconds(1);
-        public TimeSpan ReadInterval { get; init; } = TimeSpan.FromMilliseconds(250);
+        public TimeSpan ActionInterval { get; init; } = TimeSpan.FromSeconds(2);
+        public TimeSpan ReadInterval { get; init; } = TimeSpan.FromSeconds(1);
         public int ReadConcurrency { get; init; } = 2;
         /// <summary>Höchstens so viele Requests je Sekunde (1–5; 0 = aus). Ergänzt in Schritt 3 (Desktop).</summary>
         public double MaxPerSecond { get; init; } = 2;
@@ -116,7 +116,10 @@ namespace KoLibri
         Task DeleteAsync(AccountId id, CancellationToken cancellationToken);
     }
 
-    public sealed record AccountRecord(Account Account, string? CookieHeader, string? Password, DateTimeOffset? ExpiresAt);
+    public sealed record AccountRecord(Account Account, string? CookieHeader, string? Password, DateTimeOffset? ExpiresAt)
+    {
+        public string? UserAgent { get; init; }
+    }
 
     public class KolibriException : Exception
     {
@@ -650,6 +653,7 @@ namespace KoLibri
     public sealed record MallListing(int StoreId, string StoreName, ItemRef Item, long UnitPrice, int Quantity, int? LimitPerDay)
     {
         /// <summary>False: KoL zeigte nicht, ob es ein Tageslimit gibt. Ergänzt in Schritt 3 (Arbitrage).</summary>
+        public string? SellerName { get; init; }
         public bool LimitKnown { get; init; } = true;
         public bool QuantityKnown { get; init; } = true;
     }

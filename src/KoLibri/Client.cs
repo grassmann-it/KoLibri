@@ -1,6 +1,7 @@
 using KoLibri.Internal;
 using CoreBasis = KoLibri.Core.Basis;
 using CoreMarkt = KoLibri.Core.Markt;
+using CoreSpiel = KoLibri.Core.Spiel;
 
 namespace KoLibri
 {
@@ -9,14 +10,18 @@ namespace KoLibri
     {
         private readonly List<KolibriSession> _sessions = new();
         private readonly object _gate = new();
-        private bool _disposed;
+        private volatile bool _disposed;
 
         private KolibriClient(KolibriOptions options)
         {
             Options = options;
             Policy = SessionPipeline.CreatePolicy(options.BaseUri);
             Limiter = SessionPipeline.CreateLimiter(options);
-            Store = options.AccountStore ?? new RoleAccountStore(options.StateDirectory);
+            StateDirectory = options.StateDirectory is { } directory ? Path.GetFullPath(directory) : null;
+            Store = options.AccountStore ?? new RoleAccountStore(StateDirectory);
+            DailyStore = new CoreSpiel.DailyDoneStore(
+                StateDirectory is { } state ? Path.Combine(state, "daily-done.json") : null,
+                clock: null, inMemory: StateDirectory is null && options.AccountStore is not null);
             Accounts = new AccountRegistry(this);
             Data = new GameData(options.DataDirectory);
             Events = new KolibriEvents();
@@ -30,7 +35,17 @@ namespace KoLibri
         }
 
         private readonly Lazy<(HttpClient Http, CoreMarkt.PricegunReadClient Client)> _pricegun;
-        internal CoreMarkt.PricegunReadClient Pricegun => _pricegun.Value.Client;
+        internal CoreMarkt.PricegunReadClient Pricegun
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    ThrowIfDisposed();
+                    return _pricegun.Value.Client;
+                }
+            }
+        }
 
         /// <summary>Erzeugt einen Client. Ohne Optionen: echte KoL-Server, Konten wie bisher im App-Data-Ordner.</summary>
         public static KolibriClient Create(KolibriOptions? options = null) => new(options ?? new KolibriOptions());
@@ -41,7 +56,9 @@ namespace KoLibri
         /// <summary>Events aller Sitzungen dieses Clients.</summary>
         public KolibriEvents Events { get; }
 
+        internal string? StateDirectory { get; }
         internal IAccountStore Store { get; }
+        internal CoreSpiel.DailyDoneStore DailyStore { get; }
         internal CoreBasis.KoLSecurityPolicy Policy { get; }
         internal CoreBasis.KoLRateLimiter Limiter { get; }
 
@@ -75,7 +92,7 @@ namespace KoLibri
             { HasSession = true };
             var record = new AccountRecord(account, login.CookieHeader, options.RememberPassword ? password : null, login.ExpiresAt);
             await SaveLoginAsync(record, cancellationToken).ConfigureAwait(false);
-            return Track(new KolibriSession(this, record, LoginUserAgent));
+            return await TrackAsync(new KolibriSession(this, record, LoginUserAgent)).ConfigureAwait(false);
         }
 
         /// <summary>Öffnet eine Sitzung mit gespeichertem Cookie. Id oder KoL-Name.</summary>
@@ -85,15 +102,23 @@ namespace KoLibri
             ThrowIfDisposed();
             var record = await FindRecordAsync(accountIdOrName, byIdOnly: false, cancellationToken).ConfigureAwait(false)
                 ?? throw new KolibriException($"No stored account '{accountIdOrName}'. Call LoginAsync first.");
-            if (string.IsNullOrWhiteSpace(record.CookieHeader))
+            var hasCookie = !string.IsNullOrWhiteSpace(record.CookieHeader);
+            if (!hasCookie && (string.IsNullOrEmpty(record.Password) || !Options.MayAutoReconnect))
+                throw new SessionExpiredException(record.Account.Id);
+
+            var userAgent = !string.IsNullOrWhiteSpace(record.UserAgent) ? record.UserAgent
+                : Options.UserAgent ?? (hasCookie ? CoreBasis.KoLUserAgent.LegacyValue : CoreBasis.KoLUserAgent.Value);
+            var session = new KolibriSession(this, record, userAgent);
+            try
             {
-                if (string.IsNullOrEmpty(record.Password) || !Options.MayAutoReconnect)
-                    throw new SessionExpiredException(record.Account.Id);
-                var session = Track(new KolibriSession(this, record, UserAgentFor(record.Account.Id)));
-                await session.ReconnectAsync(cancellationToken).ConfigureAwait(false);
-                return session;
+                if (!hasCookie) await session.ReconnectAsync(cancellationToken).ConfigureAwait(false);
             }
-            return Track(new KolibriSession(this, record, UserAgentFor(record.Account.Id)));
+            catch
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+            return await TrackAsync(session).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -101,7 +126,7 @@ namespace KoLibri
         /// Ergänzt in 0.5 Schritt 3: die CLI zeigt Preise auch ohne angemeldetes Konto.
         /// </summary>
         public Task<PriceHistory?> GetPriceHistoryAsync(ItemRef item, CancellationToken cancellationToken = default)
-            => Mall.FetchPriceHistoryAsync(this, item, cancellationToken);
+            => Mall.FetchPriceHistoryAsync(Pricegun, item, cancellationToken);
 
         public async ValueTask DisposeAsync()
         {
@@ -120,6 +145,7 @@ namespace KoLibri
 
         internal async Task<AccountRecord?> FindRecordAsync(string idOrName, bool byIdOnly, CancellationToken cancellationToken)
         {
+            ThrowIfDisposed();
             var records = await Store.LoadAsync(cancellationToken).ConfigureAwait(false);
             var key = idOrName.Trim();
             return records.FirstOrDefault(r => string.Equals(r.Account.Id.Value, key, StringComparison.OrdinalIgnoreCase))
@@ -129,15 +155,16 @@ namespace KoLibri
         /// <summary>Login request against login.php, through the same allowlist and HTTP handler as the sessions.</summary>
         internal async Task<(string? CookieHeader, DateTimeOffset? ExpiresAt)> LoginCoreAsync(string userName, string password, CancellationToken cancellationToken)
         {
-            var client = new CoreBasis.KoLLoginClient(new CoreBasis.KoLLoginOptions
-            {
-                BaseUri = Options.BaseUri,
-                UserAgent = LoginUserAgent,
-                Timeout = Options.RequestTimeout,
-                Security = Policy,
-            }, SessionPipeline.LoginHandlerFactory(this));
+            ThrowIfDisposed();
             try
             {
+                var client = new CoreBasis.KoLLoginClient(new CoreBasis.KoLLoginOptions
+                {
+                    BaseUri = Options.BaseUri,
+                    UserAgent = LoginUserAgent,
+                    Timeout = Options.RequestTimeout,
+                    Security = Policy,
+                }, SessionPipeline.LoginHandlerFactory(this));
                 var result = await client.LoginAsync(userName, password, rememberPassword: false, cancellationToken).ConfigureAwait(false);
                 return (result.Credentials.CookieHeader, result.Credentials.ExpiresAt);
             }
@@ -145,14 +172,25 @@ namespace KoLibri
             {
                 throw new KolibriException($"Login failed: {exception.Message}", exception);
             }
+            catch (CoreBasis.KoLSecurityException exception)
+            {
+                throw new KolibriException(exception.Message, exception);
+            }
         }
 
         private async Task<(int PlayerId, string Name)?> ReadIdentityAsync(AccountId id, string cookieHeader, CancellationToken cancellationToken)
         {
             using var http = SessionPipeline.CreateHttpClient(this, id, cookieHeader, LoginUserAgent, events: null);
-            var identity = await CoreBasis.KoLPwdHashResolver.TryReadIdentityAsync(http, cancellationToken).ConfigureAwait(false);
-            if (identity is null || !int.TryParse(identity.PlayerId, out var playerId)) return null;
-            return (playerId, identity.Name);
+            try
+            {
+                var identity = await CoreBasis.KoLPwdHashResolver.TryReadIdentityAsync(http, cancellationToken).ConfigureAwait(false);
+                if (identity is null || !int.TryParse(identity.PlayerId, out var playerId)) return null;
+                return (playerId, identity.Name);
+            }
+            catch (CoreBasis.KoLSecurityException exception)
+            {
+                throw new KolibriException(exception.Message, exception);
+            }
         }
 
         private static bool SamePlayer(Account stored, (int PlayerId, string Name) identity)
@@ -161,22 +199,48 @@ namespace KoLibri
         private static bool SameName(Account stored, string name)
             => string.Equals(stored.PlayerName, name.Trim(), StringComparison.OrdinalIgnoreCase);
 
-        internal string UserAgentFor(AccountId id)
-            => Options.UserAgent ?? (Store as RoleAccountStore)?.UserAgentFor(id) ?? CoreBasis.KoLUserAgent.Value;
-
         /// <summary>The User-Agent a new login sends. KoL ties the new session to it, so it is stored with the cookie.</summary>
         internal string LoginUserAgent => Options.UserAgent ?? CoreBasis.KoLUserAgent.Value;
 
         /// <summary>Saves the record of a fresh login together with the User-Agent that login used.</summary>
         internal Task SaveLoginAsync(AccountRecord record, CancellationToken cancellationToken)
-            => Store is RoleAccountStore roles
-                ? roles.SaveAsync(record, LoginUserAgent, cancellationToken)
-                : Store.SaveAsync(record, cancellationToken);
-
-        private KolibriSession Track(KolibriSession session)
         {
-            lock (_gate) _sessions.Add(session);
-            return session;
+            ThrowIfDisposed();
+            return Store is RoleAccountStore roles
+                ? roles.SaveAsync(record, LoginUserAgent, cancellationToken)
+                : Store.SaveAsync(record with { UserAgent = LoginUserAgent }, cancellationToken);
+        }
+
+        internal async Task<AccountRecord> SaveReconnectAsync(Account account, string? cookieHeader, DateTimeOffset? expiresAt,
+            CancellationToken cancellationToken)
+        {
+            ThrowIfDisposed();
+            if (Store is RoleAccountStore roles)
+                return await roles.SaveReconnectAsync(account, cookieHeader, LoginUserAgent, expiresAt, cancellationToken).ConfigureAwait(false);
+
+            var current = await FindRecordAsync(account.Id.Value, byIdOnly: true, cancellationToken).ConfigureAwait(false);
+            if (current is null || !SameReconnectPlayer(account, current.Account))
+                throw new SessionExpiredException(account.Id);
+            var renewed = current with { CookieHeader = cookieHeader, UserAgent = LoginUserAgent, ExpiresAt = expiresAt };
+            await Store.SaveAsync(renewed, cancellationToken).ConfigureAwait(false);
+            return renewed;
+        }
+
+        internal static bool SameReconnectPlayer(Account stored, Account current)
+            => current.PlayerId is { } known ? SamePlayer(stored, (known, current.PlayerName)) : SameName(stored, current.PlayerName);
+
+        private async Task<KolibriSession> TrackAsync(KolibriSession session)
+        {
+            lock (_gate)
+            {
+                if (!_disposed)
+                {
+                    _sessions.Add(session);
+                    return session;
+                }
+            }
+            await session.DisposeAsync().ConfigureAwait(false);
+            throw new ObjectDisposedException(nameof(KolibriClient));
         }
 
         internal void Forget(KolibriSession session)
@@ -184,7 +248,7 @@ namespace KoLibri
             lock (_gate) _sessions.Remove(session);
         }
 
-        private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+        internal void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
     }
 
     public sealed class KolibriOptions
@@ -265,6 +329,7 @@ namespace KoLibri
 
         public async Task<IReadOnlyList<Account>> ListAsync(CancellationToken cancellationToken = default)
         {
+            _client.ThrowIfDisposed();
             var records = await _client.Store.LoadAsync(cancellationToken).ConfigureAwait(false);
             return records.Select(ToAccount).ToArray();
         }
@@ -279,6 +344,9 @@ namespace KoLibri
 
         public async Task<Account> SetLabelAsync(AccountId id, string? label, IReadOnlyList<string>? tags = null, CancellationToken cancellationToken = default)
         {
+            _client.ThrowIfDisposed();
+            if (_client.Store is RoleAccountStore roles)
+                return await roles.SetLabelAsync(id, label, tags, cancellationToken).ConfigureAwait(false);
             var record = await RequireAsync(id, cancellationToken).ConfigureAwait(false);
             var updated = record with { Account = record.Account with { Label = label, Tags = tags ?? record.Account.Tags } };
             await _client.Store.SaveAsync(updated, cancellationToken).ConfigureAwait(false);
@@ -288,13 +356,22 @@ namespace KoLibri
         /// <summary>Vergisst Cookie und gespeichertes Passwort, behält das Konto.</summary>
         public async Task LogoutAsync(AccountId id, CancellationToken cancellationToken = default)
         {
+            _client.ThrowIfDisposed();
+            if (_client.Store is RoleAccountStore roles)
+            {
+                await roles.LogoutAsync(id, cancellationToken).ConfigureAwait(false);
+                return;
+            }
             var record = await RequireAsync(id, cancellationToken).ConfigureAwait(false);
             await _client.Store.SaveAsync(record with { CookieHeader = null, Password = null, ExpiresAt = null }, cancellationToken)
                 .ConfigureAwait(false);
         }
 
         public Task RemoveAsync(AccountId id, CancellationToken cancellationToken = default)
-            => _client.Store.DeleteAsync(id, cancellationToken);
+        {
+            _client.ThrowIfDisposed();
+            return _client.Store.DeleteAsync(id, cancellationToken);
+        }
 
         private async Task<AccountRecord> RequireAsync(AccountId id, CancellationToken cancellationToken)
             => await _client.FindRecordAsync(id.Value, byIdOnly: true, cancellationToken).ConfigureAwait(false)
@@ -316,7 +393,11 @@ namespace KoLibri
         Task DeleteAsync(AccountId id, CancellationToken cancellationToken);
     }
 
-    public sealed record AccountRecord(Account Account, string? CookieHeader, string? Password, DateTimeOffset? ExpiresAt);
+    public sealed record AccountRecord(Account Account, string? CookieHeader, string? Password, DateTimeOffset? ExpiresAt)
+    {
+        /// <summary>User-Agent of the login that issued the cookie. Account stores should persist both together.</summary>
+        public string? UserAgent { get; init; }
+    }
 
     public class KolibriException : Exception
     {
@@ -346,7 +427,9 @@ namespace KoLibri
     /// <summary>Sitzung abgelaufen und kein gespeichertes Passwort für ein automatisches Reconnect.</summary>
     public sealed class SessionExpiredException : KolibriException
     {
-        public SessionExpiredException(AccountId account) : base("Session expired.") => Account = account;
+        public SessionExpiredException(AccountId account) : this(account, null) { }
+
+        internal SessionExpiredException(AccountId account, Exception? inner) : base("Session expired.", inner) => Account = account;
         public AccountId Account { get; }
     }
 

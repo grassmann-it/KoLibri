@@ -98,7 +98,7 @@ public sealed class SafetyAndDailyTests
     public async Task Deleting_mail_binds_the_folder_as_well_as_the_message_id()
     {
         var kol = new FakeKol();
-        var guard = new ApprovalGuard(new HashSet<GuardedActionKind> { GuardedActionKind.Other }, TimeSpan.FromMinutes(5));
+        var guard = new ApprovalGuard(new HashSet<GuardedActionKind> { GuardedActionKind.SendMail }, TimeSpan.FromMinutes(5));
         await using var client = TestClient.Create(kol, guard: guard);
         await using var session = await client.OpenAsync("main");
         var inbox = await Assert.ThrowsAsync<ActionDeniedException>(() => session.Mail.DeleteAsync(MailFolder.Inbox, "123"));
@@ -335,8 +335,12 @@ public sealed class SafetyAndDailyTests
         {
             Assert.False((await guard.CheckAsync(buy, default)).Allowed);
             Assert.False((await guard.CheckAsync(run, default)).Allowed);
-            Assert.True((await guard.CheckAsync(buy with { Meat = long.MaxValue - 1 }, default)).Allowed);
-            Assert.True((await guard.CheckAsync(run with { Quantity = int.MaxValue - 1 }, default)).Allowed);
+            var fittingBuy = buy with { Meat = long.MaxValue - 1 };
+            var fittingRun = run with { Quantity = int.MaxValue - 1 };
+            Assert.True((await guard.CheckAsync(fittingBuy, default)).Allowed);
+            Assert.True((await guard.CheckAsync(fittingRun, default)).Allowed);
+            await guard.CompletedAsync(fittingBuy, succeeded: false, default);
+            await guard.CompletedAsync(fittingRun, succeeded: false, default);
         }
 
         var unitPrice = new BudgetGuard([new Budget(Main, long.MaxValue, MaxUnitPrice: 100)], ledger);

@@ -17,14 +17,19 @@ public sealed class DailyDoneStore
     public const string HermitClovers = "hermit-clovers";
     public static string MemeBuy(string itemName) => "meme-buy:" + itemName.ToLowerInvariant();
 
-    private readonly string _path;
+    private readonly string? _path;
+    private readonly Dictionary<string, string> _memory = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _actionGates = new();
     private readonly TimeProvider _clock;
     private readonly object _gate = new();
 
     public DailyDoneStore(string? path = null, TimeProvider? clock = null)
+        : this(path, clock, inMemory: false) { }
+
+    internal DailyDoneStore(string? path, TimeProvider? clock, bool inMemory)
     {
         _clock = clock ?? TimeProvider.System;
-        _path = path ?? Path.Combine(
+        _path = inMemory ? null : path ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "KoLibri", "daily-done.json");
     }
@@ -76,8 +81,14 @@ public sealed class DailyDoneStore
     internal DateTimeOffset Now => _clock.GetUtcNow();
 
     // Separate from the marker file lock so callers can read and update markers during the action.
-    internal async Task<FileStream> LockActionAsync(string action, CancellationToken cancellationToken)
+    internal async Task<IDisposable> LockActionAsync(string action, CancellationToken cancellationToken)
     {
+        if (_path is null)
+        {
+            var gate = _actionGates.GetOrAdd(action, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return new ActionLease(gate);
+        }
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_path))!);
         var lockPath = $"{_path}.{action}.lock";
         var deadline = DateTime.UtcNow.AddSeconds(10);
@@ -90,6 +101,16 @@ public sealed class DailyDoneStore
         }
     }
 
+    private sealed class ActionLease(SemaphoreSlim gate) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0) gate.Release();
+        }
+    }
+
     private static string Key(string account, string action) => $"{account.ToLowerInvariant()}|{action}";
 
     /// <summary>Reads, changes and writes the marker file as one step that is serialized across processes
@@ -97,6 +118,7 @@ public sealed class DailyDoneStore
     /// overwrite each other's markers.</summary>
     private T Transact<T>(Func<Dictionary<string, string>, T> body, bool write)
     {
+        if (_path is null) return body(_memory);
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_path))!);
         using var gate = AcquireLock();
         var map = Load();
@@ -127,7 +149,7 @@ public sealed class DailyDoneStore
         try
         {
             return File.Exists(_path)
-                ? JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(_path)) ?? new()
+                ? JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(_path!)) ?? new()
                 : new();
         }
         catch (Exception ex) when (ex is IOException or JsonException)

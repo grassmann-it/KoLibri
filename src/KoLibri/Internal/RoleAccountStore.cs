@@ -11,27 +11,28 @@ namespace KoLibri.Internal;
 /// </summary>
 internal sealed class RoleAccountStore : IAccountStore
 {
-    private readonly CoreBasis.AccountSessionManager _manager;
+    private readonly string _accountsPath;
     private readonly string _labelsPath;
-    private readonly object _labelsGate = new();
-    private readonly Dictionary<string, string?> _userAgents = new(StringComparer.OrdinalIgnoreCase);
+    private readonly string? _secretsPath;
 
     public RoleAccountStore(string? stateDirectory)
     {
         if (stateDirectory is null)
         {
-            _manager = CoreBasis.AccountSessionManager.CreateDefault();
-            _labelsPath = Path.Combine(Path.GetDirectoryName(CoreBasis.JsonFileAccountStore.DefaultPath())!, "kolibri-account-labels.json");
+            _accountsPath = CoreBasis.JsonFileAccountStore.DefaultPath();
+            _labelsPath = Path.Combine(Path.GetDirectoryName(_accountsPath)!, "kolibri-account-labels.json");
         }
         else
         {
             var root = Path.GetFullPath(stateDirectory);
-            _manager = new CoreBasis.AccountSessionManager(
-                new CoreBasis.JsonFileAccountStore(Path.Combine(root, "accounts.json")),
-                new CoreBasis.FileSecretStore(Path.Combine(root, "secrets")));
+            _accountsPath = Path.Combine(root, "accounts.json");
+            _secretsPath = Path.Combine(root, "secrets");
             _labelsPath = Path.Combine(root, "account-labels.json");
         }
     }
+
+    private CoreBasis.AccountSessionManager CreateManager() =>
+        new(new CoreBasis.JsonFileAccountStore(_accountsPath), new CoreBasis.FileSecretStore(_secretsPath));
 
     public static string IdOf(CoreBasis.AccountRole role) => role == CoreBasis.AccountRole.Main ? "main" : "mallbot";
 
@@ -44,33 +45,39 @@ internal sealed class RoleAccountStore : IAccountStore
             "Pass LoginOptions.AccountId = \"main\" or \"mallbot\", or set KolibriOptions.AccountStore.")
     };
 
-    public string? UserAgentFor(AccountId id)
-    {
-        lock (_userAgents) return _userAgents.TryGetValue(id.Value, out var agent) ? agent : null;
-    }
-
     public async Task<IReadOnlyList<AccountRecord>> LoadAsync(CancellationToken cancellationToken)
     {
-        await _manager.InitializeAsync(cancellationToken).ConfigureAwait(false);
-        var labels = ReadLabels();
+        using var fileLock = await LockAsync(cancellationToken).ConfigureAwait(false);
+        return await LoadAsync(CreateManager(), ReadLabels(), cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<IReadOnlyList<AccountRecord>> LoadAsync(CoreBasis.AccountSessionManager manager,
+        Dictionary<string, LabelEntry> labels, CancellationToken cancellationToken)
+    {
         var result = new List<AccountRecord>();
-        foreach (var role in Enum.GetValues<CoreBasis.AccountRole>())
+        var profiles = await manager.GetAccountsAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var profile in profiles.OrderBy(profile => profile.Role))
         {
-            var profile = await _manager.GetProfileAsync(role, cancellationToken).ConfigureAwait(false);
-            if (profile is null) continue;
-            var session = await _manager.GetSessionAsync(role, includeExpired: true, cancellationToken).ConfigureAwait(false);
-            var id = IdOf(role);
-            labels.TryGetValue(id, out var label);
-            lock (_userAgents) _userAgents[id] = session?.Credentials.UserAgent;
-            var account = new Account(
-                new AccountId(id),
-                profile.DisplayName,
-                int.TryParse(profile.PlayerId, out var playerId) ? playerId : null,
-                label?.Label,
-                label?.Tags ?? new[] { id });
-            result.Add(new AccountRecord(account, session?.Credentials.CookieHeader, session?.Credentials.Password, session?.Credentials.ExpiresAt));
+            var credentials = (await manager.GetSessionAsync(profile.Role, includeExpired: true, cancellationToken).ConfigureAwait(false))?.Credentials;
+            result.Add(ToRecord(profile, credentials, labels));
         }
         return result;
+    }
+
+    private static AccountRecord ToRecord(CoreBasis.AccountProfile profile, CoreBasis.AccountCredentials? credentials,
+        Dictionary<string, LabelEntry> labels)
+    {
+        var id = IdOf(profile.Role);
+        labels.TryGetValue(id, out var label);
+        var account = new Account(new AccountId(id), profile.DisplayName,
+            int.TryParse(profile.PlayerId, out var playerId) ? playerId : null, label?.Label, label?.Tags ?? new[] { id });
+        var userAgent = credentials?.UserAgent;
+        if (string.IsNullOrWhiteSpace(userAgent) && !string.IsNullOrWhiteSpace(credentials?.CookieHeader))
+            userAgent = CoreBasis.KoLUserAgent.LegacyValue;
+        return new AccountRecord(account, credentials?.CookieHeader, credentials?.Password, credentials?.ExpiresAt)
+        {
+            UserAgent = userAgent
+        };
     }
 
     public Task SaveAsync(AccountRecord record, CancellationToken cancellationToken)
@@ -78,18 +85,24 @@ internal sealed class RoleAccountStore : IAccountStore
 
     /// <summary>
     /// Saves a record. <paramref name="loginUserAgent"/> is the User-Agent of the login that produced the cookie:
-    /// KoL ties a session to it, so it replaces the stored one. Without it the stored User-Agent is kept.
+    /// KoL ties a session to it. For the same cookie, the record or existing credentials can supply it.
     /// </summary>
     internal async Task SaveAsync(AccountRecord record, string? loginUserAgent, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(record);
         var role = RoleOf(record.Account.Id);
-        await _manager.InitializeAsync(cancellationToken).ConfigureAwait(false);
-        var current = await _manager.GetProfileAsync(role, cancellationToken).ConfigureAwait(false);
+        using var fileLock = await LockAsync(cancellationToken).ConfigureAwait(false);
+        var labels = ReadLabels();
+        var manager = CreateManager();
+        var current = await manager.GetProfileAsync(role, cancellationToken).ConfigureAwait(false);
+        var hasCredentials = !string.IsNullOrWhiteSpace(record.CookieHeader) || !string.IsNullOrEmpty(record.Password);
+        var previous = hasCredentials
+            ? (await manager.GetSessionAsync(role, includeExpired: true, cancellationToken).ConfigureAwait(false))?.Credentials
+            : null;
         var playerId = record.Account.PlayerId?.ToString(System.Globalization.CultureInfo.InvariantCulture);
         if (current is null || current.DisplayName != record.Account.PlayerName || current.PlayerId != (playerId ?? current.PlayerId))
         {
-            await _manager.SetProfileAsync(new CoreBasis.AccountProfile
+            await manager.SetProfileAsync(new CoreBasis.AccountProfile
             {
                 Id = current?.Id ?? IdOf(role),
                 DisplayName = record.Account.PlayerName,
@@ -99,35 +112,80 @@ internal sealed class RoleAccountStore : IAccountStore
                 Enabled = true
             }, cancellationToken).ConfigureAwait(false);
         }
-        if (string.IsNullOrWhiteSpace(record.CookieHeader) && string.IsNullOrEmpty(record.Password))
+        if (!hasCredentials)
         {
-            await _manager.ClearCredentialsAsync(role, cancellationToken).ConfigureAwait(false);
+            await manager.ClearCredentialsAsync(role, cancellationToken).ConfigureAwait(false);
         }
         else
         {
-            var previous = await _manager.GetSessionAsync(role, includeExpired: true, cancellationToken).ConfigureAwait(false);
-            var userAgent = loginUserAgent ?? previous?.Credentials.UserAgent ?? CoreBasis.KoLUserAgent.Value;
-            await _manager.SetCredentialsAsync(role, new CoreBasis.AccountCredentials
+            var sameCookie = previous?.CookieHeader == record.CookieHeader;
+            var userAgent = loginUserAgent ?? record.UserAgent ?? (sameCookie ? previous?.UserAgent : null);
+            await manager.SetCredentialsAsync(role, new CoreBasis.AccountCredentials
             {
                 CookieHeader = record.CookieHeader,
-                AccessToken = previous?.Credentials.AccessToken ?? SessionToken(record.CookieHeader),
+                AccessToken = (sameCookie ? previous?.AccessToken : null) ?? SessionToken(record.CookieHeader),
                 Username = record.Account.PlayerName,
                 Password = record.Password,
                 UserAgent = userAgent,
                 ExpiresAt = record.ExpiresAt
             }, cancellationToken).ConfigureAwait(false);
-            lock (_userAgents) _userAgents[IdOf(role)] = userAgent;
         }
-        WriteLabel(IdOf(role), record.Account.Label, record.Account.Tags);
+        WriteLabel(labels, IdOf(role), record.Account.Label, record.Account.Tags);
+    }
+
+    internal async Task<AccountRecord> SaveReconnectAsync(Account account, string? cookieHeader, string userAgent,
+        DateTimeOffset? expiresAt, CancellationToken cancellationToken)
+    {
+        var role = RoleOf(account.Id);
+        using var fileLock = await LockAsync(cancellationToken).ConfigureAwait(false);
+        var labels = ReadLabels();
+        var manager = CreateManager();
+        var current = await manager.GetSessionAsync(role, includeExpired: true, cancellationToken).ConfigureAwait(false);
+        if (current is null || !KolibriClient.SameReconnectPlayer(account, ToRecord(current.Profile, current.Credentials, labels).Account))
+            throw new SessionExpiredException(account.Id);
+        var credentials = current.Credentials with
+        {
+            CookieHeader = cookieHeader,
+            AccessToken = (current.Credentials.CookieHeader == cookieHeader ? current.Credentials.AccessToken : null)
+                ?? SessionToken(cookieHeader),
+            UserAgent = userAgent,
+            ExpiresAt = expiresAt
+        };
+        await manager.SetCredentialsAsync(role, credentials, cancellationToken).ConfigureAwait(false);
+        return ToRecord(current.Profile, credentials, labels);
+    }
+
+    internal async Task<Account> SetLabelAsync(AccountId id, string? label, IReadOnlyList<string>? tags, CancellationToken cancellationToken)
+    {
+        var role = RoleOf(id);
+        using var fileLock = await LockAsync(cancellationToken).ConfigureAwait(false);
+        var labels = ReadLabels();
+        var records = await LoadAsync(CreateManager(), labels, cancellationToken).ConfigureAwait(false);
+        var record = records.FirstOrDefault(r => r.Account.Id.Value == IdOf(role))
+            ?? throw new KolibriException($"No stored account '{id}'.");
+        var account = record.Account with { Label = label, Tags = tags ?? record.Account.Tags };
+        WriteLabel(labels, IdOf(role), label, account.Tags);
+        return AccountRegistry.ToAccount(record with { Account = account });
+    }
+
+    internal async Task LogoutAsync(AccountId id, CancellationToken cancellationToken)
+    {
+        var role = RoleOf(id);
+        using var fileLock = await LockAsync(cancellationToken).ConfigureAwait(false);
+        var manager = CreateManager();
+        if (await manager.GetProfileAsync(role, cancellationToken).ConfigureAwait(false) is null)
+            throw new KolibriException($"No stored account '{id}'.");
+        await manager.ClearCredentialsAsync(role, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task DeleteAsync(AccountId id, CancellationToken cancellationToken)
     {
         var role = RoleOf(id);
-        await _manager.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        using var fileLock = await LockAsync(cancellationToken).ConfigureAwait(false);
+        var labels = ReadLabels();
         // 0.4's store cannot drop a role profile; removing forgets the secret, which ends every session.
-        await _manager.ClearCredentialsAsync(role, cancellationToken).ConfigureAwait(false);
-        WriteLabel(IdOf(role), null, null);
+        await CreateManager().ClearCredentialsAsync(role, cancellationToken).ConfigureAwait(false);
+        WriteLabel(labels, IdOf(role), null, null);
     }
 
     /// <summary>0.4 kept the session cookie value as access token; the secret store requires one of token or password.</summary>
@@ -145,33 +203,44 @@ internal sealed class RoleAccountStore : IAccountStore
 
     private Dictionary<string, LabelEntry> ReadLabels()
     {
-        lock (_labelsGate)
+        try
         {
-            try
-            {
-                if (!File.Exists(_labelsPath)) return new(StringComparer.OrdinalIgnoreCase);
-                return JsonSerializer.Deserialize<Dictionary<string, LabelEntry>>(File.ReadAllText(_labelsPath))
-                       is { } map ? new(map, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
-            }
-            catch (Exception exception) when (exception is IOException or JsonException)
-            {
-                return new(StringComparer.OrdinalIgnoreCase);
-            }
+            var map = JsonSerializer.Deserialize<Dictionary<string, LabelEntry>>(File.ReadAllText(_labelsPath))
+                ?? throw new JsonException("Account labels must be a JSON object.");
+            if (map.Values.Any(label => label is null)) throw new JsonException("Account labels contain an empty entry.");
+            return new(map, StringComparer.OrdinalIgnoreCase);
         }
+        catch (FileNotFoundException) { return new(StringComparer.OrdinalIgnoreCase); }
+        catch (DirectoryNotFoundException) { return new(StringComparer.OrdinalIgnoreCase); }
     }
 
-    private void WriteLabel(string id, string? label, IReadOnlyList<string>? tags)
+    private void WriteLabel(Dictionary<string, LabelEntry> map, string id, string? label, IReadOnlyList<string>? tags)
     {
-        lock (_labelsGate)
+        var defaultTags = tags is null || (tags.Count == 1 && tags[0] == id) || tags.Count == 0;
+        if (label is null && defaultTags) map.Remove(id);
+        else map[id] = new LabelEntry(label, tags?.ToArray());
+        var temp = $"{_labelsPath}.{Guid.NewGuid():N}.tmp";
+        try
         {
-            var map = ReadLabels();
-            var defaultTags = tags is null || (tags.Count == 1 && tags[0] == id) || tags.Count == 0;
-            if (label is null && defaultTags) map.Remove(id);
-            else map[id] = new LabelEntry(label, tags?.ToArray());
-            Directory.CreateDirectory(Path.GetDirectoryName(_labelsPath)!);
-            var temp = _labelsPath + ".tmp";
             File.WriteAllText(temp, JsonSerializer.Serialize(map));
             File.Move(temp, _labelsPath, overwrite: true);
+        }
+        finally { File.Delete(temp); }
+    }
+
+    private async Task<FileStream> LockAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(Path.GetDirectoryName(_accountsPath)!);
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try { return new FileStream(_accountsPath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(25, cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 }

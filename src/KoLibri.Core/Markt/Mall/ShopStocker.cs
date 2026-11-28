@@ -62,14 +62,16 @@ public static class ShopStocker
 
         ListItemResult result;
         try { result = await lister.ListAsync(credentials, itemId, price, quantity, dailyLimit, cancellationToken).ConfigureAwait(false); }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException)
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException
+            && KoLHtmlResponseClassifier.IsActionFailure(e, cancellationToken))
         {
             return new(true, false, true, $"The store request got no usable answer ({e.Message}); check the store before repeating.",
                 itemId, quantity, price, qtyBefore, null, null, null);
         }
         IReadOnlyList<OwnShopListing> after;
         try { after = await readShop(cancellationToken).ConfigureAwait(false); }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException)
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException
+            && KoLHtmlResponseClassifier.IsActionFailure(e, cancellationToken))
         {
             return new(true, false, true, $"The store was not readable after the request ({e.Message}); check it before repeating.",
                 itemId, quantity, price, qtyBefore, null, null, result.Message);

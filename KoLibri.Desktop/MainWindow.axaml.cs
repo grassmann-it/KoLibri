@@ -540,20 +540,21 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         return true;
     }
 
-    private Task RunBusyOperationAsync(string operation, Func<CancellationToken, Task> action)
+    private Task RunBusyOperationAsync(string operation, Func<CancellationToken, Task> action, bool refreshSidebar = true)
     {
         // A second request while one runs is refused (BusyBlocked says so in the status bar and the log);
         // it must never share the running task, or its action would silently be dropped as "done".
         if (BusyBlocked())
             return Task.CompletedTask;
 
-        _busyTask = ExecuteBusyOperationAsync(operation, action);
+        _busyTask = ExecuteBusyOperationAsync(operation, action, refreshSidebar);
         return _busyTask;
     }
 
     private async Task ExecuteBusyOperationAsync(
         string operation,
-        Func<CancellationToken, Task> action)
+        Func<CancellationToken, Task> action,
+        bool refreshSidebar)
     {
         using var cancellation = new CancellationTokenSource();
         _refreshCancellation = cancellation;
@@ -583,7 +584,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             SetBusy(false);
             if (string.Equals(_statusText?.Text, loading, StringComparison.Ordinal))
                 SetStatus(cancellation.IsCancellationRequested ? $"{operation} cancelled." : "Ready.");
-            _ = RefreshSidebarAsync();
+            if (refreshSidebar) _ = RefreshSidebarAsync();
         }
     }
 

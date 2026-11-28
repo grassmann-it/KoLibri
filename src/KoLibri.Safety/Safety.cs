@@ -7,7 +7,7 @@ namespace KoLibri.Safety
 {
     internal interface ITransactionalGuard
     {
-        ValueTask<(GuardDecision Decision, Action? Rollback)> CheckWithRollbackAsync(GuardedAction action, CancellationToken cancellationToken);
+        ValueTask<(GuardDecision Decision, Action? Rollback)> CheckWithRollbackAsync(GuardedAction action, Guid scope, CancellationToken cancellationToken);
     }
 
     /// <summary>Kombiniert mehrere Guards; der erste Deny gewinnt.</summary>
@@ -22,13 +22,13 @@ namespace KoLibri.Safety
         }
 
         public async ValueTask<GuardDecision> CheckAsync(GuardedAction action, CancellationToken cancellationToken)
-            => (await CheckWithRollbackAsync(action, cancellationToken).ConfigureAwait(false)).Decision;
+            => (await CheckWithRollbackAsync(action, Guid.NewGuid(), cancellationToken).ConfigureAwait(false)).Decision;
 
-        ValueTask<(GuardDecision Decision, Action? Rollback)> ITransactionalGuard.CheckWithRollbackAsync(GuardedAction action, CancellationToken cancellationToken)
-            => CheckWithRollbackAsync(action, cancellationToken);
+        ValueTask<(GuardDecision Decision, Action? Rollback)> ITransactionalGuard.CheckWithRollbackAsync(GuardedAction action, Guid scope, CancellationToken cancellationToken)
+            => CheckWithRollbackAsync(action, scope, cancellationToken);
 
         private async ValueTask<(GuardDecision Decision, Action? Rollback)> CheckWithRollbackAsync(
-            GuardedAction action, CancellationToken cancellationToken)
+            GuardedAction action, Guid scope, CancellationToken cancellationToken)
         {
             List<Action>? rollbacks = null;
             var allowed = false;
@@ -38,7 +38,7 @@ namespace KoLibri.Safety
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var (decision, rollback) = guard is ITransactionalGuard transactional
-                        ? await transactional.CheckWithRollbackAsync(action, cancellationToken).ConfigureAwait(false)
+                        ? await transactional.CheckWithRollbackAsync(action, scope, cancellationToken).ConfigureAwait(false)
                         : (await guard.CheckAsync(action, cancellationToken).ConfigureAwait(false), null);
                     if (!decision.Allowed) return (decision, null);
                     if (rollback is not null) (rollbacks ??= new()).Add(rollback);
@@ -114,6 +114,7 @@ namespace KoLibri.Safety
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                using var fileLock = Json.Lock(_path);
                 var grants = Load().Where(g => !Same(g, grant.Subject, grant.Account)).Append(grant).ToList();
                 Store(grants);
             }
@@ -123,7 +124,11 @@ namespace KoLibri.Safety
         public async Task RevokeAsync(string subject, AccountId account, CancellationToken cancellationToken)
         {
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try { Store(Load().Where(g => !Same(g, subject, account)).ToList()); }
+            try
+            {
+                using var fileLock = Json.Lock(_path);
+                Store(Load().Where(g => !Same(g, subject, account)).ToList());
+            }
             finally { _gate.Release(); }
         }
 
@@ -135,8 +140,7 @@ namespace KoLibri.Safety
 
         private List<Grant> Load()
         {
-            if (!File.Exists(_path)) return new();
-            var rows = JsonSerializer.Deserialize<List<Row>>(File.ReadAllText(_path), Json.Options) ?? new();
+            var rows = Json.ReadList<Row>(_path, Json.Options);
             return rows.Select(r => new Grant(r.Subject, new AccountId(r.Account), r.Rights, r.ExpiresAt)
             {
                 MeatPerDay = r.MeatPerDay,
@@ -152,7 +156,7 @@ namespace KoLibri.Safety
     }
 
     /// <summary>Lehnt Aktionen ab, für die der Subject keinen Grant hat (heute AccessGate).</summary>
-    public sealed class GrantGuard : IActionGuard
+    public sealed class GrantGuard : IActionGuard, ITransactionalGuard
     {
         private readonly string _subject;
         private readonly IGrantStore _grants;
@@ -167,6 +171,12 @@ namespace KoLibri.Safety
         }
 
         public async ValueTask<GuardDecision> CheckAsync(GuardedAction action, CancellationToken cancellationToken)
+            => (await CheckWithRollbackAsync(action, Guid.NewGuid(), cancellationToken).ConfigureAwait(false)).Decision;
+
+        ValueTask<(GuardDecision Decision, Action? Rollback)> ITransactionalGuard.CheckWithRollbackAsync(GuardedAction action, Guid scope, CancellationToken cancellationToken)
+            => CheckWithRollbackAsync(action, scope, cancellationToken);
+
+        private async ValueTask<(GuardDecision Decision, Action? Rollback)> CheckWithRollbackAsync(GuardedAction action, Guid scope, CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(action);
             var now = DateTimeOffset.UtcNow;
@@ -174,29 +184,17 @@ namespace KoLibri.Safety
                 .FirstOrDefault(g => string.Equals(g.Subject, _subject, StringComparison.Ordinal)
                                      && string.Equals(g.Account.Value, action.Account.Value, StringComparison.OrdinalIgnoreCase)
                                      && (g.ExpiresAt is null || g.ExpiresAt > now));
-            if (grant is null) return GuardDecision.Deny($"'{_subject}' has no grant for account '{action.Account}'.");
+            if (grant is null) return (GuardDecision.Deny($"'{_subject}' has no grant for account '{action.Account}'."), null);
             var needed = Needed(action.Kind);
             if ((grant.Rights & needed) != needed)
-                return GuardDecision.Deny($"'{_subject}' may not do {action.Kind} on '{action.Account}' (needs {needed}).");
-            if (grant.MeatPerDay is { } meatLimit && action.Meat > 0)
-            {
-                var spent = _ledger.MeatSpentToday(action.Account);
-                if (meatLimit < 0 || action.Meat > meatLimit || spent > meatLimit - action.Meat)
-                    return GuardDecision.Deny($"The grant allows {meatLimit} Meat per day; {spent} are spent.");
-            }
-            var turns = UsageLedger.Turns(action);
-            if (grant.TurnsPerDay is { } turnLimit && turns > 0)
-            {
-                var used = _ledger.TurnsSpentToday(action.Account);
-                if (turnLimit < 0 || turns > turnLimit || used > turnLimit - turns)
-                    return GuardDecision.Deny($"The grant allows {turnLimit} turns per day; {used} are used.");
-            }
-            return GuardDecision.Allow;
+                return (GuardDecision.Deny($"'{_subject}' may not do {action.Kind} on '{action.Account}' (needs {needed})."), null);
+            cancellationToken.ThrowIfCancellationRequested();
+            return _ledger.Reserve(action, scope, grant.MeatPerDay, grant.TurnsPerDay);
         }
 
         public ValueTask CompletedAsync(GuardedAction action, bool succeeded, CancellationToken cancellationToken)
         {
-            if (succeeded) _ledger.RecordOnce(action);
+            _ledger.Settle(action, succeeded);
             return ValueTask.CompletedTask;
         }
 
@@ -218,8 +216,9 @@ namespace KoLibri.Safety
     public sealed class UsageLedger
     {
         private readonly string _path;
-        private readonly object _gate = new();
-        private readonly ConditionalWeakTable<GuardedAction, object> _recorded = new();
+        // Composite guards can share one file through separate ledger instances. The same action
+        // owns just one reservation in that file and each guard still checks its own limits.
+        private static readonly ConditionalWeakTable<GuardedAction, ReservationId> Reservations = new();
         private readonly Func<DateTimeOffset> _now;
 
         public UsageLedger(string path) : this(path, () => DateTimeOffset.UtcNow) { }
@@ -238,59 +237,95 @@ namespace KoLibri.Safety
         {
             ArgumentOutOfRangeException.ThrowIfNegative(meat);
             ArgumentOutOfRangeException.ThrowIfNegative(turns);
-            lock (_gate)
-            {
-                using var fileLock = Json.Lock(_path);
-                var map = Load();
-                var day = KolDay(_now());
-                foreach (var stale in map.Keys.Where(k => !k.StartsWith(day + "|", StringComparison.Ordinal)).ToList()) map.Remove(stale);
-                var key = Key(day, account);
-                var current = map.TryGetValue(key, out var row) ? row : new Usage(0, 0);
-                map[key] = new Usage(checked(current.Meat + meat), checked(current.Turns + turns));
-                Json.WriteAtomic(_path, JsonSerializer.Serialize(map, Json.Options));
-            }
+            using var fileLock = Json.Lock(_path);
+            var map = LoadToday(out var day);
+            var key = Key(day, account);
+            var current = Current(map, key);
+            map[key] = current with { Meat = checked(current.Meat + meat), Turns = checked(current.Turns + turns) };
+            Save(map);
         }
 
-        /// <summary>Records an action once, even when several guards over the same ledger report it.</summary>
-        internal void RecordOnce(GuardedAction action)
+        internal (GuardDecision Decision, Action? Rollback) Reserve(GuardedAction action, Guid scope, long? meatLimit, int? turnLimit)
         {
-            lock (_gate)
-            {
-                if (_recorded.TryGetValue(action, out _)) return;
-                _recorded.Add(action, new object());
-            }
             var meat = Math.Max(0, action.Meat);
-            var turns = Turns(action);
-            if (meat > 0 || turns > 0) Record(action.Account, meat, turns);
+            var turns = action.Kind == GuardedActionKind.Adventure ? Math.Max(1, action.Quantity) : 0;
+            if (meat == 0 && turns == 0) return (GuardDecision.Allow, null);
+
+            var id = Reservations.GetValue(action, _ => new ReservationId(Guid.NewGuid())).Value;
+            using var fileLock = Json.Lock(_path);
+            var map = LoadToday(out var day);
+            var key = Key(day, action.Account);
+            var current = Current(map, key);
+            var holds = current.Holds ?? new();
+            var exists = holds.TryGetValue(id, out var reservation);
+            if (exists && reservation!.Scope != scope)
+                return (GuardDecision.Deny("This action already has an active reservation."), null);
+            var usedMeat = checked(current.Meat + holds.Where(h => h.Key != id).Sum(h => h.Value.Meat));
+            var usedTurns = checked(current.Turns + holds.Where(h => h.Key != id).Sum(h => h.Value.Turns));
+            if (meat > 0 && (meat > (meatLimit ?? long.MaxValue) || usedMeat > (meatLimit ?? long.MaxValue) - meat))
+                return (GuardDecision.Deny($"Daily Meat budget for '{action.Account}' would be exceeded ({usedMeat} spent or reserved, {meat} requested)."), null);
+            if (turns > 0 && (turns > (turnLimit ?? int.MaxValue) || usedTurns > (turnLimit ?? int.MaxValue) - turns))
+                return (GuardDecision.Deny($"Daily turn budget for '{action.Account}' would be exceeded ({usedTurns} spent or reserved, {turns} requested)."), null);
+            if (exists) return (GuardDecision.Allow, null);
+            holds.Add(id, new Hold(scope, meat, turns));
+            map[key] = current with { Holds = holds };
+            Save(map);
+            return (GuardDecision.Allow, () => Settle(action, succeeded: false, scope));
         }
 
-        internal static int Turns(GuardedAction action) => action.Kind == GuardedActionKind.Adventure ? Math.Max(1, action.Quantity) : 0;
+        internal void Settle(GuardedAction action, bool succeeded, Guid? scope = null)
+        {
+            if (!Reservations.TryGetValue(action, out var id)) return;
+            using var fileLock = Json.Lock(_path);
+            var map = Load();
+            foreach (var (key, row) in map)
+            {
+                if (row.Holds is null || !row.Holds.TryGetValue(id.Value, out var cost)
+                    || (scope is not null && scope != cost.Scope)) continue;
+                row.Holds.Remove(id.Value);
+                map[key] = succeeded
+                    ? row with { Meat = checked(row.Meat + cost.Meat), Turns = checked(row.Turns + cost.Turns) }
+                    : row;
+                Save(map);
+                break;
+            }
+        }
 
-        private sealed record Usage(long Meat, int Turns);
+        private sealed record ReservationId(Guid Value);
+        private sealed record Hold(Guid Scope, long Meat, int Turns);
+        private sealed record Usage(long Meat, int Turns, Dictionary<Guid, Hold>? Holds = null);
 
         private Usage Read(AccountId account)
         {
-            lock (_gate)
-            {
-                var map = Load();
-                return map.TryGetValue(Key(KolDay(_now()), account), out var row) ? row : new Usage(0, 0);
-            }
+            using var fileLock = Json.Lock(_path);
+            return Current(Load(), Key(KolDay(_now()), account));
+        }
+
+        private static Usage Current(Dictionary<string, Usage> map, string key) => map.GetValueOrDefault(key) ?? new Usage(0, 0);
+
+        private Dictionary<string, Usage> LoadToday(out string day)
+        {
+            var map = Load();
+            day = KolDay(_now());
+            var prefix = day + "|";
+            foreach (var stale in map.Keys.Where(k => !k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+                map.Remove(stale);
+            return map;
         }
 
         private Dictionary<string, Usage> Load()
         {
             try
             {
-                return File.Exists(_path)
-                    ? JsonSerializer.Deserialize<Dictionary<string, Usage>>(File.ReadAllText(_path), Json.Options) ?? new()
-                    : new();
+                return Json.Read<Dictionary<string, Usage>>(_path, Json.Options) ?? new();
             }
             catch (JsonException exception)
             {
-                // A damaged ledger must not read as "nothing spent".
                 throw new InvalidOperationException($"The usage ledger '{_path}' is damaged; refusing to guess the spend.", exception);
             }
         }
+
+        private void Save(Dictionary<string, Usage> map) => Json.WriteAtomic(_path, JsonSerializer.Serialize(map, Json.Options));
 
         private static string Key(string day, AccountId account) => $"{day}|{account.Value.ToLowerInvariant()}";
 
@@ -299,7 +334,7 @@ namespace KoLibri.Safety
             => now.UtcDateTime.AddMinutes(-210).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
     }
 
-    public sealed class BudgetGuard : IActionGuard
+    public sealed class BudgetGuard : IActionGuard, ITransactionalGuard
     {
         private readonly IReadOnlyList<Budget> _budgets;
         private readonly UsageLedger _ledger;
@@ -311,34 +346,29 @@ namespace KoLibri.Safety
         }
 
         public ValueTask<GuardDecision> CheckAsync(GuardedAction action, CancellationToken cancellationToken)
+            => ValueTask.FromResult(CheckWithRollback(action, Guid.NewGuid(), cancellationToken).Decision);
+
+        ValueTask<(GuardDecision Decision, Action? Rollback)> ITransactionalGuard.CheckWithRollbackAsync(GuardedAction action, Guid scope, CancellationToken cancellationToken)
+            => ValueTask.FromResult(CheckWithRollback(action, scope, cancellationToken));
+
+        private (GuardDecision Decision, Action? Rollback) CheckWithRollback(GuardedAction action, Guid scope, CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(action);
+            cancellationToken.ThrowIfCancellationRequested();
             var budget = _budgets.FirstOrDefault(b => string.Equals(b.Account.Value, action.Account.Value, StringComparison.OrdinalIgnoreCase));
-            if (budget is null) return ValueTask.FromResult(GuardDecision.Allow);
-            if (action.Meat > 0)
-            {
-                var spent = _ledger.MeatSpentToday(action.Account);
-                if (budget.MeatPerDay < 0 || action.Meat > budget.MeatPerDay || spent > budget.MeatPerDay - action.Meat)
-                    return ValueTask.FromResult(GuardDecision.Deny(
-                        $"Budget: {budget.MeatPerDay} Meat per day for '{action.Account}', {spent} spent, this needs {action.Meat}."));
-            }
-            var turns = UsageLedger.Turns(action);
-            if (budget.TurnsPerDay is { } limit && turns > 0
-                && (limit < 0 || turns > limit || _ledger.TurnsSpentToday(action.Account) > limit - turns))
-                return ValueTask.FromResult(GuardDecision.Deny($"Budget: {limit} turns per day for '{action.Account}' are used up."));
             // Per line, not the average: one dear store must not hide behind cheap ones. Without line prices the
             // average is the only check left.
-            if (budget.MaxUnitPrice is { } max && action.Kind == GuardedActionKind.MallBuy && action.Quantity > 0
+            if (budget?.MaxUnitPrice is { } max && action.Kind == GuardedActionKind.MallBuy && action.Quantity > 0
                 && (action.MaxUnitPrice is { } highest ? highest > max
                     : max <= 0 || action.Meat / action.Quantity > max
                         || (action.Meat / action.Quantity == max && action.Meat % action.Quantity > 0)))
-                return ValueTask.FromResult(GuardDecision.Deny($"Budget: at most {max} Meat per unit."));
-            return ValueTask.FromResult(GuardDecision.Allow);
+                return (GuardDecision.Deny($"Budget: at most {max} Meat per unit."), null);
+            return _ledger.Reserve(action, scope, budget?.MeatPerDay, budget?.TurnsPerDay);
         }
 
         public ValueTask CompletedAsync(GuardedAction action, bool succeeded, CancellationToken cancellationToken)
         {
-            if (succeeded) _ledger.RecordOnce(action);
+            _ledger.Settle(action, succeeded);
             return ValueTask.CompletedTask;
         }
     }
@@ -394,7 +424,7 @@ namespace KoLibri.Safety
         public ValueTask<GuardDecision> CheckAsync(GuardedAction action, CancellationToken cancellationToken)
             => ValueTask.FromResult(CheckWithRollback(action, cancellationToken).Decision);
 
-        ValueTask<(GuardDecision Decision, Action? Rollback)> ITransactionalGuard.CheckWithRollbackAsync(GuardedAction action, CancellationToken cancellationToken)
+        ValueTask<(GuardDecision Decision, Action? Rollback)> ITransactionalGuard.CheckWithRollbackAsync(GuardedAction action, Guid scope, CancellationToken cancellationToken)
             => ValueTask.FromResult(CheckWithRollback(action, cancellationToken));
 
         private (GuardDecision Decision, Action? Rollback) CheckWithRollback(GuardedAction action, CancellationToken cancellationToken)
@@ -456,8 +486,6 @@ namespace KoLibri.Safety
         private readonly string _path;
         private readonly object _gate = new();
         private readonly List<KolibriEvents> _attached = new();
-        private long _sequence;
-        private string _lastHash = Genesis;
         private bool _disposed;
 
         public AuditJournal(string path)
@@ -465,12 +493,6 @@ namespace KoLibri.Safety
             ArgumentException.ThrowIfNullOrWhiteSpace(path);
             _path = Path.GetFullPath(path);
             Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            var existing = ReadAll();
-            if (existing.Count > 0)
-            {
-                _sequence = existing[^1].Sequence;
-                _lastHash = existing[^1].Hash;
-            }
         }
 
         public void Attach(KolibriEvents events)
@@ -489,6 +511,7 @@ namespace KoLibri.Safety
         {
             lock (_gate)
             {
+                using var fileLock = Json.Lock(_path);
                 var all = ReadAll();
                 return since is { } from ? all.Where(e => e.At >= from).ToArray() : all;
             }
@@ -499,6 +522,7 @@ namespace KoLibri.Safety
         {
             lock (_gate)
             {
+                using var fileLock = Json.Lock(_path);
                 var previous = Genesis;
                 long expected = 1;
                 foreach (var entry in ReadAll())
@@ -550,12 +574,46 @@ namespace KoLibri.Safety
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                var entry = new AuditEntry(_sequence + 1, DateTimeOffset.UtcNow, account, kind, summary, "", _lastHash);
-                entry = entry with { Hash = HashOf(entry) };
                 using var fileLock = Json.Lock(_path);
-                File.AppendAllText(_path, JsonSerializer.Serialize(ToRow(entry), Json.Line) + "\n");
-                _sequence = entry.Sequence;
-                _lastHash = entry.Hash;
+                using var stream = new FileStream(_path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+                var last = ReadLastRow(stream);
+                var entry = new AuditEntry(checked((last?.Seq ?? 0) + 1), DateTimeOffset.UtcNow, account, kind, summary, "", last?.Hash ?? Genesis);
+                entry = entry with { Hash = HashOf(entry) };
+                var prefix = "";
+                if (stream.Length > 0)
+                {
+                    stream.Seek(-1, SeekOrigin.End);
+                    if (stream.ReadByte() != '\n') prefix = "\n";
+                }
+                stream.Write(Encoding.UTF8.GetBytes(prefix + JsonSerializer.Serialize(ToRow(entry), Json.Line) + "\n"));
+            }
+        }
+
+        private static Row? ReadLastRow(FileStream stream)
+        {
+            Span<byte> buffer = stackalloc byte[4096];
+            var end = stream.Length;
+            var foundEntry = false;
+            while (end > 0)
+            {
+                var count = (int)Math.Min(end, buffer.Length);
+                end -= count;
+                stream.Position = end;
+                stream.ReadExactly(buffer[..count]);
+                for (var i = count - 1; i >= 0; i--)
+                {
+                    if (buffer[i] == '\n' && foundEntry) return ReadRowAt(end + i + 1);
+                    if (buffer[i] is not ((byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')) foundEntry = true;
+                }
+            }
+            return foundEntry ? ReadRowAt(0) : null;
+
+            Row ReadRowAt(long offset)
+            {
+                stream.Position = offset;
+                using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+                return JsonSerializer.Deserialize<Row>(reader.ReadLine()!, Json.Line)
+                    ?? throw new JsonException("The audit journal's last entry is missing.");
             }
         }
 
@@ -594,23 +652,51 @@ namespace KoLibri.Safety
         public static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web) { WriteIndented = true };
         public static readonly JsonSerializerOptions Line = new(JsonSerializerDefaults.Web);
 
+        internal static List<T> ReadList<T>(string path, JsonSerializerOptions options) where T : class
+        {
+            var rows = Read<List<T>>(path, options) ?? new();
+            if (rows.Any(row => row is null)) throw new JsonException($"'{path}' contains an empty entry.");
+            return rows;
+        }
+
+        internal static T? Read<T>(string path, JsonSerializerOptions options) where T : class
+        {
+            try
+            {
+                return JsonSerializer.Deserialize<T>(File.ReadAllText(path), options)
+                    ?? throw new JsonException($"'{path}' does not contain a JSON value.");
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
         public static void WriteAtomic(string path, string content)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(temp, content);
-            File.Move(temp, path, overwrite: true);
+            try
+            {
+                File.WriteAllText(temp, content);
+                File.Move(temp, path, overwrite: true);
+            }
+            finally { File.Delete(temp); }
         }
 
         /// <summary>Exclusive lock file, so several processes do not write at the same time.</summary>
-        public static FileStream Lock(string path)
+        public static FileStream Lock(string path, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var deadline = DateTime.UtcNow.AddSeconds(10);
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try { return new FileStream(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-                catch (IOException) when (DateTime.UtcNow < deadline) { Thread.Sleep(25); }
+                catch (IOException) when (DateTime.UtcNow < deadline)
+                {
+                    if (cancellationToken.CanBeCanceled) cancellationToken.WaitHandle.WaitOne(25);
+                    else Thread.Sleep(25);
+                }
             }
         }
     }
