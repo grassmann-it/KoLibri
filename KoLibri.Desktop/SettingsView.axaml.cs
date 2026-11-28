@@ -45,6 +45,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public DesktopSettings Settings { get; }
+    internal Func<DesktopCombatSettings, DesktopCombatSettings>? ReadCombatSettings { get; set; }
     public ICommand Save { get; }
     public string AgentRightsNote { get; }
     public string[] Themes { get; } = ["Light", "Dark", "System"];
@@ -129,11 +130,20 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
     private void DoSave()
     {
-        // The Daily tab owns the skipped steps and saves them on its own; take the stored list so saving the
-        // settings never writes this page's older copy over a skip made since it was opened.
-        try { Settings.SkippedSteps = new Dictionary<string, string>(_store.Load().SkippedSteps); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* the save below reports it */ }
-        try { _store.Save(Settings); Status = "Saved. Request intervals apply after a restart."; }
+        try
+        {
+            // Daily and Adventures save these fields independently of the Settings page.
+            var fresh = _store.Load();
+            Settings.SkippedSteps = fresh.SkippedSteps;
+            Settings.DailyCargoMode = fresh.DailyCargoMode;
+            Settings.DailyCargoPockets = fresh.DailyCargoPockets;
+            Settings.DailyPlayChess = fresh.DailyPlayChess;
+            Settings.FavoriteLocations = fresh.FavoriteLocations;
+            Settings.RecentLocations = fresh.RecentLocations;
+            Settings.Combat = ReadCombatSettings?.Invoke(fresh.Combat) ?? fresh.Combat;
+            _store.Save(Settings);
+            Status = "Saved. Request intervals apply after a restart.";
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Status = "Could not save: " + e.Message; }
     }
 

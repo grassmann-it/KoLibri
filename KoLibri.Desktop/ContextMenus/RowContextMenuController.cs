@@ -17,11 +17,13 @@ public sealed class RowContextMenuController<T> where T : class
     private readonly ListBox _list;
     private readonly Func<T, IReadOnlyList<ContextMenuItem>> _build;
     private ContextMenu? _open;
+    private readonly bool _preferSelection;
 
-    private RowContextMenuController(ListBox list, Func<T, IReadOnlyList<ContextMenuItem>> build)
+    private RowContextMenuController(ListBox list, Func<T, IReadOnlyList<ContextMenuItem>> build, bool preferSelection)
     {
         _list = list;
         _build = build;
+        _preferSelection = preferSelection;
     }
 
     /// <summary>The row the last menu was built for.</summary>
@@ -33,9 +35,9 @@ public sealed class RowContextMenuController<T> where T : class
     /// <summary>How many menus were opened (a test hook for "opening sends nothing").</summary>
     public int OpenCount { get; private set; }
 
-    public static RowContextMenuController<T> Attach(ListBox list, Func<T, IReadOnlyList<ContextMenuItem>> build)
+    public static RowContextMenuController<T> Attach(ListBox list, Func<T, IReadOnlyList<ContextMenuItem>> build, bool preferSelection = false)
     {
-        var controller = new RowContextMenuController<T>(list, build);
+        var controller = new RowContextMenuController<T>(list, build, preferSelection);
         list.AddHandler(InputElement.PointerPressedEvent, controller.OnPointerPressed,
             RoutingStrategies.Tunnel, handledEventsToo: true);
         list.AddHandler(Control.ContextRequestedEvent, controller.OnContextRequested,
@@ -59,7 +61,7 @@ public sealed class RowContextMenuController<T> where T : class
     {
         var focused = TopLevel.GetTopLevel(_list)?.FocusManager?.GetFocusedElement() as Control;
         var item = focused?.FindAncestorOfType<ListBoxItem>(includeSelf: true);
-        if (item?.DataContext is T focusedRow && item.FindAncestorOfType<ListBox>() == _list)
+        if (!_preferSelection && item?.DataContext is T focusedRow && item.FindAncestorOfType<ListBox>() == _list)
         {
             _list.SelectedItem = focusedRow;
             return Show(focusedRow, item);

@@ -67,9 +67,11 @@ public sealed class MallCoordinatorWiringTests
         public int Asked;
         public int? Quantity;
         public RemainingSeen Remaining;
+        public MallPurchasePromptContext? Context;
         public Task<int?> AskAsync(MallPurchasePromptContext context, CancellationToken ct)
         {
             Asked++;
+            Context = context;
             Remaining = new RemainingSeen(context.RemainingDailyBudget);
             Quantity = confirm ? 2 : null;
             return Task.FromResult(Quantity);
@@ -112,6 +114,38 @@ public sealed class MallCoordinatorWiringTests
         Assert.Equal(42, mall.Last.Plan.Single().StoreId);      // from the shop the user clicked
         Assert.Equal(200, ledger.SpentToday("Mallbot"));
         Assert.Contains(log.Entries, e => e.Kind == SessionLogKind.Purchase && e.Message.StartsWith("#1 Settled:"));
+    }
+
+    [Fact]
+    public async Task Confirmation_and_quick_buy_enforce_stock_daily_limit_and_latest_settings()
+    {
+        var prompt = new Prompt(true);
+        var mall = FakeMall.Delivering();
+        var ledger = new MallSpendLedger(new FixedTime());
+        var log = new SessionLogViewModel(post: MallBuyQueueTests.SerialPost());
+        using var queue = new MallBuyQueue("Mallbot", ledger, log);
+        var options = new DesktopMallPurchaseOptions { MaxDailySpend = 1_000, MaxMeatPerPurchase = 1_000, MaxQuantityPerPurchase = 10 };
+        var coordinator = new MallPurchaseCoordinator("Mallbot",
+            _ => Task.FromResult<DesktopMallPurchaseService?>(new DesktopMallPurchaseService(new FakeReads(10_000, 0), mall.BuyAsync, options)),
+            prompt, log, ledger, queue: queue);
+        var limited = Row(stock: 3) with { LimitKind = MallLimitKind.Limited, DailyLimit = 1 };
+
+        await coordinator.RequestAsync(limited, default);
+        Assert.Equal(1, prompt.Context!.MaxQuantity);
+        await coordinator.RequestAsync(Row(stock: 1), default, quantity: 2);
+        Assert.Empty(queue.Tickets);
+
+        options = new DesktopMallPurchaseOptions { MaxDailySpend = 1_000, MaxMeatPerPurchase = 150, MaxQuantityPerPurchase = 10 };
+        await coordinator.RequestAsync(Row(stock: 3), default);
+        Assert.Equal(3, prompt.Context!.MaxQuantity);
+        Assert.Equal(150, prompt.Context.MaxMeatPerPurchase);
+        Assert.Empty(queue.Tickets);
+
+        await coordinator.RequestAsync(limited, default, quantity: 1);
+        await queue.WhenIdleAsync();
+        Assert.Equal(1, mall.Buys);
+        Assert.Equal(1, mall.Last!.PlannedQuantity);
+        Assert.Equal(100, mall.Last.TotalCost);
     }
 
     [Fact]

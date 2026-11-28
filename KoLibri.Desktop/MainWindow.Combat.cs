@@ -12,8 +12,11 @@ public partial class MainWindow
 {
     private async Task LoadCombatCatalogAsync(CancellationToken cancellationToken)
     {
+        if (_combatCatalogLoaded) return;
         await _autoCombat.LoadAsync(cancellationToken);
-        if (_combatTargetList is not null) _combatTargetList.ItemsSource = _autoCombat.Targets;
+        if (_settingsModel is { } model) _autoCombat.RestoreSelection(model.Settings.Combat);
+        _combatCatalogLoaded = true;
+        CombatTargetFilterChanged(null, null);
         if (_combatSkillPicker is not null)
         {
             _combatSkillPicker.ItemsSource = _autoCombat.Skills;
@@ -26,60 +29,83 @@ public partial class MainWindow
         }
         if (_combatSkillList is not null) _combatSkillList.ItemsSource = _autoCombat.SelectedSkills;
         if (_combatItemList is not null) _combatItemList.ItemsSource = _autoCombat.SelectedItems;
-        if (_combatAbortHp is not null) _combatAbortHp.Value = _autoCombat.AbortHpPercent;
-        if (_combatMaxRounds is not null) _combatMaxRounds.Value = _autoCombat.MaxRounds;
-        if (_combatPreviewText is not null) _combatPreviewText.Text = _autoCombat.PreviewText;
     }
 
     private static Avalonia.Controls.Templates.IDataTemplate BuildOptionTemplate()
         => new Avalonia.Controls.Templates.FuncDataTemplate<CombatOption>((option, _) =>
-            new TextBlock { Text = option?.Name ?? string.Empty, Margin = new Avalonia.Thickness(4, 2) });
+            new TextBlock { Text = option?.Name ?? string.Empty, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(4, 2) });
+
+    private void CombatTargetFilterChanged(object? sender, TextChangedEventArgs? e)
+    {
+        if (!_combatCatalogLoaded || _combatTargetList is not { } list) return;
+        var filter = this.FindControl<TextBox>("CombatTargetFilter")?.Text;
+        list.ItemsSource = _autoCombat.FindTargets(filter).ToArray();
+        list.SelectedItem = _autoCombat.SelectedTarget;
+    }
 
     private void CombatTargetChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (_combatTargetList?.SelectedItem is CombatTarget target)
             _autoCombat.SelectedTarget = target;
-        if (_combatPreviewText is not null) _combatPreviewText.Text = _autoCombat.PreviewText;
     }
 
     private void CombatSkillPicked(object? sender, SelectionChangedEventArgs e)
     {
-        if (_combatSkillPicker?.SelectedItem is CombatOption skill)
-            _autoCombat.SelectedSkill = skill;
-        if (_combatSkillList is not null) _combatSkillList.ItemsSource = _autoCombat.SelectedSkills;
-        if (_combatPreviewText is not null) _combatPreviewText.Text = _autoCombat.PreviewText;
+        if (_combatSkillPicker?.SelectedItem is not CombatOption skill) return;
+        _autoCombat.SelectedSkill = skill;
+        _combatSkillPicker.SelectedItem = null;
     }
 
     private void CombatItemPicked(object? sender, SelectionChangedEventArgs e)
     {
-        if (_combatItemPicker?.SelectedItem is CombatOption item)
-            _autoCombat.SelectedItem = item;
-        if (_combatItemList is not null) _combatItemList.ItemsSource = _autoCombat.SelectedItems;
-        if (_combatPreviewText is not null) _combatPreviewText.Text = _autoCombat.PreviewText;
+        if (_combatItemPicker?.SelectedItem is not CombatOption item) return;
+        _autoCombat.SelectedItem = item;
+        _combatItemPicker.SelectedItem = null;
+    }
+
+    private void CombatOptionRemoveClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: CombatOption option }) RemoveCombatOption(option);
+    }
+
+    private void CombatOptionListKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Delete or Key.Back) || sender is not ListBox { SelectedItem: CombatOption option }) return;
+        RemoveCombatOption(option);
+        e.Handled = true;
+    }
+
+    private void RemoveCombatOption(CombatOption option)
+    {
+        if (option.Kind == "skill") _autoCombat.RemoveSkill(option);
+        else _autoCombat.RemoveItem(option);
     }
 
     private void CombatAbortChanged(object? sender, NumericUpDownValueChangedEventArgs e)
     {
-        if (e.NewValue is { } value) _autoCombat.AbortHpPercent = (int)value;
-        if (_combatPreviewText is not null) _combatPreviewText.Text = _autoCombat.PreviewText;
+        if (e.NewValue is { } value && _settingsModel is { } model && value != model.HpStopPercent)
+            model.HpStopPercent = value;
     }
 
     private void CombatRoundsChanged(object? sender, NumericUpDownValueChangedEventArgs e)
     {
-        if (e.NewValue is { } value) _autoCombat.MaxRounds = (int)value;
-        if (_combatPreviewText is not null) _combatPreviewText.Text = _autoCombat.PreviewText;
+        if (e.NewValue is { } value && _settingsModel is { } model && value != model.MaxCombatRounds)
+            model.MaxCombatRounds = value;
     }
 
     public async void CombatRunClick(object? sender, RoutedEventArgs e)
     {
-        if (_encounterBrowser is not { Session: { } session } pane || _autoCombat.SelectedTarget is not { } target
-            || !_autoCombat.HasConfiguration)
+        if (_encounterBrowser is not { Session: { } session } pane || !session.CanFight)
         {
-            if (_combatRunStatusText is not null) _combatRunStatusText.Text = "Select a target and a skill first.";
+            const string message = "Open a fight before using auto-combat.";
+            if (_combatRunStatusText is not null) _combatRunStatusText.Text = message;
+            UpdateEncounterStatus(message);
             return;
         }
 
-        await pane.FightCurrentAsync(target, _autoCombat.BuildPolicy(), _autoCombat.MaxRounds, _autoCombat.AbortHpPercent);
+        await LoadCombatCatalogAsync(CancellationToken.None);
+        await pane.FightCurrentAsync(_autoCombat.SelectedTarget, _autoCombat.BuildBatchPolicy(),
+            _autoCombat.MaxRounds, _autoCombat.AbortHpPercent);
         if (_combatRunStatusText is not null && ReferenceEquals(pane.Session, session))
             _combatRunStatusText.Text = session.LastMessage;
         RefreshEncounterStepLog();

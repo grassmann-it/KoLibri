@@ -15,6 +15,7 @@ public partial class MainWindow
 {
     private readonly HashSet<string> _loggedSteps = new();
     private SettingsViewModel? _settingsModel;
+    private readonly Dictionary<AccountRole, MallBuyQueue> _mallQueues = new();
 
     private void InitializeShell()
     {
@@ -52,12 +53,19 @@ public partial class MainWindow
         var model = new SettingsViewModel(_settingsStore, itemLookup: LookupCatalogItems,
             classifier: _catalog is null ? null : new ItemClassifier(_catalog));
         _settingsModel = model;
+        model.ReadCombatSettings = previous => _autoCombat.SaveSettings(previous, _combatCatalogLoaded);
+        _autoCombat.RestoreFarmSettings(model.Settings.Combat);
+        ApplyCombatLimits();
         model.PropertyChanged += (_, args) =>
         {
+            if (string.IsNullOrEmpty(args.PropertyName)
+                || args.PropertyName is nameof(SettingsViewModel.HpStopPercent) or nameof(SettingsViewModel.MaxCombatRounds))
+                ApplyCombatLimits();
             // The settings model reports a saved state through Status.
             if (args.PropertyName == nameof(SettingsViewModel.Status)
                 && model.Status.StartsWith("Saved", StringComparison.Ordinal))
             {
+                _autoCombat.AcceptSavedSelection();
                 ApplySettings(reload: true);
                 _log.Add(SessionLogKind.Info, "Settings saved.");
             }
@@ -77,7 +85,7 @@ public partial class MainWindow
     /// <summary>Applies what can change while the app runs. Request intervals and the pricegun policy apply at startup.</summary>
     private void ApplySettings(bool reload)
     {
-        if (reload) _settings = _settingsStore.Load();
+        if (reload) Volatile.Write(ref _settings, _settingsStore.Load());
         if (reload) _daily?.RebuildSteps();
         ApplyExperimentalVisibility();
         var variant = _settings.Theme switch
@@ -94,7 +102,6 @@ public partial class MainWindow
             turns.Maximum = Math.Max(turns.Maximum, (decimal)_settings.Get("turnBudget"));
             turns.Value = (decimal)_settings.Get("turnBudget");
         }
-        if (_combatCatalogLoaded) ApplyCombatDefaults();
     }
 
     /// <summary>
@@ -112,25 +119,20 @@ public partial class MainWindow
         }
     }
 
-    private void ApplyCombatDefaults()
+    private void ApplyCombatLimits()
     {
-        _autoCombat.AbortHpPercent = (int)_settings.Get("hpStopPercent");
-        _autoCombat.MaxRounds = (int)_settings.Get("maxCombatRounds");
-        if (_combatAbortHp is not null) _combatAbortHp.Value = _autoCombat.AbortHpPercent;
-        if (_combatMaxRounds is not null) _combatMaxRounds.Value = _autoCombat.MaxRounds;
+        if (_settingsModel is not { } model) return;
+        _autoCombat.AbortHpPercent = (int)model.HpStopPercent;
+        _autoCombat.MaxRounds = (int)model.MaxCombatRounds;
+        if (_combatAbortHp is not null) _combatAbortHp.Value = model.HpStopPercent;
+        if (_combatMaxRounds is not null) _combatMaxRounds.Value = model.MaxCombatRounds;
     }
 
     private async Task LoadSettingsSectionAsync(CancellationToken cancellationToken)
     {
         await LoadSavedAccountsAsync(cancellationToken);
         LoadAgents();
-        if (!_combatCatalogLoaded)
-        {
-            await LoadCombatCatalogAsync(cancellationToken);
-            _combatCatalogLoaded = true;
-            ApplyCombatDefaults();
-            if (_combatPreviewText is not null) _combatPreviewText.Text = _autoCombat.PreviewText;
-        }
+        await LoadCombatCatalogAsync(cancellationToken);
     }
 
     private async Task LoadArbitrageAsync(bool forceRefresh, CancellationToken cancellationToken)
@@ -300,18 +302,23 @@ public partial class MainWindow
     private MallPurchaseCoordinator CreatePurchaseCoordinator()
     {
         var role = _selectedRole;
+        if (!_mallQueues.TryGetValue(role, out var queue))
+        {
+            queue = new MallBuyQueue(role.ToString(), _spendLedger, _log, action => Dispatcher.UIThread.Post(action),
+                currentOptions: () => DesktopMallPurchaseSettings.ToOptions(Volatile.Read(ref _settings)));
+            _mallQueues.Add(role, queue);
+        }
         return new MallPurchaseCoordinator(
             role.ToString(),
-            async cancellationToken => await _live.SessionAsync(role, cancellationToken) is null
-                ? null
-                : DesktopMallPurchaseService.ForRole(_live, role, DesktopMallPurchaseSettings.ToOptions(_settings)),
+            cancellationToken => DesktopMallPurchaseService.OpenForConfirmationAsync(
+                _live, role, DesktopMallPurchaseSettings.ToOptions(_settings), cancellationToken),
             new WindowMallPurchasePrompt(this),
             _log,
             _spendLedger,
-            message => Dispatcher.UIThread.Post(() => SetStatus(message)),
+            message => Dispatcher.UIThread.Post(() => { if (_selectedRole == role) SetStatus(message); }),
             new WindowMallReconcilePrompt(this),
             ct => MallUnclearEvidence.ReadAsync(new LiveMallPurchaseReads(_live, role), ct),
-            action => Dispatcher.UIThread.Post(action));
+            queue: queue);
     }
 
     /// <summary>A skill is chosen by name or by ID.</summary>

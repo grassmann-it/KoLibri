@@ -100,6 +100,139 @@ public sealed class MallBuyQueueTests
     }
 
     [Fact]
+    public async Task Closing_with_queued_buys_settles_the_reservations_without_sending_them()
+    {
+        var (queue, ledger, _) = Make();
+        using var cleanup = queue;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var engine = new BlockingBaselineEngine(entered);
+        var sending = queue.Enqueue(Order(), engine, Options);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = queue.Enqueue(Order(), engine, Options);
+        Assert.Equal(200, ledger.CountedToday("Mallbot"));
+
+        queue.Dispose();
+
+        Assert.Equal(MallBuyState.NotSent, sending.State);
+        Assert.Equal(MallBuyState.NotSent, queued.State);
+        Assert.Equal(0, ledger.CountedToday("Mallbot"));
+        Assert.Equal(0, engine.Sends);
+    }
+
+    private sealed class BlockingBaselineEngine(TaskCompletionSource entered) : IMallBuyEngine
+    {
+        public int Sends { get; private set; }
+
+        public async Task<MallAccountReading> ReadAccountAsync(CancellationToken cancellationToken)
+        {
+            entered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("The baseline should be cancelled.");
+        }
+
+        public Task<DesktopMallPurchaseResult> SendAsync(MallBuyOrder order,
+            Func<CancellationToken, ValueTask<GuardDecision>> beforeEachSend, CancellationToken cancellationToken)
+            => SendAsync(order, cancellationToken);
+
+        public Task<DesktopMallPurchaseResult> SendAsync(MallBuyOrder order, CancellationToken cancellationToken)
+        {
+            Sends++;
+            return Task.FromResult(new DesktopMallPurchaseResult { Status = DesktopMallPurchaseStatus.NotSent, Message = "Unexpected send." });
+        }
+    }
+
+    [Fact]
+    public async Task A_queued_ticket_is_cancelled_when_the_role_signs_in_as_a_different_player()
+    {
+        var kol = MallKit.Kol(100).WithLogin();
+        kol.On("GET api.php?what=status", (_, _) => FakeKol.Html(
+            kol.StatusJson().Replace("Tester", "Other player").Replace("1001", "2002")));
+        await using var accounts = MallKit.Accounts(kol);
+        var live = new DesktopLiveDataProvider(accounts);
+        var (queue, ledger, _) = Make();
+        using var cleanup = queue;
+        var blocker = new PausedSendEngine();
+        var order = new MallBuyOrder("10881", "11-leaf clover", "56226", "Shop", 100, 1);
+        queue.Enqueue(order, blocker, Options);
+        await blocker.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        MallBuyTicket ticket;
+        try
+        {
+            var service = await DesktopMallPurchaseService.OpenForConfirmationAsync(live, AccountRole.Mallbot, Options, default);
+            ticket = queue.Enqueue(order, new ServiceMallBuyEngine("Mallbot", service!), Options);
+            Assert.Equal(MallBuyState.Queued, ticket.State);
+            var newSession = await accounts.LoginAsync(AccountRole.Mallbot, "Other player", "pw", rememberPassword: false);
+            Assert.Equal(2002, newSession.Account.PlayerId);
+        }
+        finally { blocker.Release.TrySetResult(); }
+        await queue.WhenIdleAsync();
+
+        Assert.Equal(MallBuyState.NotSent, ticket.State);
+        Assert.Contains("Spieler geändert", ticket.Message);
+        Assert.Empty(MallKit.Purchases(kol));
+        Assert.True(ticket.Reservation.IsEmpty);
+        Assert.Equal(0, ledger.CountedToday("Mallbot"));
+    }
+
+    [Fact]
+    public async Task Shutdown_logs_queued_and_unresolved_tickets_even_if_the_dispatcher_never_runs()
+    {
+        var directory = Directory.CreateTempSubdirectory("kolibri-mall-close-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "ledger.json");
+            var ledger = new MallSpendLedger(new Fixed(), path);
+            var log = new SessionLogViewModel(now: () => Now, post: _ => { }, directory: directory.FullName);
+            using var queue = new MallBuyQueue("Mallbot", ledger, log, ui: _ => { });
+            var engine = new PausedSendEngine();
+            var sending = queue.Enqueue(Order(), engine, Options);
+            await engine.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var queued = queue.Enqueue(Order(), engine, Options);
+            var idle = queue.WhenIdleAsync();
+            try
+            {
+                queue.Dispose();
+
+                var dayLog = File.ReadAllText(log.DayFilePath(Now)!);
+                Assert.Contains($"#{queued.Number} Not sent: cancelled before sending", dayLog);
+                Assert.Contains($"#{sending.Number} Unclear at shutdown", dayLog);
+                Assert.Contains("\"role\":\"Mallbot\"", dayLog);
+                Assert.Empty(log.Entries);
+                var reopened = new MallSpendLedger(new Fixed(), path, isOwnerAlive: _ => false);
+                Assert.Equal(100, reopened.CountedToday("Mallbot"));
+                Assert.Equal(sending.Reservation.Id, Assert.Single(reopened.ReadUnclear("Mallbot").ForeignIds!));
+            }
+            finally
+            {
+                engine.Release.TrySetResult();
+                await idle.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    private sealed class PausedSendEngine : IMallBuyEngine
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<MallAccountReading> ReadAccountAsync(CancellationToken ct)
+            => Task.FromResult(new MallAccountReading(100_000, new Dictionary<string, int>(), true));
+
+        public Task<DesktopMallPurchaseResult> SendAsync(MallBuyOrder order, CancellationToken ct)
+            => throw new InvalidOperationException("Expected the transport gate.");
+
+        public async Task<DesktopMallPurchaseResult> SendAsync(MallBuyOrder order,
+            Func<CancellationToken, ValueTask<GuardDecision>> beforeEachSend, CancellationToken ct)
+        {
+            await beforeEachSend(ct);
+            Entered.TrySetResult();
+            await Release.Task;
+            return Refused(GuardDecision.Deny("Test completed."));
+        }
+    }
+
+    [Fact]
     public async Task A_failed_ledger_finish_keeps_the_handle_and_dispose_retries_without_sending()
     {
         var dir = Directory.CreateTempSubdirectory("kolibri-mall-");

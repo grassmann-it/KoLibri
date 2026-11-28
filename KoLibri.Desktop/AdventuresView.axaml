@@ -34,17 +34,19 @@
           <Grid ColumnDefinitions="*,*" ColumnSpacing="14" x:Name="AdventureTopGrid">
             <StackPanel Spacing="6">
               <!-- Location picker: type to search, arrows to move, Enter to choose; Favorites and Recent on top, then zones. -->
-              <Grid ColumnDefinitions="*,Auto">
+              <Grid ColumnDefinitions="Auto,*" ColumnSpacing="6">
                 <TextBlock Text="Location" Classes="muted" />
                 <TextBlock Grid.Column="1" x:Name="LocationPickerSelected" Classes="muted" FontSize="11"
-                           TextTrimming="CharacterEllipsis" MaxWidth="260" />
+                           TextTrimming="CharacterEllipsis" HorizontalAlignment="Right" MaxWidth="260" />
               </Grid>
               <TextBox x:Name="EncounterFilterBox" Watermark="Search location, zone or number (e.g. skel, 439)"
                        AutomationProperties.Name="Search locations" />
               <TextBlock x:Name="LocationPickerEmpty" Classes="muted" FontSize="12" IsVisible="False" TextWrapping="Wrap" />
               <ListBox x:Name="EncounterLocationsGrid" MinHeight="150" MaxHeight="260" AutomationProperties.Name="Locations">
                 <ListBox.Styles>
-                  <Style Selector="ListBoxItem">
+                  <Style Selector="ListBoxItem" x:DataType="local:LocationPickerEntry">
+                    <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
+                    <Setter Property="AutomationProperties.HelpText" Value="{Binding AccessibleHelp}" />
                     <Setter Property="Padding" Value="6,2" />
                     <Setter Property="MinHeight" Value="0" />
                   </Style>
@@ -59,11 +61,12 @@
                         <TextBlock Grid.Column="2" Text="{Binding CountText}" Classes="muted" FontSize="11" VerticalAlignment="Center" />
                       </Grid>
                       <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding IsLocation}" Opacity="{Binding RowOpacity}" Margin="14,0,0,0">
-                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                          <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                          <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="11" VerticalAlignment="Center"
-                                     TextTrimming="CharacterEllipsis" />
-                        </StackPanel>
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                                     ToolTip.Tip="{Binding AccessibleName}" />
+                          <TextBlock Grid.Column="1" Text="{Binding Detail}" Classes="muted" FontSize="11" VerticalAlignment="Center"
+                                     MaxWidth="112" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Detail}" />
+                        </Grid>
                         <Button Grid.Column="1" Classes="location-star" Content="{Binding Star}" Tag="{Binding}"
                                 ToolTip.Tip="{Binding StarTip}" AutomationProperties.Name="{Binding StarTip}"
                                 Focusable="False" />
@@ -72,7 +75,7 @@
                   </DataTemplate>
                 </ListBox.ItemTemplate>
               </ListBox>
-              <TextBlock Text="↑↓ move · Enter choose · ☆ favorite" Classes="muted" FontSize="11" />
+              <TextBlock Text="↑↓ move · Enter choose / toggle zone · Ctrl+D favorite" Classes="muted" FontSize="11" TextWrapping="Wrap" />
             </StackPanel>
             <StackPanel Grid.Column="1" Spacing="6">
               <TextBlock Text="Turns" Classes="muted" />
@@ -81,15 +84,29 @@
               <TextBlock Text="Stop when this item is owned (optional)" Classes="muted" TextWrapping="Wrap" />
               <TextBox x:Name="EncounterBatchItem" Watermark="Item ID" AutomationProperties.Name="Stop item" />
               <WrapPanel>
-                <Button x:Name="EncounterBatchStart" Content="Run turns" Classes="primary" Margin="0,0,6,6" />
-                <Button x:Name="EncounterStartButton" Content="Adventure once" Classes="secondary" Margin="0,0,6,6" />
-                <Button x:Name="EncounterBatchContinue" Content="Continue remaining turns" Classes="secondary" Margin="0,0,6,6" />
+                <Button x:Name="EncounterBatchStart" IsEnabled="False"
+                        ToolTip.ShowOnDisabled="True" ToolTip.Tip="Select a location and finish any open encounter to run turns."
+                        AutomationProperties.HelpText="Select a location and finish any open encounter to run turns." Content="Run turns" Classes="primary" Margin="0,0,6,6" />
+                <Button x:Name="EncounterStartButton" IsEnabled="False"
+                        ToolTip.ShowOnDisabled="True" ToolTip.Tip="Select a location and finish any open encounter to adventure once."
+                        AutomationProperties.HelpText="Select a location and finish any open encounter to adventure once." Content="Adventure once" Classes="secondary" Margin="0,0,6,6" />
+                <Button x:Name="EncounterBatchContinue" IsEnabled="False"
+                        ToolTip.ShowOnDisabled="True" ToolTip.Tip="Resolve the open encounter before resuming a batch with turns remaining."
+                        AutomationProperties.HelpText="Resolve the open encounter before resuming a batch with turns remaining." Content="Continue remaining turns" Classes="secondary" Margin="0,0,6,6" />
               </WrapPanel>
               <WrapPanel>
-                <Button x:Name="EncounterSubmitButton" Content="Submit action" Classes="secondary" Margin="0,0,6,6" />
-                <Button x:Name="EncounterRecheckButton" Content="Recheck encounter" Classes="secondary" Margin="0,0,6,6" />
-                <Button x:Name="EncounterFightButton" Content="Fight encounter" Classes="secondary" Click="CombatRunClick" Margin="0,0,6,6" AutomationProperties.Name="Fight the open encounter with the auto-combat rules from settings" />
-                <Button x:Name="EncounterEndButton" Content="End run" Classes="secondary" Margin="0,0,6,6" />
+                <Button x:Name="EncounterSubmitButton" IsEnabled="False"
+                        ToolTip.ShowOnDisabled="True" ToolTip.Tip="Select an action for the open fight or choice."
+                        AutomationProperties.HelpText="Select an action for the open fight or choice." Content="Submit action" Classes="secondary" Margin="0,0,6,6" />
+                <Button x:Name="EncounterRecheckButton" IsEnabled="False"
+                        ToolTip.ShowOnDisabled="True" ToolTip.Tip="Available when KoL may have accepted an action and the encounter needs a recheck."
+                        AutomationProperties.HelpText="Available when KoL may have accepted an action and the encounter needs a recheck." Content="Recheck encounter" Classes="secondary" Margin="0,0,6,6" />
+                <Button x:Name="EncounterFightButton" IsEnabled="False"
+                        ToolTip.ShowOnDisabled="True" ToolTip.Tip="Available during an open fight."
+                        AutomationProperties.HelpText="Available during an open fight." Content="Fight encounter" Classes="secondary" Click="CombatRunClick" Margin="0,0,6,6" AutomationProperties.Name="Fight the open encounter with the auto-combat rules from settings" />
+                <Button x:Name="EncounterEndButton" IsEnabled="False"
+                        ToolTip.ShowOnDisabled="True" ToolTip.Tip="Available while an adventure or batch is active."
+                        AutomationProperties.HelpText="Available while an adventure or batch is active." Content="End run" Classes="secondary" Margin="0,0,6,6" />
               </WrapPanel>
             </StackPanel>
           </Grid>
@@ -102,7 +119,7 @@
                   <DataTemplate x:DataType="local:DecisionOptionRow">
                     <Button Content="{Binding Label}" Tag="{Binding Number}" Margin="0,0,0,4"
                             HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
-                            AutomationProperties.Name="Choose this option" />
+                            AutomationProperties.Name="{Binding Label}" AutomationProperties.HelpText="Submit this choice option" />
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
               </ItemsControl>

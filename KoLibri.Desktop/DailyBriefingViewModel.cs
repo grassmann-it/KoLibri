@@ -55,7 +55,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
     }
 
     public string SessionBannerText => SessionStale
-        ? $"The {_role} session has expired. Log in again to load today's steps."
+        ? $"Die Sitzung für {_role} ist abgelaufen. Melde dich erneut an, um die heutigen Schritte zu laden."
         : string.Empty;
 
     /// <summary>Lucky Surprise Eggs in the last loaded inventory.</summary>
@@ -97,7 +97,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
             if (live is null)
             {
                 SessionStale = _provider is not null && await _provider.HasExpiredSessionAsync(_role, cancellationToken);
-                SnapshotText = SessionStale ? "Session expired — please log in." : "No session — please log in.";
+                SnapshotText = SessionStale ? "Die Sitzung ist abgelaufen. Bitte anmelden." : "Keine Sitzung. Bitte anmelden.";
                 Rows.Clear();
                 Steps.Clear();
                 _lastLive = null;
@@ -151,7 +151,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
             Rows.Clear();
             Steps.Clear();
             _lastLive = null;
-            SnapshotText = "Session expired — please log in.";
+            SnapshotText = "Die Sitzung ist abgelaufen. Bitte anmelden.";
             ErrorMessage = SessionBannerText;
             LoadState = DesktopLoadState.Error;
         }

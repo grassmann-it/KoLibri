@@ -31,6 +31,7 @@ public sealed class BrowserView : UserControl, IDisposable
     private bool _navigated;
     private bool _disposed;
     private int _generation;
+    private Window? _externalDialog;
 
     private readonly Button _back = Tool("◀", "Back");
     private readonly Button _forward = Tool("▶", "Forward");
@@ -38,7 +39,7 @@ public sealed class BrowserView : UserControl, IDisposable
     private readonly Button _adventure = Tool("Adventure", "Open adventure.php");
     private readonly Button _main = Tool("Main page", "Open main.php");
     private readonly Button _external = Tool("Open in system browser", "Open the relay URL in your default browser");
-    private readonly TextBox _address = new() { MinWidth = 220, Watermark = "/main.php", VerticalContentAlignment = VerticalAlignment.Center };
+    private readonly TextBox _address = new() { MinWidth = 0, Watermark = "/main.php", VerticalContentAlignment = VerticalAlignment.Center };
     private readonly ContentControl _body = new();
     private readonly TextBlock _message = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap, MaxWidth = 640 };
     private readonly Border _messagePanel = new() { Padding = new Thickness(24), VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Left };
@@ -59,7 +60,7 @@ public sealed class BrowserView : UserControl, IDisposable
         };
         _back.Click += (_, _) => _web?.GoBack();
         _forward.Click += (_, _) => _web?.GoForward();
-        _reload.Click += (_, _) => _web?.Reload();
+        _reload.Click += async (_, _) => await OpenAsync(forceRefresh: true);
         _adventure.Click += (_, _) => NavigateToPath("/adventure.php");
         _main.Click += (_, _) => NavigateToPath("/main.php");
         _external.Click += (_, _) => OpenInSystemBrowser();
@@ -91,7 +92,7 @@ public sealed class BrowserView : UserControl, IDisposable
             Children = { _message, new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _signInButton, _retryButton, _systemButton } } }
         };
         _body.Content = _messagePanel;
-        root.Children.Add(new Border { BorderThickness = new Thickness(1), BorderBrush = Avalonia.Media.Brushes.Gray, Child = _body, MinHeight = 320 });
+        root.Children.Add(new Border { BorderThickness = new Thickness(1), BorderBrush = Avalonia.Media.Brushes.Gray, Child = _body });
         Content = root;
         SetControlsEnabled(false);
         _message.Text = "The browser opens when you choose Browser in the top bar.";
@@ -117,7 +118,7 @@ public sealed class BrowserView : UserControl, IDisposable
     }
 
     /// <summary>Starts (or restarts for another role) the relay and loads the main page.</summary>
-    public async Task OpenAsync()
+    public async Task OpenAsync(bool forceRefresh = false)
     {
         if (_accounts is null || _disposed) return;
         var role = _role();
@@ -128,25 +129,34 @@ public sealed class BrowserView : UserControl, IDisposable
             var accounts = _accounts;
             // The binding is the session object: a new login replaces it in DesktopAccounts (no request here).
             var (sessionTimedOut, current) = await BrowserTimeouts.RunAsync(_ => CurrentSessionAsync(accounts, role), BrowserTimeouts.Gate);
+            if (!IsCurrent(generation, role)) return;
             if (sessionTimedOut) { ShowTimeout("Reading the stored session"); return; }
-            if (_host is not null && _hostRole == role && _hostBinding is not null && ReferenceEquals(_hostBinding, current)) return;
+            if (_host is not null && _hostRole == role && ReferenceEquals(_hostBinding, current))
+            {
+                if (forceRefresh && _web is { } web)
+                {
+                    web.Reload();
+                    _status("Browser reloaded.");
+                }
+                else _status(_web is null ? _message.Text ?? "Browser ready." : "Browser ready.");
+                return;
+            }
             StopHost();
-            generation = ++_generation;
+            generation = _generation;
             ShowMessage($"Checking the {role} session…");
             // Not signed in: renew from the stored password when automatic log-in is on, else offer Sign in.
             var auto = _autoLogin();
             var (gateTimedOut, gate) = await BrowserTimeouts.RunAsync(ct => BrowserGate.CheckAsync(accounts, role, auto, ct), BrowserTimeouts.Gate);
-            if (generation != _generation || _disposed) return;
+            if (!IsCurrent(generation, role)) return;
             if (gateTimedOut || gate is null) { ShowTimeout("Checking or renewing the session"); return; }
-            if (generation != _generation || _disposed) return;
             if (!gate.CanStart)
             {
                 ShowMessage(gate.Message, offerSignIn: _signIn is not null);
-                _status(gate.Message);
                 return;
             }
             ShowMessage($"Starting the relay for {role}…");
             var (startTimedOut, started) = await BrowserTimeouts.RunAsync(ct => accounts.TryOpenAsync(role, ct), BrowserTimeouts.Gate);
+            if (!IsCurrent(generation, role)) return;
             if (startTimedOut) { ShowTimeout("Reading the session"); return; }
             if (started is null) throw new InvalidOperationException($"{role} is not logged in. Log in first.");
             var startedSession = started;
@@ -154,19 +164,21 @@ public sealed class BrowserView : UserControl, IDisposable
             {
                 SessionCheck = SessionBindingCheck(accounts, role, startedSession)
             }));
-            if (generation != _generation || _disposed) { DisposeInBackground(host); return; }
+            if (!IsCurrent(generation, role)) { DisposeInBackground(host); return; }
             _host = host; _hostRole = role; _hostBinding = startedSession;
             _hostOrigin = host.BaseUri.GetLeftPart(UriPartial.Authority);
             _log($"Relay browser started for {role} on {_hostOrigin} (token not logged).");
         }
         catch (InvalidOperationException exception)
         {
-            ShowMessage($"{exception.Message}", offerSignIn: _signIn is not null, retry: true);
+            if (IsCurrent(generation, role))
+                ShowMessage(exception.Message, offerSignIn: _signIn is not null, retry: true);
             return;
         }
         catch (Exception exception)
         {
-            ShowMessage($"The relay could not start ({exception.GetType().Name}).", offerSignIn: _signIn is not null, retry: true);
+            if (IsCurrent(generation, role))
+                ShowMessage($"The relay could not start ({exception.GetType().Name}).", offerSignIn: _signIn is not null, retry: true);
             return;
         }
         if (BrowserModePolicy.Current() == BrowserMode.SystemBrowser)
@@ -178,6 +190,9 @@ public sealed class BrowserView : UserControl, IDisposable
         ShowWebView();
         NavigateToPath("/main.php");
     }
+
+    private bool IsCurrent(int generation, AccountRole role) =>
+        !_disposed && generation == _generation && role == _role();
 
     /// <summary>UiQa only: renders one of the tab states without a relay.</summary>
     public void ShowStateForQa(string state)
@@ -207,7 +222,7 @@ public sealed class BrowserView : UserControl, IDisposable
         {
             var web = EmbeddedBrowserBackend.Create();
             var generation = _generation;
-            web.Created += () => Dispatcher.UIThread.Post(() => { _engineSeen = true; });
+            web.Created += () => Dispatcher.UIThread.Post(() => { if (generation == _generation) _engineSeen = true; });
             // Asked for every navigation, on the engine's thread: pure policy check, never blocks.
             var origin = _hostOrigin;
             web.AllowNavigation = url =>
@@ -221,6 +236,10 @@ public sealed class BrowserView : UserControl, IDisposable
                         Dispatcher.UIThread.Post(async () => { if (generation == _generation) await AskOpenExternalAsync(url); });
                         return false;
                     default:
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            if (generation == _generation) _status("Blocked non-relay navigation.");
+                        });
                         return false;
                 }
             };
@@ -244,13 +263,15 @@ public sealed class BrowserView : UserControl, IDisposable
                     case BrowserNavigationDecision.AskExternal:
                         await AskOpenExternalAsync(url);
                         break;
+                    default:
+                        _status("Blocked non-relay navigation.");
+                        break;
                 }
             });
             web.Failed += reason => Dispatcher.UIThread.Post(() =>
             {
                 if (generation != _generation) return;
                 _log($"Embedded browser failed: {reason}");
-                _web = null;
                 ShowMessage(EngineMissingText(reason), retry: true, systemBrowser: true);
             });
             _web = web;
@@ -262,7 +283,6 @@ public sealed class BrowserView : UserControl, IDisposable
         }
         catch (Exception exception)
         {
-            _web = null;
             _log($"Embedded browser could not be created: {exception.GetType().Name}: {exception.Message}");
             ShowMessage(EngineMissingText($"the web view could not be created ({exception.GetType().Name})"), retry: true, systemBrowser: true);
         }
@@ -277,7 +297,6 @@ public sealed class BrowserView : UserControl, IDisposable
         var never = await BrowserTimeouts.NeverSeenAsync(() => _navigated || generation != _generation || _disposed,
             BrowserTimeouts.FirstNavigation, TimeSpan.FromMilliseconds(250));
         if (!never || generation != _generation || _disposed) return;
-        _web = null;
         ShowMessage(EngineMissingText(_engineSeen ? "the page did not finish loading in time" : "no web view runtime answered"),
             retry: true, systemBrowser: true);
     }
@@ -321,8 +340,17 @@ public sealed class BrowserView : UserControl, IDisposable
         _signInButton.IsVisible = offerSignIn;
         _retryButton.IsVisible = retry;
         _systemButton.IsVisible = systemBrowser;
+        DetachWebView();
+        _status(text);
+    }
+
+    private void DetachWebView()
+    {
+        var web = _web;
+        _web = null;
         _body.Content = _messagePanel;
         SetControlsEnabled(false);
+        if (web is WebKitGtkView gtk) gtk.Release();
     }
 
     private void OpenInSystemBrowser()
@@ -348,7 +376,8 @@ public sealed class BrowserView : UserControl, IDisposable
 
     private async Task AskOpenExternalAsync(string url)
     {
-        if (TopLevel.GetTopLevel(this) is not Window owner) return;
+        if (_externalDialog is not null || !IsEffectivelyVisible || TopLevel.GetTopLevel(this) is not Window owner) return;
+        var generation = _generation;
         var host = Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : "another site";
         var open = false;
         var dialog = new Window
@@ -356,8 +385,8 @@ public sealed class BrowserView : UserControl, IDisposable
             Title = "Open link in your browser?", Width = 460, SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, CanResize = false
         };
-        var yes = new Button { Content = "Open in system browser" };
-        var no = new Button { Content = "Stay here", IsDefault = true };
+        var yes = new Button { Content = "Open in system browser", Classes = { "primary" } };
+        var no = new Button { Content = "Stay here", IsDefault = true, IsCancel = true, Classes = { "secondary" } };
         yes.Click += (_, _) => { open = true; dialog.Close(); };
         no.Click += (_, _) => dialog.Close();
         dialog.Content = new StackPanel
@@ -369,8 +398,10 @@ public sealed class BrowserView : UserControl, IDisposable
                 new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right, Children = { no, yes } }
             }
         };
-        await dialog.ShowDialog(owner);
-        if (!open) return;
+        _externalDialog = dialog;
+        try { await dialog.ShowDialog(owner); }
+        finally { _externalDialog = null; }
+        if (!open || generation != _generation) return;
         try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
         catch (Exception exception) { _status($"Could not open the system browser ({exception.GetType().Name})."); }
     }
@@ -378,7 +409,8 @@ public sealed class BrowserView : UserControl, IDisposable
     private void StopHost()
     {
         _generation++;
-        _web = null;
+        _externalDialog?.Close();
+        DetachWebView();
         if (_host is { } host) DisposeInBackground(host);
         _host = null; _hostRole = null; _hostBinding = null; _hostOrigin = "";
         _address.Text = "";
@@ -387,16 +419,22 @@ public sealed class BrowserView : UserControl, IDisposable
     /// <summary>Called when the selected account changes: the next open starts a fresh relay for the new role.</summary>
     public void ResetForRoleChange()
     {
-        if (_host is null || _hostRole == _role()) return;
+        if (_hostRole == _role()) return;
         StopHost();
-        ShowMessage("The account changed. Open the browser again to start a relay for it.");
+        if (IsEffectivelyVisible) ShowMessage("The account changed. Open the browser again to start a relay for it.");
     }
 
     /// <summary>Stops the running relay (its cookie belongs to the previous login); the next open starts a fresh one.</summary>
-    public void StopForLogin() => StopHost();
+    public void StopForLogin()
+    {
+        StopHost();
+        _message.Text = "Open the browser again after signing in.";
+        _signInButton.IsVisible = _retryButton.IsVisible = _systemButton.IsVisible = false;
+    }
 
     public void Dispose()
     {
+        if (_disposed) return;
         _disposed = true;
         StopHost();
     }

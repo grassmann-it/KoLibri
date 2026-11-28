@@ -23,9 +23,12 @@ public sealed class WebKitGtkView : NativeControlHost, IEmbeddedBrowser
     private IntPtr _window;   // GtkWindow*, GTK thread only
     private IntPtr _view;     // WebKitWebView*, GTK thread only
     private string? _pendingUri;
-    private readonly List<IntPtr> _popups = []; // GtkWindow* of same-origin popups (item descriptions), GTK thread only
+    private readonly Dictionary<IntPtr, IntPtr> _popups = []; // popup window and view, GTK thread only
+    private IPlatformHandle? _gtkHandle; // Avalonia thread only
+    private bool _released;
     private volatile bool _canGoBack, _canGoForward;
     private bool _destroyed;
+    private static readonly TimeSpan DestroyLimit = TimeSpan.FromSeconds(2);
 
     /// <summary>Asks whether a navigation may load in the view (GTK thread). False cancels it.</summary>
     public Func<string, bool> AllowNavigation { get; set; } = _ => true;
@@ -57,26 +60,63 @@ public sealed class WebKitGtkView : NativeControlHost, IEmbeddedBrowser
     protected override IPlatformHandle CreateNativeControlCore(IPlatformHandle parent)
     {
         if (parent.HandleDescriptor != "XID") return Fail(parent, $"window system handle {parent.HandleDescriptor} is not X11");
-        if (!GtkHost.EnsureStarted(out var why)) return Fail(parent, why);
+        var started = GtkHost.EnsureStarted(out var why);
+        EmbeddedBrowserBackend.ReportGtkStartup(started, why);
+        if (!started) return Fail(parent, why);
         var task = GtkHost.InvokeAsync(CreateOnGtk);
         try
         {
-            if (!task.Wait(CreateLimit)) return Fail(parent, $"the GTK thread did not create the view within {CreateLimit.TotalSeconds:0} s");
+            if (!task.Wait(CreateLimit))
+            {
+                GtkHost.Post(DestroyOnGtk);
+                return Fail(parent, $"the GTK thread did not create the view within {CreateLimit.TotalSeconds:0} s");
+            }
         }
         catch (AggregateException exception)
         {
+            DestroyOnGtkThread();
             return Fail(parent, $"creating the view failed ({exception.InnerException?.GetType().Name}: {exception.InnerException?.Message})");
         }
-        if (task.Result == 0) return Fail(parent, "WebKitGTK returned no window");
+        if (task.Result == 0)
+        {
+            DestroyOnGtkThread();
+            return Fail(parent, "WebKitGTK returned no window");
+        }
         // Map the GTK window only after Avalonia reparented it, so it never shows up as a top-level window.
         Dispatcher.UIThread.Post(() => GtkHost.Post(ShowOnGtk), DispatcherPriority.Background);
-        return new PlatformHandle((IntPtr)task.Result, "XID");
+        _released = false;
+        return _gtkHandle = new PlatformHandle((IntPtr)task.Result, "XID");
     }
 
     protected override void DestroyNativeControlCore(IPlatformHandle control)
     {
-        if (control.HandleDescriptor == "XID" && _window != IntPtr.Zero) GtkHost.Post(DestroyOnGtk);
+        if (ReferenceEquals(control, _gtkHandle))
+        {
+            Release();
+            _gtkHandle = null;
+        }
         else base.DestroyNativeControlCore(control);
+    }
+
+    // NativeControlHost defers destruction after detach. Release the GTK widget before the X11 owner closes.
+    internal void Release()
+    {
+        if (_gtkHandle is null || _released) return;
+        _released = true;
+        DestroyOnGtkThread();
+    }
+
+    private void DestroyOnGtkThread()
+    {
+        var task = GtkHost.InvokeAsync(() => { DestroyOnGtk(); return true; });
+        try
+        {
+            if (!task.Wait(DestroyLimit)) Console.Error.WriteLine("Embedded browser: GTK view teardown timed out.");
+        }
+        catch (AggregateException exception)
+        {
+            Console.Error.WriteLine($"Embedded browser: GTK view teardown failed ({exception.GetBaseException().GetType().Name}).");
+        }
     }
 
     private IPlatformHandle Fail(IPlatformHandle parent, string reason)
@@ -94,6 +134,7 @@ public sealed class WebKitGtkView : NativeControlHost, IEmbeddedBrowser
         var view = WebKit.NewViewWithContext(context);
         GObject.g_object_unref(context); // the view holds its own reference
         Gtk.gtk_container_add(_window, view);
+        lock (_gate) _view = view;
         _self = GCHandle.Alloc(this);
         ConnectPolicy(view);
         unsafe
@@ -103,7 +144,7 @@ public sealed class WebKitGtkView : NativeControlHost, IEmbeddedBrowser
         Gtk.gtk_widget_realize(_window);
         var xid = Gdk.gdk_x11_window_get_xid(Gtk.gtk_widget_get_window(_window));
         string? pending;
-        lock (_gate) { _view = view; pending = _pendingUri; _pendingUri = null; }
+        lock (_gate) { pending = _pendingUri; _pendingUri = null; }
         if (pending is not null) WebKit.LoadUri(view, pending);
         Created?.Invoke();
         return xid;
@@ -131,7 +172,8 @@ public sealed class WebKitGtkView : NativeControlHost, IEmbeddedBrowser
         GObject.Connect(popup, "ready-to-show", (IntPtr)(delegate* unmanaged<IntPtr, IntPtr, void>)&OnPopupReady, window);
         GObject.Connect(popup, "close", (IntPtr)(delegate* unmanaged<IntPtr, IntPtr, void>)&OnPopupClose, window);
         GObject.Connect(window, "destroy", (IntPtr)(delegate* unmanaged<IntPtr, IntPtr, void>)&OnPopupDestroyed, GCHandle.ToIntPtr(_self));
-        _popups.Add(window);
+        GObject.g_object_ref(popup); // keep the view alive through the window's destroy signal
+        _popups.Add(window, popup);
         return popup;
     }
 
@@ -143,7 +185,19 @@ public sealed class WebKitGtkView : NativeControlHost, IEmbeddedBrowser
 
     /// <summary>The popup window is gone (closed by the page, the user or with the main view): forget it.</summary>
     [UnmanagedCallersOnly]
-    private static void OnPopupDestroyed(IntPtr window, IntPtr data) { try { From(data)?._popups.Remove(window); } catch { } }
+    private static void OnPopupDestroyed(IntPtr window, IntPtr data)
+    {
+        try { From(data)?.DisconnectPopup(window, data); } catch { }
+    }
+
+    private void DisconnectPopup(IntPtr window, IntPtr data)
+    {
+        if (!_popups.Remove(window, out var view)) return;
+        GObject.DisconnectByData(window, data);
+        GObject.DisconnectByData(view, data);
+        GObject.DisconnectByData(view, window); // ready-to-show and close
+        GObject.g_object_unref(view);
+    }
 
     private void ShowOnGtk()
     {
@@ -155,9 +209,16 @@ public sealed class WebKitGtkView : NativeControlHost, IEmbeddedBrowser
         _destroyed = true;
         IntPtr view;
         lock (_gate) view = _view;
-        if (view != IntPtr.Zero && _self.IsAllocated) GObject.DisconnectByData(view, GCHandle.ToIntPtr(_self));
-        foreach (var popup in _popups.ToArray()) Gtk.gtk_widget_destroy(popup);
-        _popups.Clear();
+        if (_self.IsAllocated)
+        {
+            var data = GCHandle.ToIntPtr(_self);
+            if (view != IntPtr.Zero) GObject.DisconnectByData(view, data);
+            foreach (var window in _popups.Keys.ToArray())
+            {
+                DisconnectPopup(window, data);
+                Gtk.gtk_widget_destroy(window);
+            }
+        }
         if (_window != IntPtr.Zero) Gtk.gtk_widget_destroy(_window);
         lock (_gate) { _window = IntPtr.Zero; _view = IntPtr.Zero; }
         if (_self.IsAllocated) _self.Free();
@@ -212,7 +273,7 @@ public sealed class WebKitGtkView : NativeControlHost, IEmbeddedBrowser
     }
 }
 
-/// <summary>The GTK thread: one per process, started on first use, runs gtk_main until the process exits.</summary>
+/// <summary>The GTK thread: one per process, started on first use, runs gtk_main until the desktop lifetime exits.</summary>
 internal static class GtkHost
 {
     private static readonly object Gate = new();
@@ -259,6 +320,14 @@ internal static class GtkHost
         Gtk.gtk_main();
     }
 
+    public static void Stop()
+    {
+        if (_thread is not { IsAlive: true } thread) return;
+        Post(Gtk.gtk_main_quit);
+        if (!thread.Join(TimeSpan.FromSeconds(2)))
+            Console.Error.WriteLine("Embedded browser: GTK main loop did not stop in time.");
+    }
+
     public static void Post(Action action)
     {
         if (_thread is null || _error is not null) return;
@@ -289,6 +358,7 @@ internal static class Gtk
     private const string Lib = "libgtk-3.so.0";
     [DllImport(Lib)] [return: MarshalAs(UnmanagedType.I1)] public static extern bool gtk_init_check(IntPtr argc, IntPtr argv);
     [DllImport(Lib)] public static extern void gtk_main();
+    [DllImport(Lib)] public static extern void gtk_main_quit();
     [DllImport(Lib)] public static extern IntPtr gtk_window_new(int type);
     [DllImport(Lib)] public static extern void gtk_window_set_decorated(IntPtr window, int on);
     [DllImport(Lib)] public static extern void gtk_window_set_default_size(IntPtr window, int width, int height);
@@ -314,6 +384,7 @@ internal static class GLib
 internal static class GObject
 {
     private const string Lib = "libgobject-2.0.so.0";
+    [DllImport("libgobject-2.0.so.0")] public static extern IntPtr g_object_ref(IntPtr instance);
     [DllImport(Lib)] public static extern void g_object_unref(IntPtr obj);
     [DllImport(Lib)] private static extern ulong g_signal_connect_data(IntPtr instance, [MarshalAs(UnmanagedType.LPUTF8Str)] string signal,
         IntPtr handler, IntPtr data, IntPtr destroy, int flags);

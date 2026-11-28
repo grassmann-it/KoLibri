@@ -12,6 +12,8 @@ namespace KoLibri.Desktop;
 public sealed partial class MainWindow
 {
     private int _sidebarVersion;
+    private KolibriSession? _adventureLogin;
+    private string? _adventureLoginProblem;
 
     private void ShowCharpane(CharpaneState state, Status? status = null)
     {
@@ -23,24 +25,59 @@ public sealed partial class MainWindow
     private async Task RefreshSidebarAsync(bool forceRefresh = false)
     {
         var version = ++_sidebarVersion;
+        var role = _selectedRole;
         try
         {
-            var status = await _live.LoadStatusAsync(_selectedRole, forceRefresh, CancellationToken.None);
-            if (version != _sidebarVersion) return;
+            var session = await _live.SessionAsync(role);
+            var status = session is null ? null : await session.Character.GetStatusAsync(forceRefresh);
+            var problem = status is not null ? null
+                : await _accounts.FindAsync(role) is { SessionExpiresAt: not null } or { HasSession: true }
+                    ? "The KoL session has expired. Sign in again in Settings."
+                    : $"Sign in as {role} under Settings → Accounts.";
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (status is null) ShowCharpane(CharpaneState.SignedOut(_selectedRole.ToString()));
-                else ShowCharpane(CharpaneState.FromStatus(status, _selectedRole.ToString()), status);
+                if (version != _sidebarVersion) return;
+                _adventureLogin = status is null ? null : session;
+                _adventureLoginProblem = problem;
+                UpdateEncounterActions();
+                if (status is null) ShowCharpane(CharpaneState.SignedOut(role.ToString()));
+                else ShowCharpane(CharpaneState.FromStatus(status, role.ToString()), status);
             });
         }
         catch (Exception exception)
         {
-            if (version == _sidebarVersion)
+            await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                var role = _selectedRole;
-                await Dispatcher.UIThread.InvokeAsync(() => ShowCharpane(CharpaneState.Failed(role.ToString(), exception)));
+                if (version != _sidebarVersion) return;
+                _adventureLogin = null;
+                _adventureLoginProblem = CharpaneState.DescribeError(exception);
+                UpdateEncounterActions();
+                ShowCharpane(CharpaneState.Failed(role.ToString(), exception));
                 _log.Error($"Character pane: {CharpaneState.DescribeError(exception)}");
-            }
+            });
         }
+    }
+
+    private void InvalidateAdventureLogin()
+    {
+        _sidebarVersion++;
+        _adventureLogin = null;
+        _adventureLoginProblem = null;
+        UpdateEncounterActions();
+    }
+
+    private void AccountSessionChanged(AccountRole role) => Dispatcher.UIThread.Post(() =>
+    {
+        if (role != _selectedRole || !IsVisible) return;
+        InvalidateAdventureLogin();
+        _ = RefreshSidebarAsync();
+    });
+
+    private void CheckAdventureLoginExpiry()
+    {
+        if (_adventureLogin?.IsExpired != true) return;
+        _adventureLogin = null;
+        _adventureLoginProblem = "The KoL session has expired. Sign in again in Settings.";
+        UpdateEncounterActions();
     }
 }

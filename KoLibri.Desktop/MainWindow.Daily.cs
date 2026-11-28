@@ -134,8 +134,8 @@ public partial class MainWindow
 
     private async Task<bool> ConfirmDailyAsync(string title, string body)
     {
-        var yes = new Button { Content = "Run", Classes = { "primary" } };
-        var no = new Button { Content = "Cancel" };
+        var yes = new Button { Content = "Run", IsDefault = true, Classes = { "primary" } };
+        var no = new Button { Content = "Cancel", IsCancel = true };
         var dialog = new Window
         {
             Title = title, Width = 460, SizeToContent = SizeToContent.Height, CanResize = false,
@@ -162,23 +162,17 @@ public partial class MainWindow
         var role = _selectedRole;
         await RunBusyOperationAsync("Daily routine", async cancellationToken =>
         {
-            var session = await _live.SessionAsync(role, cancellationToken);
-            if (session is null)
+            if (_daily.SessionStale || !_daily.HasPlan || await _live.SessionAsync(role, cancellationToken) is not { } session)
             {
-                if (_dailyStatusText is not null)
-                    _dailyStatusText.Text = "No session for the selected account.";
+                ReportDailyStep("Für dieses Konto liegt kein aktuelles Daily-Briefing vor. Bitte anmelden und das Briefing neu laden.", error: true);
                 return;
             }
             var hermitClovers = (int)(this.FindControl<NumericUpDown>("DailyHermitClovers")?.Value ?? 0);
             var topUp = this.FindControl<CheckBox>("DailyBaconTopUp")?.IsChecked == true;
             var maxBaconPrice = (long)(this.FindControl<NumericUpDown>("DailyBaconMaxPrice")?.Value ?? 1500);
-            var pocketText = (this.FindControl<TextBox>("DailyCargoPockets")?.Text ?? "").Trim();
-            var playChess = this.FindControl<CheckBox>("DailyPlayChess")?.IsChecked == true;
-            var cargoMode = (this.FindControl<ComboBox>("DailyCargoMode")?.SelectedItem as ComboBoxItem)?.Tag as string ?? "auto";
-            var itemError = SaveDailyItemSettings(cargoMode, pocketText, playChess);
-            if (itemError is not null)
+            if (_dailyView?.ApplyItemSettings() is { } itemError)
             {
-                ReportDailyStep(itemError + " Nothing was sent.", error: true);
+                ReportDailyStep(itemError + " Es wurde nichts gesendet.", error: true);
                 return;
             }
             _dailyNote = string.Empty;
@@ -200,36 +194,40 @@ public partial class MainWindow
     /// </summary>
     private string? SaveDailyItemSettings(string cargoMode, string pocketText, bool playChess)
     {
-        try
-        {
-            var pockets = CargoPockets.Parse(pocketText);
-            var fight = pockets.FirstOrDefault(CargoPockets.StartsFight);
-            if (fight != 0) return $"Cargo pocket {CargoPockets.Describe(fight)} starts a fight; the daily routine only picks pockets without a fight.";
-        }
-        catch (FormatException exception) { return "Cargo pockets: " + exception.Message; }
-        if (cargoMode == "list" && string.IsNullOrWhiteSpace(pocketText))
-            return "Cargo pocket mode 'Liste' needs pocket numbers (or choose 'Nach Wert' / 'aus').";
-        if (_settings.DailyCargoPockets == pocketText && _settings.DailyPlayChess == playChess && _settings.DailyCargoMode == cargoMode) return null;
+        if (ValidateDailyCargo(cargoMode, pocketText) is { } error) return error;
+        if ((cargoMode != "list" || _settings.DailyCargoPockets == pocketText)
+            && _settings.DailyPlayChess == playChess && _settings.DailyCargoMode == cargoMode) return null;
         try
         {
             var fresh = _settingsStore.Load();
-            fresh.DailyCargoPockets = pocketText;
+            if (cargoMode == "list") fresh.DailyCargoPockets = pocketText;
             fresh.DailyPlayChess = playChess;
             fresh.DailyCargoMode = cargoMode;
             _settingsStore.Save(fresh);
-            _settings.DailyCargoPockets = pocketText;
+            _settings.DailyCargoPockets = fresh.DailyCargoPockets;
             _settings.DailyPlayChess = playChess;
             _settings.DailyCargoMode = cargoMode;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            // The run still uses the values on screen; only remembering them failed.
-            _settings.DailyCargoPockets = pocketText;
-            _settings.DailyPlayChess = playChess;
-            _settings.DailyCargoMode = cargoMode;
-            _log.Error($"Could not save the daily item settings: {exception.Message}");
+            _log.Error($"Daily-Optionen konnten nicht gespeichert werden: {exception.Message}");
         }
         return null;
+    }
+
+    private static string? ValidateDailyCargo(string mode, string pocketText)
+    {
+        if (mode != "list") return null;
+        if (string.IsNullOrWhiteSpace(pocketText))
+            return "Gib für „Liste“ mindestens eine Taschennummer ein oder wähle „Nach Wert“ oder „aus“.";
+        try
+        {
+            var pockets = CargoPockets.Parse(pocketText);
+            if (pockets.Count == 0) return "Gib gültige Taschennummern von 1 bis 666 ein, getrennt durch Kommas.";
+            var fight = pockets.FirstOrDefault(CargoPockets.StartsFight);
+            return fight == 0 ? null : $"Tasche {CargoPockets.Describe(fight)} startet einen Kampf. Die Daily-Routine leert nur Taschen ohne Kampf.";
+        }
+        catch (FormatException) { return "Gib gültige Taschennummern von 1 bis 666 ein, getrennt durch Kommas."; }
     }
 
     /// <summary>

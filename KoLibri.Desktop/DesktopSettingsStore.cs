@@ -16,6 +16,25 @@ public sealed record DailyConsumable(int ItemId, string Name, int Quantity)
 /// <summary>Where an effective interval comes from.</summary>
 public sealed record EffectiveSetting(double Value, bool OverriddenByEnvironment, string? EnvironmentVariable);
 
+/// <summary>Combat catalog IDs and the settings for farming between turns.</summary>
+public sealed record DesktopCombatSettings
+{
+    public string? TargetId { get; init; }
+    public string? TargetName { get; init; }
+    public string[] SkillIds { get; init; } = [];
+    public string[] ItemIds { get; init; } = [];
+    public int HealBelowHpPercent { get; init; }
+    public string HealStepsText { get; init; } = "rest";
+    public string UpkeepEffectText { get; init; } = "";
+    public int UpkeepMinTurns { get; init; } = 5;
+    public string UpkeepStepText { get; init; } = "";
+    public bool StopOnMonster { get; init; }
+    public string StopMonsterName { get; init; } = "";
+    public bool StopOnTurtle { get; init; }
+    public bool UseChoiceDefaults { get; init; } = true;
+    public string ChoiceOverridesText { get; init; } = "";
+}
+
 /// <summary>
 /// Persistent desktop settings: a small, versioned, non-secret JSON file (never credentials). Every numeric
 /// value has a default, a minimum and a maximum; missing, invalid or out-of-range values fall back or are clamped.
@@ -66,6 +85,7 @@ public sealed class DesktopSettings
     /// <summary>"conservative" (default) or "browser-like": base values of the read lane and the global cap; explicit numbers and environment variables still win.</summary>
     public string LimiterPreset { get; set; } = "conservative";
     public Dictionary<string, double> Numbers { get; set; } = new();
+    public DesktopCombatSettings Combat { get; set; } = new();
 
     /// <summary>Booze the Daily tab drinks, chosen by the user (no built-in items).</summary>
     public List<DailyConsumable> BoozeItems { get; set; } = new();
@@ -266,6 +286,11 @@ public sealed class DesktopSettingsStore
                 foreach (var d in DesktopSettings.Definitions)
                     if (numbers[d.Key] is JsonValue v && v.TryGetValue<double>(out var n))
                         settings.Set(d.Key, n);
+            if (root["combat"] is JsonObject combat)
+            {
+                try { settings.Combat = combat.Deserialize<DesktopCombatSettings>(Write) ?? new(); }
+                catch (JsonException) { /* Keep the other settings if this section is malformed. */ }
+            }
             settings.FavoriteLocations = Strings(root, "favoriteLocations", LocationPickerViewModel.FavoriteLimit);
             settings.RecentLocations = Strings(root, "recentLocations", LocationPickerViewModel.RecentLimit);
         }
@@ -297,6 +322,7 @@ public sealed class DesktopSettingsStore
             dailyPlayChess = settings.DailyPlayChess,
             dailyCargoMode = settings.DailyCargoMode,
             numbers,
+            combat = settings.Combat,
             favoriteLocations = settings.FavoriteLocations,
             recentLocations = settings.RecentLocations,
         }, Write);

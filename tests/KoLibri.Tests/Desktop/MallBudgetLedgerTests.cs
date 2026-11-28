@@ -161,6 +161,44 @@ public sealed class MallBudgetLedgerTests
     }
 
     [Theory]
+    [InlineData("meatPerDay", 100, 0)]
+    [InlineData("meatPerDay", 600, 200)]
+    [InlineData("meatPerPurchase", 100, 0)]
+    public async Task A_limit_lowered_while_a_ticket_waits_for_transport_refuses_and_releases_it(
+        string setting, int loweredLimit, int otherReservation)
+    {
+        var settings = new DesktopSettings();
+        settings.Set("meatPerDay", 1_000);
+        settings.Set("meatPerPurchase", 1_000);
+        var approved = DesktopMallPurchaseSettings.ToOptions(settings);
+        var ledger = new MallSpendLedger(new MallKit.Clock(Now));
+        if (otherReservation > 0) Assert.True(ledger.TryReserve("Mallbot", otherReservation, 1_000, out _, out _));
+        var log = new SessionLogViewModel(post: MallBuyQueueTests.SerialPost());
+        using var queue = new MallBuyQueue("Mallbot", ledger, log,
+            currentOptions: () => DesktopMallPurchaseSettings.ToOptions(settings));
+        var kol = MallKit.Kol(500, "{}");
+        kol.On("GET api.php?what=inventory", (_, _) =>
+        {
+            Assert.Equal(1, kol.Count("POST", "mall.php"));
+            settings.Set(setting, loweredLimit);
+            return FakeKol.Html("{}");
+        });
+        await using var accounts = MallKit.Accounts(kol);
+        var service = await DesktopMallPurchaseService.OpenForConfirmationAsync(new DesktopLiveDataProvider(accounts),
+            AccountRole.Mallbot, approved, default);
+
+        var ticket = queue.Enqueue(new MallBuyOrder("10881", "11-leaf clover", "56226", "Shop", 500, 1),
+            new ServiceMallBuyEngine("Mallbot", service!), approved);
+        await queue.WhenIdleAsync();
+
+        Assert.Equal(MallBuyState.NotSent, ticket.State);
+        Assert.Contains("Limit geändert", ticket.Message);
+        Assert.Empty(MallKit.Purchases(kol));
+        Assert.Equal(otherReservation, ledger.CountedToday("Mallbot"));
+        Assert.True(ticket.Reservation.IsEmpty);
+    }
+
+    [Theory]
     [InlineData(-10, 0, MallBuyState.NotSent, 0)]
     [InlineData(5, 600, MallBuyState.NotSent, 0)]
     [InlineData(5, 300, MallBuyState.Settled, 1)]

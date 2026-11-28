@@ -10,7 +10,7 @@ namespace KoLibri.Tests.Desktop;
 public sealed class DesktopDailyControlsTests
 {
     [Fact]
-    public async Task Daily_tab_offers_the_hermit_clover_and_bacon_top_up_controls()
+    public async Task Daily_controls_validate_cargo_autosave_and_adventure_buttons_follow_the_selected_session()
     {
         if (Environment.GetEnvironmentVariable("KOLIBRI_RUN_X11_REPLAY") != "1")
             return; // Needs a private Xvfb; see the X11 replay tests.
@@ -41,9 +41,14 @@ public sealed class DesktopDailyControlsTests
         var root = Directory.CreateTempSubdirectory("kolibri-daily-controls-");
         try
         {
-            var accounts = DesktopKit.Accounts(new FakeKol());
-            var window = new MainWindow(null, root.FullName, accounts,
-                new DesktopSettingsStore(Path.Combine(root.FullName, "s.json")));
+            var kol = new FakeKol();
+            var accountsStore = DesktopKit.Store(AccountRole.Main);
+            var expired = DesktopKit.Store(AccountRole.Mallbot, expired: true);
+            await accountsStore.SaveAsync(expired.Records["mallbot"], default);
+            var accounts = DesktopKit.Accounts(kol, accountsStore, autoReconnect: () => false);
+            var settings = new DesktopSettingsStore(Path.Combine(root.FullName, "s.json"));
+            settings.Save(new DesktopSettings { DefaultAccount = "Main", ReloginAutomatically = false });
+            var window = new MainWindow(null, root.FullName, accounts, settings);
             window.Show();
             try
             {
@@ -59,6 +64,50 @@ public sealed class DesktopDailyControlsTests
                 Assert.Equal(1500, price.Value);
                 Assert.True(topUp.IsEffectivelyVisible && price.IsEffectivelyVisible);
                 Assert.True(window.FindControl<Button>("DailyRunButton")!.IsEffectivelyVisible);
+
+                var mode = window.FindControl<ComboBox>("DailyCargoMode")!;
+                var pockets = window.FindControl<TextBox>("DailyCargoPockets")!;
+                var error = window.FindControl<TextBlock>("DailyItemError")!;
+                mode.SelectedIndex = 1;
+                pockets.Text = "621,484";
+                await WaitUntil(() => settings.Load().DailyCargoPockets == "621,484" && !error.IsVisible);
+                pockets.Text = "abc";
+                await WaitUntil(() => error.IsVisible && error.Text?.Contains("gültige Taschennummern") == true);
+                Assert.Equal("621,484", settings.Load().DailyCargoPockets);
+                mode.SelectedIndex = 0;
+                await WaitUntil(() => settings.Load().DailyCargoMode == "auto" && !error.IsVisible);
+                Assert.Equal("621,484", settings.Load().DailyCargoPockets);
+                mode.SelectedIndex = 1;
+                pockets.Text = "484";
+                await WaitUntil(() => settings.Load().DailyCargoPockets == "484" && !error.IsVisible);
+                Assert.Equal("list", settings.Load().DailyCargoMode);
+
+                window.FindControl<Button>("NavAdventure")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                var adventure = window.FindControl<AdventuresView>("AdventurePanel")!;
+                var once = window.FindControl<Button>("EncounterStartButton")!;
+                var batch = window.FindControl<Button>("EncounterBatchStart")!;
+                Assert.True(adventure.Picker!.Select("adventure=439:The Skeleton Store"));
+                await WaitUntil(() => once.IsEffectivelyVisible && once.IsEnabled && batch.IsEnabled);
+
+                var role = window.FindControl<ComboBox>("AccountRoleSelector")!;
+                role.SelectedIndex = 1;
+                await WaitUntil(() => ToolTip.GetTip(once)?.ToString()?.Contains("expired") == true);
+                Assert.False(once.IsEnabled);
+                Assert.False(batch.IsEnabled);
+
+                role.SelectedIndex = 0;
+                Assert.True(adventure.Picker.Select("adventure=439:The Skeleton Store"));
+                await WaitUntil(() => once.IsEnabled && batch.IsEnabled);
+                await accounts.LogoutAsync(AccountRole.Main);
+                await WaitUntil(() => ToolTip.GetTip(batch)?.ToString()?.Contains("Sign in as Main") == true);
+                Assert.False(once.IsEnabled);
+                Assert.False(batch.IsEnabled);
+                Assert.Equal(0, kol.Count("GET", "adventure.php"));
+
+                async Task WaitUntil(Func<bool> condition)
+                {
+                    while (!condition()) await Task.Delay(20, timeout.Token);
+                }
             }
             finally { window.Close(); }
         }

@@ -305,7 +305,6 @@
           <local:SkillsEffectsView x:Name="InventorySkillsView" IsVisible="False" />
         </StackPanel>
         <local:DailyView x:Name="DailyPanel" IsVisible="False" />
-        <local:BrowserView x:Name="BrowserPanel" IsVisible="False" Height="620" />
 
         <StackPanel x:Name="SettingsPanel" Spacing="16" IsVisible="False">
           <Border Classes="card">
@@ -403,17 +402,19 @@
           <Grid ColumnDefinitions="2*,2*,2*" ColumnSpacing="12">
 
             <Border Classes="card" Padding="0">
-              <Grid RowDefinitions="Auto,*">
+              <Grid RowDefinitions="Auto,Auto,*">
                 <TextBlock Grid.Row="0" Text="Target" Classes="muted" Margin="12,10,12,6" />
+                <TextBox x:Name="CombatTargetFilter" Grid.Row="1" Margin="12,0,12,6" Watermark="Search monsters"
+                         TextChanged="CombatTargetFilterChanged" AutomationProperties.Name="Search combat targets" />
                 <ListBox x:Name="CombatTargetList"
-                         Grid.Row="1"
+                         Grid.Row="2" MaxHeight="260"
                          SelectionChanged="CombatTargetChanged"
                          AutomationProperties.Name="Combat target">
                   <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="local:CombatTarget">
                       <StackPanel Margin="0,2">
-                        <TextBlock Text="{Binding Name}" />
-                        <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="11" />
+                        <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Detail}" TextTrimming="CharacterEllipsis" Classes="muted" FontSize="11" />
                       </StackPanel>
                     </DataTemplate>
                   </ListBox.ItemTemplate>
@@ -426,15 +427,18 @@
                 <TextBlock Grid.Row="0" Text="Skills" Classes="muted" Margin="12,10,12,6" />
                 <ComboBox Grid.Row="1"
                           x:Name="CombatSkillPicker"
-                          Width="220"
-                          HorizontalAlignment="Left"
+                          HorizontalAlignment="Stretch"
                           Margin="12,0,12,6"
                           SelectionChanged="CombatSkillPicked"
                           AutomationProperties.Name="Pick a skill" />
-                <ListBox Grid.Row="2" x:Name="CombatSkillList">
+                <ListBox Grid.Row="2" x:Name="CombatSkillList" MaxHeight="260" KeyDown="CombatOptionListKeyDown">
                   <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="local:CombatOption">
-                      <TextBlock Text="{Binding Name}" Margin="0,2" />
+                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
+                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                        <Button Grid.Column="1" Content="×" Padding="6,0" Click="CombatOptionRemoveClick"
+                                AutomationProperties.Name="{Binding Name, StringFormat='Remove {0}'}" />
+                      </Grid>
                     </DataTemplate>
                   </ListBox.ItemTemplate>
                 </ListBox>
@@ -446,15 +450,18 @@
                 <TextBlock Grid.Row="0" Text="Items" Classes="muted" Margin="12,10,12,6" />
                 <ComboBox Grid.Row="1"
                           x:Name="CombatItemPicker"
-                          Width="220"
-                          HorizontalAlignment="Left"
+                          HorizontalAlignment="Stretch"
                           Margin="12,0,12,6"
                           SelectionChanged="CombatItemPicked"
                           AutomationProperties.Name="Pick an item" />
-                <ListBox Grid.Row="2" x:Name="CombatItemList">
+                <ListBox Grid.Row="2" x:Name="CombatItemList" MaxHeight="260" KeyDown="CombatOptionListKeyDown">
                   <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="local:CombatOption">
-                      <TextBlock Text="{Binding Name}" Margin="0,2" />
+                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
+                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                        <Button Grid.Column="1" Content="×" Padding="6,0" Click="CombatOptionRemoveClick"
+                                AutomationProperties.Name="{Binding Name, StringFormat='Remove {0}'}" />
+                      </Grid>
                     </DataTemplate>
                   </ListBox.ItemTemplate>
                 </ListBox>
@@ -465,7 +472,7 @@
 
           <Border Classes="card">
             <StackPanel Spacing="8">
-              <Grid ColumnDefinitions="Auto,Auto,Auto" ColumnSpacing="18">
+              <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="18">
                 <StackPanel Spacing="4">
                   <TextBlock Text="Abort below" Classes="muted" FontSize="11" />
                   <NumericUpDown x:Name="CombatAbortHp"
@@ -481,13 +488,13 @@
                   <NumericUpDown x:Name="CombatMaxRounds"
                                  Width="120"
                                  Minimum="1"
-                                 Maximum="200"
+                                 Maximum="50"
                                  Increment="5"
                                  ValueChanged="CombatRoundsChanged"
                                  AutomationProperties.Name="Maximum number of rounds" />
                 </StackPanel>
                 <StackPanel Grid.Column="2" Spacing="4" VerticalAlignment="Center">
-                  <TextBlock Text="Uses the open adventure on the selected account." Classes="muted" FontSize="11" />
+                  <TextBlock Text="Uses the open adventure on the selected account." Classes="muted" FontSize="11" TextWrapping="Wrap" />
                 </StackPanel>
               </Grid>
               <Border Classes="panel-subtle" Padding="10">
@@ -497,7 +504,9 @@
                            TextWrapping="Wrap" />
               </Border>
               <StackPanel Orientation="Horizontal" Spacing="8">
-                <Button x:Name="CombatRunButton"
+                <Button x:Name="CombatRunButton" IsEnabled="False"
+                        ToolTip.ShowOnDisabled="True" ToolTip.Tip="Available during an open fight."
+                        AutomationProperties.HelpText="Available during an open fight."
                         Classes="primary"
                         Content="▶  Fight current encounter"
                         Click="CombatRunClick"
@@ -576,7 +585,7 @@
                          AutomationProperties.Name="Choice overrides" />
               </Grid>
               <Border Classes="panel-subtle" Padding="10">
-                <TextBlock x:Name="CombatFarmSummary" Text="{Binding FarmSummary}" Classes="body" TextWrapping="Wrap" />
+                <TextBlock x:Name="CombatFarmSummary" Text="{Binding FarmSummary}" Classes="body" Classes.error="{Binding FarmError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" TextWrapping="Wrap" />
               </Border>
             </StackPanel>
           </Border>
@@ -589,6 +598,15 @@
 
     </StackPanel>
     </ScrollViewer>
+
+    <Grid x:Name="BrowserPage" Grid.Row="1" Grid.Column="1" RowDefinitions="Auto,*" RowSpacing="12"
+          MaxWidth="1100" Margin="{DynamicResource ComfortableContentMargin}" IsVisible="False">
+      <Grid ColumnDefinitions="*,Auto">
+        <TextBlock Text="Browser" Classes="h1" />
+        <TextBlock Grid.Column="1" Text="{Binding #ShellPageDescription.Text}" Classes="muted" VerticalAlignment="Center" />
+      </Grid>
+      <local:BrowserView x:Name="BrowserPanel" Grid.Row="1" />
+    </Grid>
 
     <Border x:Name="SessionLogBar" Grid.Row="2" Grid.ColumnSpan="2" Classes="shell-header"
             BorderThickness="0,1,0,0" Padding="14,2">

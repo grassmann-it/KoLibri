@@ -166,6 +166,7 @@ namespace KoLibri
                 if (listing.UnitPrice > maxPrice) break;
                 if (!excluded.Add(listing.StoreId)) continue;
                 var take = Math.Min(remaining, listing.Quantity);
+                if (listing.LimitPerDay is 0) continue;
                 if (listing.LimitPerDay is > 0 and var limit) take = Math.Min(take, limit);
                 var affordable = budget - total <= 0 ? 0 : (int)Math.Min(take, (budget - total) / listing.UnitPrice);
                 if (affordable < take)
@@ -211,6 +212,14 @@ namespace KoLibri
             {
                 if (bought >= order.Quantity) break;
                 var current = fresh.Listings.FirstOrDefault(l => l.StoreId == planned.StoreId);
+                var requested = Math.Min(planned.Quantity, order.Quantity - bought);
+                if (current is { LimitPerDay: { } limit } && limit < requested)
+                {
+                    lines.Add(new PurchaseLine(planned.StoreId, current.UnitPrice, requested, 0,
+                        $"Limit geändert: Der Shop erlaubt jetzt höchstens {limit} Stück pro Tag."));
+                    refused = true;
+                    continue;
+                }
                 if (current is null || current.Quantity <= 0 || current.UnitPrice <= 0)
                 {
                     lines.Add(new PurchaseLine(planned.StoreId, planned.UnitPrice, planned.Quantity, 0, "The listing is gone."));
@@ -231,7 +240,7 @@ namespace KoLibri
                         $"The price rose from {planned.UnitPrice} to {current.UnitPrice} since the quote; nothing above the approved price is bought. Quote again."));
                     continue;
                 }
-                var quantity = Math.Min(Math.Min(planned.Quantity, current.Quantity), order.Quantity - bought);
+                var quantity = Math.Min(requested, current.Quantity);
                 var cost = quantity * current.UnitPrice;
                 if (cost > approvedTotal - spent)
                 {
@@ -313,7 +322,7 @@ namespace KoLibri
             var mapped = listings
                 .Select(l => int.TryParse(l.StoreId, NumberStyles.None, CultureInfo.InvariantCulture, out var store)
                     ? new MallListing(store, l.StoreName ?? l.SellerName ?? store.ToString(CultureInfo.InvariantCulture), id, l.Price,
-                        l.Quantity, l.PurchaseLimit is > 0 ? l.PurchaseLimit : null)
+                        l.Quantity, l.PurchaseLimit)
                     {
                         LimitKnown = l.LimitKind != CoreMarkt.MallLimitKind.Unknown || l.PurchaseLimit is > 0,
                         QuantityKnown = l.QuantityKnown

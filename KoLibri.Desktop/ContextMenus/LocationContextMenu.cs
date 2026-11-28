@@ -10,12 +10,14 @@ public sealed record LocationMenuTarget(string LocationId, string Name, string? 
 /// </summary>
 public sealed class LocationContextMenu(IShellHost host, Action<LocationMenuTarget, int>? adventure = null)
 {
-    public IReadOnlyList<ContextMenuItem> Build(LocationMenuTarget location) =>
+    public IReadOnlyList<ContextMenuItem> Build(LocationMenuTarget location, bool isFavorite = false, Action? toggleFavorite = null) =>
     [
         ContextMenuItem.Action("Adventure here", () => Run(location, 1)),
         ContextMenuItem.Action(
             $"Run {location.RunTurns} turns" + (location.StopItemId is null ? "" : $" (until item {location.StopItemId})"),
             () => Run(location, location.RunTurns)),
+        .. (toggleFavorite is null ? Array.Empty<ContextMenuItem>() :
+            [ContextMenuItem.Action(isFavorite ? "Remove from favorites" : "Add to favorites", toggleFavorite)]),
         ContextMenuItem.Separator,
         ContextMenuItem.Action("Copy name", MenuActions.Copy(host, location.Name, "location name")),
         ContextMenuItem.Action("Copy id", MenuActions.Copy(host, location.LocationId, "location id")),

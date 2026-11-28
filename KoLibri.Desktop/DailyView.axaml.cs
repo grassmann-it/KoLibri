@@ -17,6 +17,10 @@ public partial class DailyView : UserControl
 
     private IDailyStepHandlers? _stepHandlers;
     private DailyBriefingViewModel? _model;
+    private bool _itemControlsLoaded;
+    private string? _itemError;
+
+    internal Func<string, string, bool, string?>? SaveItemSettings { get; set; }
 
     /// <summary>Right-click and keyboard menu of the step list.</summary>
     public RowContextMenuController<DailyStepRow>? StepMenu { get; private set; }
@@ -32,36 +36,70 @@ public partial class DailyView : UserControl
     /// <summary>Shows the steps and the stale-session banner of the account view model.</summary>
     public void Bind(DailyBriefingViewModel model)
     {
-        if (_model is not null) _model.PropertyChanged -= OnModelChanged;
+        if (_model is not null)
+        {
+            _model.PropertyChanged -= OnModelChanged;
+            _model.Rows.CollectionChanged -= OnPlanChanged;
+            _model.Steps.CollectionChanged -= OnPlanChanged;
+        }
         _model = model;
         this.FindControl<ListBox>("DailyStepList")!.ItemsSource = model.Steps;
         model.PropertyChanged += OnModelChanged;
-        RenderBanner();
-        RenderItemSettings(model.CurrentSettings);
+        model.Rows.CollectionChanged += OnPlanChanged;
+        model.Steps.CollectionChanged += OnPlanChanged;
+        if (!_itemControlsLoaded)
+        {
+            var settings = model.CurrentSettings;
+            this.FindControl<TextBox>("DailyCargoPockets")!.Text = settings.DailyCargoPockets;
+            this.FindControl<ComboBox>("DailyCargoMode")!.SelectedIndex = settings.DailyCargoMode switch { "list" => 1, "off" => 2, _ => 0 };
+            this.FindControl<CheckBox>("DailyPlayChess")!.IsChecked = settings.DailyPlayChess;
+            _itemControlsLoaded = true;
+            ApplyItemSettings();
+        }
+        RenderPlan();
     }
 
     private void OnModelChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(DailyBriefingViewModel.SessionStale) or nameof(DailyBriefingViewModel.SessionBannerText))
-            Avalonia.Threading.Dispatcher.UIThread.Post(RenderBanner);
+        if (e.PropertyName is nameof(DailyBriefingViewModel.SessionStale) or nameof(DailyBriefingViewModel.SessionBannerText)
+            or nameof(DailyBriefingViewModel.LoadState))
+            RenderPlan();
     }
 
-    private void RenderBanner()
+    private void OnPlanChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e) => RenderPlan();
+
+    private void RenderPlan()
     {
-        this.FindControl<Border>("DailyStaleBanner")!.IsVisible = _model?.SessionStale == true;
+        var stale = _model?.SessionStale == true;
+        this.FindControl<Border>("DailyStaleBanner")!.IsVisible = stale;
         this.FindControl<TextBlock>("DailyStaleBannerText")!.Text = _model?.SessionBannerText ?? "";
+        this.FindControl<Border>("DailyStepCard")!.IsVisible = !stale && _model?.Steps.Count > 0;
+        this.FindControl<Border>("DailyBriefingTable")!.IsVisible = !stale && _model?.HasPlan == true;
+        var run = this.FindControl<Button>("DailyRunButton")!;
+        var reason = _itemError ?? (stale || _model?.HasPlan != true
+            ? "Melde dich an und lade das Daily-Briefing." : null);
+        run.IsEnabled = reason is null && _model?.LoadState != DesktopLoadState.Loading;
+        ToolTip.SetTip(run, reason);
+        Avalonia.Automation.AutomationProperties.SetHelpText(run, reason);
     }
 
-    /// <summary>Fills the Cargo pocket list and the chess opt-in from the saved settings.</summary>
-    private void RenderItemSettings(DesktopSettings settings)
+    private void DailyItemControlsChanged(object? sender, RoutedEventArgs e)
     {
-        if (this.FindControl<TextBox>("DailyCargoPockets") is { } pockets) pockets.Text = settings.DailyCargoPockets;
-        if (this.FindControl<ComboBox>("DailyCargoMode") is { } mode)
-            mode.SelectedIndex = settings.DailyCargoMode switch { "list" => 1, "off" => 2, _ => 0 };
-        if (this.FindControl<CheckBox>("DailyPlayChess") is { } chess) chess.IsChecked = settings.DailyPlayChess;
-        if (this.FindControl<TextBlock>("DailyCargoHint") is { } hint)
-            hint.Text = "Nach Wert: the most valuable full pocket without a fight (items × market price, Meat; ties go to Meat). "
-                + "Liste: the first full pocket of the list. Each pocket works once per ascension; fight pockets are refused.";
+        if (_itemControlsLoaded) ApplyItemSettings();
+    }
+
+    internal string? ApplyItemSettings()
+    {
+        var mode = (this.FindControl<ComboBox>("DailyCargoMode")!.SelectedItem as ComboBoxItem)?.Tag as string ?? "auto";
+        var pockets = this.FindControl<TextBox>("DailyCargoPockets")!;
+        pockets.IsEnabled = mode == "list";
+        var chess = this.FindControl<CheckBox>("DailyPlayChess")!.IsChecked == true;
+        _itemError = SaveItemSettings?.Invoke(mode, pockets.Text?.Trim() ?? "", chess);
+        var error = this.FindControl<TextBlock>("DailyItemError")!;
+        error.Text = _itemError;
+        error.IsVisible = _itemError is not null;
+        RenderPlan();
+        return _itemError;
     }
 
     /// <summary>The entries for a step row. Building runs nothing.</summary>

@@ -8,14 +8,14 @@ internal static class Program
     public static int Main(string[] args)
     {
         ShutdownGuard.Install();
-        try
+        return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args, lifetime =>
         {
-            return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
-        }
-        finally
-        {
-            ShutdownGuard.MarkDispatcherStopped();
-        }
+            lifetime.Exit += (_, _) =>
+            {
+                ShutdownGuard.MarkLifetimeExit();
+                if (OperatingSystem.IsLinux()) GtkHost.Stop();
+            };
+        });
     }
 
     public static AppBuilder BuildAvaloniaApp()
@@ -41,7 +41,7 @@ internal static class Program
 /// </summary>
 internal static class ShutdownGuard
 {
-    private static volatile bool _dispatcherStopped;
+    private static volatile bool _lifetimeExiting;
     private static int _installed;
 
     public static void Install()
@@ -49,18 +49,24 @@ internal static class ShutdownGuard
         if (Interlocked.Exchange(ref _installed, 1) == 1) return;
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
-            if (e.ExceptionObject is not Exception exception || !IsLateDBusCancellation(exception, _dispatcherStopped)) return;
+            if (e.ExceptionObject is not Exception exception || !IsLateDBusCancellation(exception, _lifetimeExiting)) return;
             Console.Error.WriteLine("Exit: ignored a DBus signal that arrived after the UI dispatcher stopped (Avalonia/Tmds.DBus).");
             Environment.Exit(Environment.ExitCode);
         };
     }
 
-    public static void MarkDispatcherStopped() => _dispatcherStopped = true;
+    public static void MarkLifetimeExit() => _lifetimeExiting = true;
 
-    internal static bool IsLateDBusCancellation(Exception exception, bool dispatcherStopped)
-        => dispatcherStopped
-           && exception is OperationCanceledException
-           && exception.StackTrace is { } trace
-           && trace.Contains("Tmds.DBus", StringComparison.Ordinal)
-           && trace.Contains("Avalonia.Threading.Dispatcher", StringComparison.Ordinal);
+    internal static bool IsLateDBusCancellation(Exception exception, bool lifetimeExiting)
+    {
+        if (!lifetimeExiting || exception is not TaskCanceledException || exception.StackTrace is not { } trace)
+            return false;
+        var frames = trace.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        // Only Avalonia dispatcher frames (Wait, InvokeImpl, Send, the sync context) may sit above the DBus emit.
+        var emit = Array.IndexOf(frames, "at Tmds.DBus.Protocol.DBusConnection.Observer.Emit(Exception exception)");
+        if (emit <= 0) return false;
+        var above = frames[..emit];
+        return above.All(frame => frame.StartsWith("at Avalonia.Threading.", StringComparison.Ordinal))
+            && above.Any(frame => frame.StartsWith("at Avalonia.Threading.Dispatcher.Send(", StringComparison.Ordinal));
+    }
 }

@@ -96,7 +96,18 @@ public interface IMallPurchasePrompt
 
 /// <param name="RemainingDailyBudget">Meat left of today's budget (shown only; the ledger decides when buying). Negative = unknown.</param>
 public sealed record MallPurchasePromptContext(
-    string Account, MallOfferRow Offer, int MaxQuantity, long RemainingDailyBudget = -1);
+    string Account, MallOfferRow Offer, int MaxQuantity, long RemainingDailyBudget = -1, long MaxMeatPerPurchase = long.MaxValue)
+{
+    internal string? QuantityProblem(int count)
+    {
+        if (count < 1 || count > MaxQuantity) return "The quantity is above the available offer or your purchase limit.";
+        if (Offer.UnitPrice <= 0) return "This offer has no valid price.";
+        if (count > MaxMeatPerPurchase / Offer.UnitPrice) return "This is above your Meat limit per purchase.";
+        if (RemainingDailyBudget >= 0 && count > RemainingDailyBudget / Offer.UnitPrice)
+            return "This is above today's remaining budget.";
+        return null;
+    }
+}
 
 /// <summary>
 /// Connects the Buy button of the search view to the purchase service: ask the user (compact confirmation),
@@ -207,19 +218,12 @@ public sealed class MallPurchaseCoordinator : IMallPurchaseRequest
     public MallBuyQueue Queue { get; }
 
     public bool CanRequest(MallOfferRow offer)
-        => !IsBusy && !offer.IsStale && offer.UnitPrice > 0 && offer.Stock != 0 && long.TryParse(offer.ShopId, out _);
+        => !IsBusy && !offer.IsStale && offer.UnitPrice > 0 && QuoteQuantity(offer, int.MaxValue) > 0 && long.TryParse(offer.ShopId, out _);
 
-    private (DesktopMallPurchaseService Service, DateTimeOffset At)? _session;
-
-    private async Task<DesktopMallPurchaseService?> SessionAsync(CancellationToken ct)
+    private static int QuoteQuantity(MallOfferRow offer, int maximum)
     {
-        // The service (and its settings) is reused for a few minutes; the library session behind it is looked up per buy.
-        if (_session is { } cached && DateTimeOffset.UtcNow - cached.At < TimeSpan.FromMinutes(5))
-            return cached.Service;
-        var opened = await _open(ct).ConfigureAwait(true);
-        if (opened is null) { _session = null; return null; }
-        _session = (opened, DateTimeOffset.UtcNow);
-        return opened;
+        var quantity = Math.Min(maximum, offer.Stock ?? maximum);
+        return offer.LimitKind == MallLimitKind.Limited ? Math.Min(quantity, offer.DailyLimit ?? 0) : quantity;
     }
 
     /// <summary>
@@ -242,22 +246,22 @@ public sealed class MallPurchaseCoordinator : IMallPurchaseRequest
             }
             var what = string.Create(CultureInfo.InvariantCulture,
                 $"{offer.ItemName} from {offer.ShopName} at {offer.UnitPrice:N0}");
-            if (await SessionAsync(cancellationToken).ConfigureAwait(true) is not { } service)
+            if (await _open(cancellationToken).ConfigureAwait(true) is not { } service)
             {
                 Say(SessionLogKind.Error, $"Cannot buy {what}: {_account} is not signed in.");
                 return;
             }
             var options = service.Options;
+            // Reserve/settle in the queue. These checks enforce what the operator is allowed to approve.
+            var remaining = Math.Max(0, options.MaxDailySpend - _ledger.CountedToday(_account));
+            var context = new MallPurchasePromptContext(_account, offer,
+                QuoteQuantity(offer, options.MaxQuantityPerPurchase), remaining, options.MaxMeatPerPurchase);
             int? chosen = quantity;
             if (chosen is null)
             {
-                // Everything counted today (settled, unclear, every open reservation once), so the budget shown is what is really left.
-                var remaining = Math.Max(0, options.MaxDailySpend - _ledger.CountedToday(_account));
                 try
                 {
-                    chosen = await _prompt.AskAsync(
-                        new MallPurchasePromptContext(_account, offer, options.MaxQuantityPerPurchase, remaining),
-                        cancellationToken).ConfigureAwait(true);
+                    chosen = await _prompt.AskAsync(context, cancellationToken).ConfigureAwait(true);
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException)
                 {
@@ -268,6 +272,12 @@ public sealed class MallPurchaseCoordinator : IMallPurchaseRequest
             if (chosen is not { } count || count <= 0)
             {
                 _log.Purchase($"Purchase of {what} cancelled; nothing was sent.");
+                return;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (context.QuantityProblem(count) is { } problem)
+            {
+                Say(SessionLogKind.Error, $"Cannot buy {what}: {problem} Nothing was sent.");
                 return;
             }
             Queue.Enqueue(

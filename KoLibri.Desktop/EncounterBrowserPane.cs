@@ -47,6 +47,7 @@ public sealed class EncounterBrowserPane : IDisposable
         _operationCancellation = null; // the cancelled operation must not block the new account
         Session = new EncounterBrowserSessionViewModel(_openSession, _tokenStore, role);
         Browser?.ShowEncounter(null);
+        OperationChanged?.Invoke();
     }
 
     public bool ObserveAscension(AccountRole role, string profileId, int? count)
@@ -58,6 +59,9 @@ public sealed class EncounterBrowserPane : IDisposable
         if (changed) SelectAccount(role);
         return changed;
     }
+
+    public bool IsOperating => _operationCancellation is not null;
+    public event Action? OperationChanged;
 
     public EncounterBrowserViewModel? Browser { get; private set; }
     public EncounterBrowserSessionViewModel? Session { get; private set; }
@@ -119,7 +123,7 @@ public sealed class EncounterBrowserPane : IDisposable
             job.CombatRules, job.Farm);
 
     /// <summary>Fights the open fight with the plan (<paramref name="rules"/>: AutoCombatPolicy rule text).</summary>
-    public ValueTask FightCurrentAsync(CombatTarget target, string rules, int maxRounds, int minimumHpPercent)
+    public ValueTask FightCurrentAsync(CombatTarget? target, string? rules, int maxRounds, int minimumHpPercent)
         => RunAsync((session, browser, token) => session.FightCurrentAsync(browser, target, rules, maxRounds, minimumHpPercent, token));
 
     public ValueTask RecheckAsync(CancellationToken cancellationToken = default)
@@ -135,6 +139,7 @@ public sealed class EncounterBrowserPane : IDisposable
         _operationCancellation = pending;
         try
         {
+            OperationChanged?.Invoke();
             await operation(session, browser, pending.Token);
             if (ReferenceEquals(Session, session))
                 _setStatus(session.LastMessage ?? "No adventure result.");
@@ -158,7 +163,11 @@ public sealed class EncounterBrowserPane : IDisposable
         }
         finally
         {
-            if (ReferenceEquals(_operationCancellation, pending)) _operationCancellation = null;
+            if (ReferenceEquals(_operationCancellation, pending))
+            {
+                _operationCancellation = null;
+                OperationChanged?.Invoke();
+            }
         }
     }
 
@@ -170,6 +179,7 @@ public sealed class EncounterBrowserPane : IDisposable
         _operationCancellation = pending;
         try
         {
+            OperationChanged?.Invoke();
             var message = await operation(session, pending.Token);
             // A late answer from a switched account must not land in the new account's status.
             if (ReferenceEquals(Session, session)) _setStatus(message);
@@ -184,7 +194,11 @@ public sealed class EncounterBrowserPane : IDisposable
         }
         finally
         {
-            if (ReferenceEquals(_operationCancellation, pending)) _operationCancellation = null;
+            if (ReferenceEquals(_operationCancellation, pending))
+            {
+                _operationCancellation = null;
+                OperationChanged?.Invoke();
+            }
         }
     }
 
@@ -201,7 +215,6 @@ public sealed class EncounterBrowserPane : IDisposable
     public void EndSession()
     {
         _operationCancellation?.Cancel();
-        _operationCancellation = null;
         Session?.EndSession();
         Browser?.ShowEncounter(null);
         _setStatus("Manuelle Adventure-Sitzung beendet.");
