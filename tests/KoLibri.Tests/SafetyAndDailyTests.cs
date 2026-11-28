@@ -40,6 +40,62 @@ public sealed class SafetyAndDailyTests
     }
 
     [Fact]
+    public async Task Approval_tokens_pin_choice_id_option_and_fight_payload()
+    {
+        var guard = new ApprovalGuard(new HashSet<GuardedActionKind> { GuardedActionKind.Choice, GuardedActionKind.Fight },
+            TimeSpan.FromMinutes(5));
+        var kol = new FakeKol().On("GET choice.php", ActionTests.ChoicePage).On("POST choice.php", ActionTests.ChoiceDone)
+            .On("POST fight.php", ActionTests.FightWon);
+        await using var client = TestClient.Create(kol, guard: guard);
+        await using var session = await client.OpenAsync("main");
+        var adventure = session.Adventure;
+
+        await Check(() => adventure.ChooseAsync(1234, 1), () => adventure.ChooseAsync(1234, 2), () => adventure.ChooseAsync(1235, 1));
+        await Check(() => adventure.FightAsync(CombatAction.Skill(10)), () => adventure.FightAsync(CombatAction.Skill(11)),
+            () => adventure.FightAsync(CombatAction.Attack));
+        await Check(() => adventure.FightAsync(CombatAction.Item(2, 3)), () => adventure.FightAsync(CombatAction.Item(2, 4)),
+            () => adventure.FightAsync(CombatAction.Item(2)));
+        Assert.Equal(1, kol.Count("POST", "choice.php"));
+        Assert.Equal(2, kol.Count("POST", "fight.php"));
+
+        async Task Check(Func<Task> approved, params Func<Task>[] mismatches)
+        {
+            var action = (await Assert.ThrowsAsync<ActionDeniedException>(approved)).Action;
+            Assert.NotNull(action.Binding);
+            guard.Present(guard.Issue(action).Value);
+            foreach (var mismatch in mismatches)
+                await Assert.ThrowsAsync<ActionDeniedException>(mismatch);
+            await approved();
+            await Assert.ThrowsAsync<ActionDeniedException>(approved);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false, "viral vi<wbr>deo")]
+    [InlineData(true, true, false, "viral vi&shy;deo")]
+    public async Task Meme_shop_marks_an_absent_item_only_from_a_readable_shop_table(bool table, bool incompleteRow, bool expectedDone,
+        string offered = "viral <b>video</b>")
+    {
+        const string hash = "0123456789abcdef";
+        var rows = "<tr><td>internet point<input name=whichrow value=821></td></tr>";
+        if (incompleteRow) rows += $"<tr><td>{offered}</td></tr>";
+        var html = $"<a href='shop.php?whichshop=bacon&pwd={hash}'>Shop</a>" + (table ? $"<table>{rows}</table>" : "");
+        var kol = new FakeKol().On("GET api.php?what=inventory", """{"8763":20}""").On("GET shop.php", html);
+        await using var client = TestClient.Create(kol);
+        await using var session = await client.OpenAsync("main");
+
+        var result = await DailyRun.RunMemeShopAsync(session);
+
+        var step = Assert.Single(result.Steps);
+        Assert.Contains(expectedDone ? "already bought" : "Could not verify", step.Message);
+        Assert.Equal(expectedDone, session.Daily.IsDone(DailyRun.Markers.MemeBuy("viral video")));
+        Assert.DoesNotContain(kol.Requests, r => r.Path.Contains("action=buyitem"));
+    }
+
+    [Fact]
     public async Task Approval_for_zero_quantity_or_Meat_cannot_cover_positive_values()
     {
         var guard = new ApprovalGuard(new HashSet<GuardedActionKind> { GuardedActionKind.SendMail }, TimeSpan.FromMinutes(5));

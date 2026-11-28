@@ -93,7 +93,7 @@ public partial class KolibriMcpServer
         var runId = RequiredString(arguments, "runId");
         var execute = McpArgs.Execute(arguments);
         var approvalToken = ApprovalTokenFor(arguments);
-        var maxChoices = Math.Clamp(NullableIntProperty(arguments, "maxChoices") ?? 10, 1, 1_000);
+        var maxChoices = Math.Max(1, NullableIntProperty(arguments, "maxChoices") ?? Adventurer.MaxChoicesPerTurn);
         var maxDurationSeconds = Math.Max(1, NullableIntProperty(arguments, "maxDurationSeconds") ?? 120);
         var location = OptionalString(arguments, "locationId");
         var result = await bridge.RunChoiceChainAsync(
@@ -250,7 +250,7 @@ public partial class KolibriMcpServer
             + "\"execute\":{\"type\":\"boolean\",\"default\":false},"
             + "\"approvalToken\":{\"type\":\"string\"},"
             + "\"planId\":{\"type\":\"string\"},"
-            + "\"maxGatewaySteps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10000},"
+            + "\"maxGatewaySteps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10000,\"description\":\"Total adventure, choice and fight POSTs\"},"
             + "\"maxDurationSeconds\":{\"type\":\"integer\",\"minimum\":1},"
             + "\"maxTurns\":{\"type\":\"integer\"},"
             + "\"turnsUsed\":{\"type\":\"integer\"},"
@@ -270,7 +270,7 @@ public partial class KolibriMcpServer
             + "\"runId\":{\"type\":\"string\"},"
             + "\"locationId\":{\"type\":\"string\"},"
             + "\"choiceActions\":{\"type\":\"string\"},"
-            + "\"maxChoices\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000},"
+            + "\"maxChoices\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":" + Adventurer.MaxChoicesPerTurn.ToString(CultureInfo.InvariantCulture) + "},"
             + "\"maxDurationSeconds\":{\"type\":\"integer\",\"minimum\":1},"
             + "\"execute\":{\"type\":\"boolean\",\"default\":false},"
             + "\"approvalToken\":{\"type\":\"string\"},"

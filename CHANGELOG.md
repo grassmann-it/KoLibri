@@ -31,7 +31,7 @@ auto-combat loop, and write your own tools with `using KoLibri;`. Usable, not st
 - The tag workflow attaches the two nupkgs to the GitHub release. They are not pushed to nuget.org.
 - [samples/cookbook](samples/cookbook/README.md): five small apps (status, farm loop, mall buy, KMail bot, events)
   that use only the public API.
-- `tests/ConsumerSmoke` builds consumers against the packed nupkgs. <ConsumerSmoke: confirm when merged>
+- `scripts/consumer-smoke.sh` builds consumers against the packed nupkgs.
 
 ### Apps
 - CLI `kolibri`: login/refresh, status, inventory, consume, cast, rest, `adventure run` (auto-combat with HP floor,
@@ -39,15 +39,15 @@ auto-combat loop, and write your own tools with `using KoLibri;`. Usable, not st
   `daily run` (with `--only` / `--skip`, aliases `daily campfire|hermit|internet-shop`; owned daily items: cheap toaster,
   VIP Klaw 3x, Cargo Cultist Shorts pocket by value by default (`--cargo-pocket auto|none|N,M`), fancy chess set with
   `--chess`; the run reports what each step gained) and `daily audit`, mall search,
-  shop read and `shop add`, pirate keys, relay. Adventure farm flags (`--combat-rules`, `--recover-hp`,
-  `--stop-item`, ...) and an experimental `reprice`: <placeholder until merged>.
+  shop read and `shop add`, pirate keys, relay. Farm flags such as `--combat-rules`, `--recover-hp` and `--stop-item`
+  are available on `adventure run`. `reprice` is available with `--experimental`.
 - MCP `kolibri-mcp`: 19 core tools by default (`kol_status`, `kol_inventory`, `kol_login_status`,
   `kol_adventure_locations`, `kol_adventure_run_execute`, `kol_combat_inspect`, `kol_combat_decision`,
   `kol_choice_pending`, `kol_choice_options`, `kol_choice_chain_execute`, `kol_use_item`, `kol_consume`, `kol_rest`,
   `kol_price_summary`, `kol_mall_buy`, `kol_send_message`, `kol_daily_audit`, `kol_run_daily_bridge`,
   `kol_meme_shop`); every write is two-step with a `planId` and granted daily limits.
 - Desktop: live character pane, inventory, skills, gear, adventures with the auto-combat batch, mall, daily, browser,
-  settings. Turtle Tamer encounters are clicked through by default. <L3: final list>
+  settings. Turtle Tamer encounters are clicked through by default.
 - Experimental extras (arbitrage, bribes, CRM, price reports) stay hidden behind `--experimental` /
   `KOLIBRI_EXPERIMENTAL=1`.
 
@@ -61,12 +61,25 @@ auto-combat loop, and write your own tools with `using KoLibri;`. Usable, not st
   `daily go|breakfast|routine` names are aliases of `daily run`. There are no transfer commands.
 - MCP: planner and analytics tools removed from the default surface (experimental only).
 
-### Verified live
-- <from the acceptance table: IDs and date>
+### Fixes on 28 November 2026
 
-### Known limits
+- Daily reports distinguish steps omitted by `--only` from steps skipped explicitly. The docs cover desktop browser backends, farm flags and CLI approval requirements (#113, #114).
+- Mall spend ledgers serialize reservations and reconciliation, enforce current limits before sending and carry in-flight purchases across KoL rollover. Safety budgets and daily markers use the 03:30 UTC rollover. Holds cover ambiguous sends and are pruned when older than yesterday's KoL day (#115–#117, #121, #122).
+- Recovery enforces the paid-rest budget and combat limits. Uncertain Hermit trades stop further trades until resolved with `daily hermit-reconcile` (#118, #122).
+- Login saves the User-Agent alongside the cookie. Reconnect renews the pair and preserves concurrent account label and tag edits (#119, #121).
+- Desktop fixes cover settings, Mall purchase tickets, and the shutdown guard for UI dispatcher and D-Bus waits (#120).
+- Meme Shop reports include refused steps and their messages (#123).
+
+### Known issues in 0.5.0
+
+- MCP BACON top-ups can exceed their reservation if shop income arrives before the fresh quote (audit #1).
+- An MCP Mall purchase can use the previous day's hold if its POST crosses KoL rollover (audit #2).
+- An ambiguous MCP item-use response can retain only one unit of a multi-item hold. A transport exception can release the hold after dispatch (audit #4).
+- Safety can release a turn hold on a blocked encounter that later proves to have spent a turn. Paid rests reserve zero turns (audit #5).
+- The relay forwards manual browser actions outside the action guard and its budgets. `--browser-ua` can end the session (audit #6).
+- Desktop adventure runs use the initiating click as their entire approval, without a user-issued token (audit #7).
+- Windows and macOS builds are validated manually. CI build or test failures on those platforms are tolerated (audit #15).
 - CLI gaps: equip and item use are desktop and MCP only; combat macros are not implemented.
-- Windows and macOS are validated manually; CI test failures there are tolerated.
 - The desktop client has not been live-tested broadly.
 - Live use needs your own account, one session per account; agents must get user confirmation.
 

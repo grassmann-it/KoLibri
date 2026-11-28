@@ -34,6 +34,8 @@ public static class MemeShopCatalog
 /// <summary>Parsed Internet Meme Shop page: the BACON balance and the rows still on offer.</summary>
 public sealed class MemeShopPage
 {
+    private static readonly Regex TableBlock = new(
+        @"<table\b[^>]*>(?:(?!<table\b).)*?</table\s*>", RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex RowBlock = new(
         @"<tr\b[^>]*>(?<body>.*?)</tr>", RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex RowId = new(
@@ -43,6 +45,7 @@ public sealed class MemeShopPage
         @"(?<n>[\d,]+)(?:\s|<[^>]*>|&nbsp;)*BACON", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public required IReadOnlyList<MemeShopRow> Rows { get; init; }
+    private string? ShopText { get; init; }
 
     /// <summary>The session's request hash (<c>pwd</c>) embedded in the page's buy buttons, if any.</summary>
     public string? Pwd { get; init; }
@@ -53,10 +56,20 @@ public sealed class MemeShopPage
     public MemeShopRow? Find(string itemName)
         => Rows.FirstOrDefault(r => string.Equals(r.ItemName, itemName, StringComparison.OrdinalIgnoreCase));
 
+    // A known buy row inside a complete table identifies the shop. An item name still visible anywhere
+    // on the page may be an offer whose row we failed to parse.
+    internal bool ConfirmsUnavailable(string itemName)
+        => ShopText is { } text && !text.Contains(itemName, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Word-break hints inside a name (&lt;wbr&gt;, soft hyphen, zero-width space) join the word, they do not split it.</summary>
+    private static readonly Regex WordBreaks = new(@"<wbr\s*/?>|&shy;|&#173;|&#x200b;|&#8203;", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public static MemeShopPage Parse(string html)
     {
         ArgumentNullException.ThrowIfNull(html);
         var rows = new List<MemeShopRow>();
+        var tables = TableBlock.Matches(html);
+        var hasShopTable = false;
         foreach (Match block in RowBlock.Matches(html))
         {
             var body = block.Groups["body"].Value;
@@ -67,9 +80,11 @@ public sealed class MemeShopPage
                 new[] { ("internet point", 0), ("meme generator", 0), ("infinite BACON machine", 0), ("First Post shirt package", 0) }))
             {
                 if (body.Contains(name, StringComparison.OrdinalIgnoreCase)
-                    && int.TryParse(id, NumberStyles.Integer, CultureInfo.InvariantCulture, out var rowId))
+                    && int.TryParse(id, NumberStyles.Integer, CultureInfo.InvariantCulture, out var rowId) && rowId > 0)
                 {
                     rows.Add(new MemeShopRow(name, rowId));
+                    hasShopTable |= tables.Any(table => table.Index < block.Index
+                        && table.Index + table.Length > block.Index + block.Length);
                     break;
                 }
             }
@@ -81,6 +96,15 @@ public sealed class MemeShopPage
                 NumberStyles.Integer, CultureInfo.InvariantCulture, out var n))
             bacon = n;
         var pwd = Regex.Match(html, @"pwd=(?<h>[0-9a-fA-F]{16,})");
-        return new MemeShopPage { Rows = rows, Bacon = bacon, Pwd = pwd.Success ? pwd.Groups["h"].Value : null };
+        return new MemeShopPage
+        {
+            Rows = rows,
+            Bacon = bacon,
+            Pwd = pwd.Success ? pwd.Groups["h"].Value : null,
+            ShopText = hasShopTable
+                ? Regex.Replace(System.Net.WebUtility.HtmlDecode(Regex.Replace(WordBreaks.Replace(html, ""), "<[^>]+>", " "))
+                    .Replace("\u00AD", "").Replace("\u200B", ""), @"\s+", " ")
+                : null
+        };
     }
 }

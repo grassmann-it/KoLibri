@@ -271,6 +271,7 @@ public sealed class FreePullDispatcher
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.Add("Cookie", credentials.CookieHeader);
         using var response = await SendGuardedAsync(request, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
         return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
     }
 

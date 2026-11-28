@@ -54,14 +54,14 @@ Status: **done** = in 0.5.0, **partly** = in 0.5.0 with a stated limit, **later*
    journal) sits behind the one `IActionGuard` hook; daily routines and market extras live in `KoLibri.Daily` /
    `KoLibri.Extras`, which are not packed.
 8. **Cookbook.** *Done:* five small apps in [samples/cookbook](samples/cookbook/README.md) (status, farm loop with your
-   own strategy, mall buy under a price ceiling, KMail bot, events). `tests/ConsumerSmoke` is meant to build them
-   against the packed nupkgs; moving it off the old 0.4.0 package references is in progress. <ConsumerSmoke: update when merged>
+   own strategy, mall buy under a price ceiling, KMail bot, events). `scripts/consumer-smoke.sh` builds them
+   against the packed nupkgs.
 9. **Dogfooding.** *Partly.* CLI and MCP use the `KoLibri` API; the desktop is moving over.
 10. **Distribution.** *Changed.* The two library nupkgs (`KoLibri`, `KoLibri.Safety`) are attached to the GitHub
     release, not pushed to nuget.org. nuget.org and `dotnet tool` packages for the CLI and MCP server are **later**.
 
-Not in 0.5.0: CLI adventure farm flags and the experimental `reprice` command are still being merged
-<P2-W5/P3-W2 placeholder>.
+0.5.0 ships the CLI farm flags listed by `kolibri adventure run --help` and the experimental price report
+`kolibri --experimental reprice`.
 
 ## After 0.5 — towards KoLmafia parity
 

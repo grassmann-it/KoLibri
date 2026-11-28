@@ -158,7 +158,8 @@ authoritative list.
 Farm flags for `adventure run`: `--combat-rules`, `--recover-hp PCT:STEP`, `--upkeep`, `--stop-item`, `--stop-monster`,
 `--stop-title`, `--stop-on-turtle`, `--no-choice-defaults`. `--max-recovery-adventures N` budgets paid rests for the
 whole run. With the default of zero, the run rests only when the campground shows a free rest and stops with
-`Recovery` if it needs a rest and the campground shows none as free. `reprice` and `compare` are experimental.
+`Recovery` if it needs a rest and the campground shows none as free. The price reports `reprice` and `compare`
+are available with `--experimental`.
 
 ## Desktop
 
@@ -169,7 +170,7 @@ dotnet run --project KoLibri.Desktop      # or kolibri-desktop from the release 
 The desktop client needs a stored session per account (`kolibri login main`); it can renew stale ones at start.
 It has a live character pane, inventory, skills and effects, gear, adventures (browser tab, encounter view and the
 auto-combat turn batch), mall search and buy, the daily routine, an embedded browser (the relay in-process) and a
-settings view. `<L3: final panel list>`
+settings view.
 
 ## MCP
 

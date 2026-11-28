@@ -39,6 +39,13 @@ public sealed class CliTests : IDisposable
 
     private static async Task<(int Code, JsonElement Json, string Error)> Run(Func<string[], Task<int>> command, params string[] args)
     {
+        var (code, text, error) = await RunText(command, args);
+        var json = text.StartsWith('{') ? JsonDocument.Parse(text).RootElement.Clone() : default;
+        return (code, json, error);
+    }
+
+    private static async Task<(int Code, string Text, string Error)> RunText(Func<string[], Task<int>> command, params string[] args)
+    {
         var output = new StringWriter();
         var error = new StringWriter();
         var (oldOut, oldErr) = (Console.Out, Console.Error);
@@ -47,9 +54,7 @@ public sealed class CliTests : IDisposable
         int code;
         try { code = await command(args); }
         finally { Console.SetOut(oldOut); Console.SetError(oldErr); }
-        var text = output.ToString().Trim();
-        var json = text.StartsWith('{') ? JsonDocument.Parse(text).RootElement.Clone() : default;
-        return (code, json, error.ToString());
+        return (code, output.ToString().Trim(), error.ToString());
     }
 
     private Task<(int Code, JsonElement Json, string Error)> Cli(params string[] args)
@@ -181,6 +186,15 @@ public sealed class CliTests : IDisposable
     }
 
     [Fact]
+    public async Task Daily_audit_alias_exits_2_and_points_to_daily_audit()
+    {
+        var (code, _, error) = await Cli("daily-audit", "--tail", "1");
+        Assert.Equal(2, code);
+        Assert.Contains("use 'daily audit'", error);
+        Assert.Empty(_kol.Requests);
+    }
+
+    [Fact]
     public void Help_lists_replacements_not_follow_up()
     {
         var writer = new StringWriter();
@@ -189,6 +203,23 @@ public sealed class CliTests : IDisposable
         Assert.Contains("Removed in 0.5", output);
         Assert.DoesNotContain("follow-up PR", output);
         Assert.DoesNotContain("not available in KoLibri 0.5; nothing was sent", output);
+    }
+
+    [Fact]
+    public async Task Release_help_lists_farm_flags_and_experimental_reprice()
+    {
+        var (code, adventure, _) = await RunText(RunCli, "adventure", "run", "--help");
+        Assert.Equal(0, code);
+        foreach (var flag in new[] { "--combat-rules", "--recover-hp", "--stop-item", "--max-recovery-adventures" })
+            Assert.Contains(flag, adventure);
+
+        var (_, normal, _) = await RunText(RunCli, "--help");
+        var (_, experimental, _) = await RunText(RunCli, "--experimental", "--help");
+        Assert.DoesNotContain("reprice --role", normal);
+        Assert.Contains("reprice --role", experimental);
+        Assert.Empty(_kol.Requests);
+
+        static Task<int> RunCli(string[] args) => KolibriCli.RunAsync(args, _ => null);
     }
 
     [Fact]

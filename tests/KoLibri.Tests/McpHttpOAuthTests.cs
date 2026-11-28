@@ -58,6 +58,18 @@ public sealed class McpHttpOAuthTests : IAsyncLifetime
         return JsonDocument.Parse(await res.Content.ReadAsStringAsync()).RootElement.GetProperty("client_id").GetString()!;
     }
 
+    [Fact]
+    public async Task Registration_reports_a_corrupt_store_as_a_server_error()
+    {
+        var path = Path.Combine(_dir, "c.json");
+        File.WriteAllText(path, "{broken");
+        using var response = await _http.PostAsync(Base + "/register", new StringContent(
+            """{"redirect_uris":["http://127.0.0.1/cb"]}""", Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Equal("{broken", File.ReadAllText(path));
+    }
+
     private async Task<(string Token, string Html)> FlowAsync(string scope, string limits, string? wrongCode = null, string? verifierOverride = null)
     {
         var clientId = await RegisterAsync();

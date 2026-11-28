@@ -460,6 +460,26 @@ public sealed class ArchitectureReviewTests : IDisposable
         Assert.Equal(["updated"], session.Account.Tags);
     }
 
+    [Theory]
+    [InlineData(null, "Edited")]
+    [InlineData("Explicit", "Explicit")]
+    public async Task Fresh_login_saves_latest_metadata_and_honors_explicit_label(string? label, string expected)
+    {
+        var store = new RoleAccountStore(_state.FullName);
+        await store.SaveAsync(Record("main", "Before"), default);
+        var stale = Assert.Single(await store.LoadAsync(default));
+        await new RoleAccountStore(_state.FullName).SetLabelAsync(Main, "Edited", ["new-tag"], default);
+
+        var saved = await store.SaveLoginAsync(stale with { CookieHeader = "PHPSESSID=new" }, "KoLibriTest/5.0", label, default);
+        var persisted = Assert.Single(await store.LoadAsync(default));
+
+        Assert.Equal(expected, saved.Account.Label);
+        Assert.Equal(["new-tag"], saved.Account.Tags);
+        Assert.Equal(saved.Account.Label, persisted.Account.Label);
+        Assert.Equal(saved.Account.Tags.ToArray(), persisted.Account.Tags.ToArray());
+        Assert.Equal(("PHPSESSID=new", "KoLibriTest/5.0"), (persisted.CookieHeader, persisted.UserAgent));
+    }
+
     [Fact]
     public async Task Mailbox_changes_require_the_mail_right_and_limiter_defaults_match_the_spec()
     {

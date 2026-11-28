@@ -81,13 +81,12 @@ internal sealed class RoleAccountStore : IAccountStore
     }
 
     public Task SaveAsync(AccountRecord record, CancellationToken cancellationToken)
-        => SaveAsync(record, loginUserAgent: null, cancellationToken);
+        => SaveAsync(record, isLogin: false, label: null, cancellationToken);
 
-    /// <summary>
-    /// Saves a record. <paramref name="loginUserAgent"/> is the User-Agent of the login that produced the cookie:
-    /// KoL ties a session to it. For the same cookie, the record or existing credentials can supply it.
-    /// </summary>
-    internal async Task SaveAsync(AccountRecord record, string? loginUserAgent, CancellationToken cancellationToken)
+    internal Task<AccountRecord> SaveLoginAsync(AccountRecord record, string userAgent, string? label, CancellationToken cancellationToken)
+        => SaveAsync(record with { UserAgent = userAgent }, isLogin: true, label, cancellationToken);
+
+    private async Task<AccountRecord> SaveAsync(AccountRecord record, bool isLogin, string? label, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(record);
         var role = RoleOf(record.Account.Id);
@@ -119,7 +118,7 @@ internal sealed class RoleAccountStore : IAccountStore
         else
         {
             var sameCookie = previous?.CookieHeader == record.CookieHeader;
-            var userAgent = loginUserAgent ?? record.UserAgent ?? (sameCookie ? previous?.UserAgent : null);
+            var userAgent = record.UserAgent ?? (sameCookie ? previous?.UserAgent : null);
             await manager.SetCredentialsAsync(role, new CoreBasis.AccountCredentials
             {
                 CookieHeader = record.CookieHeader,
@@ -130,7 +129,15 @@ internal sealed class RoleAccountStore : IAccountStore
                 ExpiresAt = record.ExpiresAt
             }, cancellationToken).ConfigureAwait(false);
         }
-        WriteLabel(labels, IdOf(role), record.Account.Label, record.Account.Tags);
+        var id = IdOf(role);
+        if (isLogin)
+        {
+            labels.TryGetValue(id, out var fresh);
+            record = record with { Account = record.Account with { Label = label ?? fresh?.Label, Tags = fresh?.Tags ?? new[] { id } } };
+        }
+        if (!isLogin || label is not null)
+            WriteLabel(labels, id, record.Account.Label, record.Account.Tags);
+        return record;
     }
 
     internal async Task<AccountRecord> SaveReconnectAsync(Account account, string? cookieHeader, string userAgent,

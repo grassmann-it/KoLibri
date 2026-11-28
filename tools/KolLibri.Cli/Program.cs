@@ -72,7 +72,7 @@ internal static partial class KolibriCli
                 "choice" => await ChoiceCommandAsync(args[1..], env),
                 "daily" => await DailyCommandAsync(args[1..]),
                 "market-scan" or "market" => Removed(args[0], "'arbitrage plan|buy' or 'keys ...'"),
-                "daily-audit" => await DailyCommandAsync(["audit", .. args[1..]]),
+                "daily-audit" => Removed(args[0], "'daily audit'"),
                 "combat" => Removed(args[0], "'adventure inspect' or 'adventure run --fight-action ... --max-turns 1'"),
                 "autocombat" or "auto-combat" => Removed(args[0], "'adventure run --fight-action ...'"),
                 "categorize" => Removed(args[0], "'reprice' (its report carries an advice text per line)"),

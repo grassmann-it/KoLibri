@@ -135,22 +135,28 @@ internal sealed class McpHttpHost : IDisposable
     // ---- OAuth ----
     private async Task RegisterAsync(HttpListenerContext ctx)
     {
+        List<string> uris;
+        string? name;
         try
         {
             using var doc = JsonDocument.Parse(await ReadBodyAsync(ctx.Request, 20_000).ConfigureAwait(false));
             var root = doc.RootElement;
-            var uris = root.TryGetProperty("redirect_uris", out var u) && u.ValueKind == JsonValueKind.Array
+            uris = root.TryGetProperty("redirect_uris", out var u) && u.ValueKind == JsonValueKind.Array
                 ? u.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList() : [];
-            var name = root.TryGetProperty("client_name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
-            var client = _oauth.Register(name, uris);
-            if (client is null) { SendJson(ctx, 400, new { error = "invalid_redirect_uri" }); return; }
-            SendJson(ctx, 201, new
-            {
-                client_id = client.ClientId, client_name = client.ClientName, redirect_uris = client.RedirectUris,
-                token_endpoint_auth_method = "none", grant_types = new[] { "authorization_code" }, response_types = new[] { "code" },
-            });
+            name = root.TryGetProperty("client_name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
         }
-        catch (Exception ex) when (ex is JsonException or InvalidDataException) { SendJson(ctx, 400, new { error = "invalid_client_metadata" }); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+        {
+            SendJson(ctx, 400, new { error = "invalid_client_metadata" });
+            return;
+        }
+        var client = _oauth.Register(name, uris);
+        if (client is null) { SendJson(ctx, 400, new { error = "invalid_redirect_uri" }); return; }
+        SendJson(ctx, 201, new
+        {
+            client_id = client.ClientId, client_name = client.ClientName, redirect_uris = client.RedirectUris,
+            token_endpoint_auth_method = "none", grant_types = new[] { "authorization_code" }, response_types = new[] { "code" },
+        });
     }
 
     private async Task AuthorizeAsync(HttpListenerContext ctx)

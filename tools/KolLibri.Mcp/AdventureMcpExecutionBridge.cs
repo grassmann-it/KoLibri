@@ -58,9 +58,10 @@ public sealed class AdventureMcpExecutionBridge : IDisposable
             Combat = strategy,
             Choices = choices,
             StopWhen = stopWhen,
-            MaxRoundsPerFight = Math.Max(1, maxSteps)
+            MaxRoundsPerFight = Math.Max(1, maxSteps),
+            MaxGatewayPosts = Math.Max(1, maxSteps)
         }, deadline.Token).ConfigureAwait(false);
-        var stopReason = result.StopReason switch
+        var stopReason = result.GatewayLimitReached ? "StepLimitReached" : result.StopReason switch
         {
             RunStopReason.TurnsDone => "Complete",
             RunStopReason.Condition => "ConditionsSatisfied",
@@ -70,7 +71,7 @@ public sealed class AdventureMcpExecutionBridge : IDisposable
             RunStopReason.Cancelled => "DeadlineReached",
             _ => "GatewayStopped"
         };
-        var needs = result.StopReason == RunStopReason.NeedsChoice && result.Open is ChoiceEncounter open
+        var needs = stopReason == "NeedsDecision" && result.Open is ChoiceEncounter open
             ? new McpNeedsDecision(runId, locationId, open.ChoiceId.ToString(System.Globalization.CultureInfo.InvariantCulture), open.Title,
                 open.Options, result.Detail, role.ToString())
             : null;
@@ -108,7 +109,7 @@ public sealed class AdventureMcpExecutionBridge : IDisposable
         McpNeedsDecision? needs = null;
         try
         {
-            for (var i = 0; i < maxChoices; i++)
+            for (var i = 0; i < Math.Min(maxChoices, Adventurer.MaxChoicesPerTurn); i++)
             {
                 var open = await session.Adventure.GetOpenEncounterAsync(deadline.Token).ConfigureAwait(false);
                 if (open is not ChoiceEncounter choice) { stop = open is FightEncounter ? "FightOpen" : "Complete"; break; }

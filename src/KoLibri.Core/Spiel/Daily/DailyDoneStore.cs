@@ -56,10 +56,10 @@ public sealed class DailyDoneStore
     public void MarkDone(string account, string action)
     {
         var key = Key(account, action);
-        var today = KolDay(_clock.GetUtcNow());
         lock (_gate)
             Transact(map =>
             {
+                var today = KolDay(_clock.GetUtcNow());
                 foreach (var stale in map.Where(kv => kv.Value != today).Select(kv => kv.Key).ToList())
                     map.Remove(stale);
                 map[key] = today;
@@ -70,10 +70,10 @@ public sealed class DailyDoneStore
     internal bool Resolve(string account, string pending, string? confirmed)
     {
         var key = Key(account, pending);
-        var today = KolDay(_clock.GetUtcNow());
         lock (_gate)
             return Transact(map =>
             {
+                var today = KolDay(_clock.GetUtcNow());
                 if (map.GetValueOrDefault(key) != today) return false;
                 if (confirmed is not null) map[Key(account, confirmed)] = today;
                 map.Remove(key);
@@ -85,11 +85,14 @@ public sealed class DailyDoneStore
     internal IReadOnlyList<string> DoneToday(string account)
     {
         var prefix = account.ToLowerInvariant() + "|";
-        var today = KolDay(_clock.GetUtcNow());
         lock (_gate)
-            return Transact(map => (IReadOnlyList<string>)map
-                .Where(kv => kv.Value == today && kv.Key.StartsWith(prefix, StringComparison.Ordinal))
-                .Select(kv => kv.Key[prefix.Length..]).OrderBy(k => k, StringComparer.Ordinal).ToArray());
+            return Transact(map =>
+            {
+                var today = KolDay(_clock.GetUtcNow());
+                return (IReadOnlyList<string>)map
+                    .Where(kv => kv.Value == today && kv.Key.StartsWith(prefix, StringComparison.Ordinal))
+                    .Select(kv => kv.Key[prefix.Length..]).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+            });
     }
 
     internal DateTimeOffset Now => _clock.GetUtcNow();
