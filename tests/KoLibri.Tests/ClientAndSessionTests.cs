@@ -277,4 +277,51 @@ public sealed class ClientAndSessionTests
         await client.Accounts.LogoutAsync(listed.Id);
         Assert.False(Assert.Single(await client.Accounts.ListAsync()).HasSession);
     }
+    [Fact]
+    public async Task Stored_session_uses_the_User_Agent_of_the_login_that_made_it()
+    {
+        // KoL ties a session to the User-Agent of its login; another one gets the login page (live, 2026-11-28).
+        var state = Directory.CreateTempSubdirectory("kolibri-agent-").FullName;
+        var logins = new List<string>();
+        var pages = new List<string>();
+        var cookie = 0;
+        var kol = new FakeKol()
+            .On("GET login.php", "<html><body>login <input name=loginname></body></html>")
+            .On("POST login.php", (request, _) =>
+            {
+                logins.Add(request.Headers.UserAgent.ToString());
+                var response = FakeKol.Redirect("https://www.kingdomofloathing.com/main.php");
+                response.Headers.Add("Set-Cookie", $"PHPSESSID=s{++cookie}; path=/");
+                return response;
+            })
+            .On("GET main.php", "<html><body>main</body></html>")
+            .On("GET charpane.php", (request, _) =>
+            {
+                pages.Add(request.Headers.UserAgent.ToString());
+                return FakeKol.Html("<html><body>charpane</body></html>");
+            });
+        KolibriClient Client(string? agent = null)
+            => KolibriClient.Create(new KolibriOptions { HttpHandler = kol, StateDirectory = state, DisableLimiterForTests = true, UserAgent = agent });
+
+        // An older build logged in with its own User-Agent.
+        await using (var old = Client("LibKolibri/0.4.0"))
+        await using (await old.LoginAsync("Tester", "pw", new LoginOptions { AccountId = "main" })) { }
+        await using (var reader = Client())
+        await using (var session = await reader.OpenAsync("main"))
+            await session.GetPageAsync("charpane.php");
+        Assert.Equal("LibKolibri/0.4.0", pages[^1]);
+
+        // A new login replaces the stored User-Agent together with the cookie, also for later clients.
+        await using (var current = Client())
+        {
+            await using (var session = await current.LoginAsync("Tester", "pw", new LoginOptions { AccountId = "main" }))
+                await session.GetPageAsync("charpane.php");
+            Assert.NotEqual("LibKolibri/0.4.0", logins[^1]);
+            Assert.Equal(logins[^1], pages[^1]);
+        }
+        await using (var later = Client())
+        await using (var session = await later.OpenAsync("main"))
+            await session.GetPageAsync("charpane.php");
+        Assert.Equal(logins[^1], pages[^1]);
+    }
 }
