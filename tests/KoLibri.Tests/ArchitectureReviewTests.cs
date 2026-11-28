@@ -72,6 +72,24 @@ public sealed class ArchitectureReviewTests : IDisposable
     }
 
     [Fact]
+    public async Task An_abandoned_budget_hold_is_dropped_at_the_second_rollover()
+    {
+        // A process that reserved and then died never settles; its hold may block one more day, not forever.
+        var path = Path.Combine(_state.FullName, "usage.json");
+        var rollover = new DateTimeOffset(2026, 11, 22, 3, 30, 0, TimeSpan.Zero);
+        var now = rollover.AddSeconds(-1);
+        var crashed = new BudgetGuard([new Budget(Main, 1_000)], new UsageLedger(path, () => now));
+        var full = new GuardedAction(Main, GuardedActionKind.MallBuy, "full") { Meat = 1_000 };
+        Assert.True((await crashed.CheckAsync(full, default)).Allowed);
+
+        var later = new BudgetGuard([new Budget(Main, 1_000)], new UsageLedger(path, () => now));
+        now = rollover;
+        Assert.False((await later.CheckAsync(full with { Summary = "next day" }, default)).Allowed);
+        now = rollover.AddDays(1);
+        Assert.True((await later.CheckAsync(full with { Summary = "day after" }, default)).Allowed);
+    }
+
+    [Fact]
     public async Task Cancelled_inventory_verification_counts_a_confirmed_purchase_against_the_budget()
     {
         using var cancellation = new CancellationTokenSource();
