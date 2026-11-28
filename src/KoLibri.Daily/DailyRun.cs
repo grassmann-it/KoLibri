@@ -288,7 +288,7 @@ public static class DailyRun
         {
             try
             {
-                var (accepted, message, stepUnclear) = await ExecuteMemeStepAsync(session, pulls,
+                var (accepted, message, stepUnclear, _) = await ExecuteMemeStepAsync(session, pulls,
                     new DailyStep("choice", step.ChoiceId, step.OptionId), cancellationToken).ConfigureAwait(false);
                 steps.Add(new MemeShopStep(step.Description, accepted, message, stepUnclear));
                 if (stepUnclear) { unclear = true; break; }
@@ -316,6 +316,7 @@ public static class DailyRun
         if (choiceSteps.Length == 0 && itemSteps.Length == 0) return new DailyRunResult(false, 0, 0, Array.Empty<string>());
         var pulls = new FreePulls(session);
         var failed = new List<string>();
+        var reports = new List<DailyStepReport>();
         var executed = 0;
 
         foreach (var step in choiceSteps)
@@ -324,7 +325,12 @@ public static class DailyRun
             if (step.Id is DailyInternetShopPlanner.MachineChoiceId or DailyInternetShopPlanner.BuyChoiceId)
             {
                 var meme = await ExecuteMemeStepAsync(session, pulls, step, cancellationToken).ConfigureAwait(false);
+                // Every meme outcome is reported; a refused or unclear step is a failure the caller must see.
+                reports.Add(new DailyStepReport(step.Id, step.Option,
+                    meme.Accepted ? "done" : meme.Already ? "already" : "failed", meme.Message, Array.Empty<string>()));
                 if (meme.Accepted) executed++;
+                else if (meme.Unclear) failed.Add($"{step.Id}:{step.Option} (unklar: {meme.Message})");
+                else if (!meme.Already) failed.Add($"{step.Id}:{step.Option} ({meme.Message})");
                 continue;
             }
             if (step.Id is not ("choice-clover" or "choice-campfire" or "choice-day-shortner"))
@@ -363,7 +369,6 @@ public static class DailyRun
                 failed.Add($"{step.Id}:{step.Option} ({exception.Message})");
             }
         }
-        var reports = new List<DailyStepReport>();
         var klawUsedUp = false;
         foreach (var step in itemSteps)
         {
@@ -456,7 +461,7 @@ public static class DailyRun
     }
 
     /// <summary>One meme shop step (0.4: AutoCombatDailyBridge.ExecuteMemeStepDetailedAsync).</summary>
-    private static async Task<(bool Accepted, string Message, bool Unclear)> ExecuteMemeStepAsync(
+    private static async Task<(bool Accepted, string Message, bool Unclear, bool Already)> ExecuteMemeStepAsync(
         KolibriSession session, FreePulls pulls, DailyStep step, CancellationToken cancellationToken)
     {
         var sent = false;
@@ -468,37 +473,37 @@ public static class DailyRun
             if (string.IsNullOrWhiteSpace(pwd) && step.Id == DailyInternetShopPlanner.MachineChoiceId)
                 pwd = await session.GetPasswordHashAsync(cancellationToken).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(pwd))
-                return (false, "No request hash available (the meme shop is closed without BACON, or the session expired).", false);
+                return (false, "No request hash available (the meme shop is closed without BACON, or the session expired).", false, false);
 
             if (step.Id == DailyInternetShopPlanner.MachineChoiceId)
             {
                 sent = true;
                 var pushed = await pulls.UseBaconMachineAsync(pwd, cancellationToken).ConfigureAwait(false);
                 if (pushed.Accepted || pushed.AlreadyUsed) session.Daily.MarkDone(Markers.BaconMachine);
-                return (pushed.Accepted, pushed.BodySnippet, !pushed.Accepted && !pushed.AlreadyUsed && pushed.StatusCode >= 500);
+                return (pushed.Accepted, pushed.BodySnippet, !pushed.Accepted && !pushed.AlreadyUsed && pushed.StatusCode >= 500, pushed.AlreadyUsed);
             }
 
             var item = step.Option ?? "";
             var price = MemeShopCatalog.DailyItems.FirstOrDefault(i => string.Equals(i.Name, item, StringComparison.OrdinalIgnoreCase)).Price;
-            if (price <= 0) return (false, $"'{item}' is not a known daily meme shop item.", false);
+            if (price <= 0) return (false, $"'{item}' is not a known daily meme shop item.", false, false);
             var row = page.Find(item);
             if (row is null)
             {
                 // KoL removes a daily item from the shop once it was bought.
                 session.Daily.MarkDone(Markers.MemeBuy(item));
-                return (false, $"'{item}' is not on offer; already bought today.", false);
+                return (false, $"'{item}' is not on offer; already bought today.", false, true);
             }
             if (page.Bacon is { } bacon && bacon < price)
-                return (false, $"Only {bacon} BACON for '{item}' ({price} needed).", false);
+                return (false, $"Only {bacon} BACON for '{item}' ({price} needed).", false, false);
             sent = true;
             var bought = await pulls.BuyMemeShopRowAsync(row.RowId, pwd, cancellationToken).ConfigureAwait(false);
             if (bought.Accepted) session.Daily.MarkDone(Markers.MemeBuy(item));
-            return (bought.Accepted, bought.BodySnippet, !bought.Accepted && bought.StatusCode >= 500);
+            return (bought.Accepted, bought.BodySnippet, !bought.Accepted && bought.StatusCode >= 500, false);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception exception)
         {
-            return (false, exception.Message, sent);
+            return (false, exception.Message, sent, false);
         }
     }
 }

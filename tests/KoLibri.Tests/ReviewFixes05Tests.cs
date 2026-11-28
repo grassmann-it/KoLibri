@@ -419,6 +419,10 @@ public sealed class ReviewFixes05Tests
 
         Assert.Equal(gained ? 1 : 0, result.SubmittedSteps);
         Assert.Equal(marked, session.Daily.IsDone(DailyRun.Markers.BaconMachine));
+        // Every meme outcome is reported; a push KoL did not confirm is a visible failure, not a silent no-op.
+        var report = Assert.Single(result.Steps);
+        Assert.Equal(gained ? "done" : marked ? "already" : "failed", report.State);
+        Assert.Equal(gained || marked ? 0 : 1, result.FailedSteps.Count);
         Assert.Equal(1, kol.Count("GET", "inv_use.php"));
         Assert.Equal(1, kol.Count("GET", "inventory.php"));
     }
