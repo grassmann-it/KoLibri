@@ -77,6 +77,84 @@ public sealed class AccountReadStatusTests
         Assert.Equal(1, handler.CharsheetRequests);
     }
 
+    [Fact]
+    public async Task Status_parses_buffed_and_base_main_stats_from_api_fields()
+    {
+        // rawmuscle = 22500 -> floor(sqrt(22500)) = 150
+        // rawmysticality = 10099 -> floor(sqrt(10099)) = 100
+        // basemoxie explicit = 80 wins over rawmoxie
+        using var handler = new StaticStatusHandler(
+            """{"name":"Tester","level":12,"meat":500,"adventures":30,"muscle":"210","rawmuscle":"22500","mysticality":140,"rawmysticality":10099,"moxie":"95","basemoxie":"80","rawmoxie":"100","skills":[]}""");
+        using var http = new HttpClient(handler);
+        var client = new KoLAccountReadClient(http, policy: new AccountReadPolicy { MinimumRequestInterval = TimeSpan.Zero });
+
+        var status = await client.FetchStatusAsync();
+
+        Assert.Equal((210, 150), (status.BuffedMuscle, status.BaseMuscle));
+        Assert.Equal((140, 100), (status.BuffedMysticality, status.BaseMysticality));
+        Assert.Equal((95, 80), (status.BuffedMoxie, status.BaseMoxie));
+    }
+
+    [Fact]
+    public async Task Status_falls_back_to_buffed_when_raw_and_base_are_absent()
+    {
+        using var handler = new StaticStatusHandler(
+            """{"name":"Tester","level":5,"meat":100,"adventures":10,"muscle":"42","mysticality":"35","moxie":"28","skills":[]}""");
+        using var http = new HttpClient(handler);
+        var client = new KoLAccountReadClient(http, policy: new AccountReadPolicy { MinimumRequestInterval = TimeSpan.Zero });
+
+        var status = await client.FetchStatusAsync();
+
+        Assert.Equal((42, 42), (status.BuffedMuscle, status.BaseMuscle));
+        Assert.Equal((35, 35), (status.BuffedMysticality, status.BaseMysticality));
+        Assert.Equal((28, 28), (status.BuffedMoxie, status.BaseMoxie));
+    }
+
+    [Fact]
+    public async Task Charsheet_fallback_supplies_main_stats_and_steel_organ_limits()
+    {
+        const string charsheet = """
+            <html><body>
+            <table>
+              <tr><td align=right>Muscle:</td><td align=left><b><font color=blue>1,210</font>&nbsp;(1,000)</b></td></tr>
+              <tr><td align=right>Mysticality:</td><td align=left><b>185 (160)</b></td></tr>
+              <tr><td align=right>Moxie:</td><td align=left><b>140</b></td></tr>
+            </table>
+            <b>Skills:</b>
+            <a onclick='skill(1)'>Stomach of Steel</a>
+            <a onclick='skill(2)'>Liver of Steel (P)</a>
+            <a onclick='skill(3)'>Spleen of Steel</a>
+            </body></html>
+            """;
+        using var handler = new StaticStatusHandler(
+            """{"name":"Tester","level":15,"meat":1000,"adventures":40,"class":"2","path":"0","full":3,"drunk":2,"spleen":1}""",
+            charsheet);
+        using var http = new HttpClient(handler);
+        var client = new KoLAccountReadClient(http, policy: new AccountReadPolicy { MinimumRequestInterval = TimeSpan.Zero })
+        {
+            ReadCharsheetForOrganLimits = true
+        };
+
+        var status = await client.FetchStatusAsync();
+
+        Assert.Equal((1210, 1000), (status.BuffedMuscle, status.BaseMuscle));
+        Assert.Equal((185, 160), (status.BuffedMysticality, status.BaseMysticality));
+        Assert.Equal((140, 140), (status.BuffedMoxie, status.BaseMoxie));
+        Assert.Equal(OrganLimitConfidence.Derived, status.OrganLimitConfidence);
+        Assert.Equal((20, 19, 20), (status.FullnessLimit, status.InebrietyLimit, status.SpleenLimit));
+    }
+
+    private sealed class StaticStatusHandler(string statusJson, string? charsheetHtml = null) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = request.RequestUri!.AbsolutePath == "/charsheet.php"
+                ? charsheetHtml ?? "<html><body>Skills</body></html>"
+                : statusJson;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
+        }
+    }
+
     private sealed class CharsheetStatusHandler(HttpStatusCode charsheetStatus) : HttpMessageHandler
     {
         public int StatusRequests { get; private set; }

@@ -1066,7 +1066,10 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     {
         var map = new (string Name, InventorySortKey Key, string Label)[]
         {
-            ("InvSortName", InventorySortKey.Name, "Name"), ("InvSortType", InventorySortKey.Type, "Type"), ("InvSortCount", InventorySortKey.Count, "Count")
+            ("InvSortName", InventorySortKey.Name, "Name"),
+            ("InvSortType", InventorySortKey.Type, "Type"),
+            ("InvSortAdvPerOrgan", InventorySortKey.AdventuresPerOrgan, "Adv/organ"),
+            ("InvSortCount", InventorySortKey.Count, "Count")
         };
         void Refresh()
         {
@@ -1123,6 +1126,36 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             Grid.SetColumn(v, 1);
             row.Children.Add(v);
             info.Children.Add(row);
+        }
+        if (detail.IsConsumableOrgan)
+        {
+            Row("Size", detail.SizeText);
+            Row("Quality", detail.QualityText);
+            Row("Level", detail.LevelText);
+            Row("Adventures", detail.AdventuresText);
+            Row("Adv/organ", detail.AdventuresPerOrganText);
+        }
+        if (!string.IsNullOrWhiteSpace(detail.ConsumableHint))
+        {
+            var hintBox = new Border
+            {
+                CornerRadius = new Avalonia.CornerRadius(6),
+                Padding = new Avalonia.Thickness(10, 6),
+                Margin = new Avalonia.Thickness(0, 4, 0, 4),
+                BorderThickness = new Avalonia.Thickness(1),
+                Child = new TextBlock
+                {
+                    Text = detail.ConsumableHint,
+                    FontSize = 12,
+                    TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+                    Foreground = Avalonia.Media.Brushes.DarkOrange
+                }
+            };
+            if (this.TryFindResource("PanelAltBrush", ActualThemeVariant, out var bg) && bg is Avalonia.Media.IBrush bgBrush)
+                hintBox.Background = bgBrush;
+            if (this.TryFindResource("BorderBrush", ActualThemeVariant, out var border) && border is Avalonia.Media.IBrush borderBrush)
+                hintBox.BorderBrush = borderBrush;
+            info.Children.Add(hintBox);
         }
         Row("Uses", detail.UsesText);
         Row("Cheapest mall", detail.MallPriceText);

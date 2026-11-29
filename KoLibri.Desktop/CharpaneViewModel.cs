@@ -22,6 +22,10 @@ public sealed record CharpaneState
     public string Mp { get; init; } = "MP —";
     public double HpFraction { get; init; }
     public double MpFraction { get; init; }
+    public string Muscle { get; init; } = "Muscle —";
+    public string Mysticality { get; init; } = "Mysticality —";
+    public string Moxie { get; init; } = "Moxie —";
+    public bool HasStats { get; init; }
     public string Adventures { get; init; } = "Adventures —";
     public string Meat { get; init; } = "Meat —";
     public string Fullness { get; init; } = "Fullness —";
@@ -47,6 +51,10 @@ public sealed record CharpaneState
             Mp = status.MaxMp > 0 ? $"MP {status.Mp:N0} / {status.MaxMp:N0}" : "MP —",
             HpFraction = Fraction(status.Hp, status.MaxHp),
             MpFraction = Fraction(status.Mp, status.MaxMp),
+            Muscle = Stat("Muscle", status.Muscle),
+            Mysticality = Stat("Mysticality", status.Mysticality),
+            Moxie = Stat("Moxie", status.Moxie),
+            HasStats = status.Muscle is not null || status.Mysticality is not null || status.Moxie is not null,
             Adventures = $"Adventures {status.Adventures:N0}",
             Meat = $"Meat {status.Meat:N0}",
             Fullness = Organ("Fullness", status.Fullness.Current, status.Fullness.Limit),
@@ -93,6 +101,13 @@ public sealed record CharpaneState
         var name = string.IsNullOrWhiteSpace(status.FamiliarName) ? $"Familiar #{familiarId}" : status.FamiliarName.Trim();
         return $"{name}{weight}";
     }
+
+    /// <summary>Formats a main stat as "Label Buffed (Base)", "Label Base" when equal, or "Label —" when absent.</summary>
+    private static string Stat(string label, StatValue? stat)
+        => stat is not { } v ? $"{label} —"
+            : v.Buffed != v.Base
+                ? $"{label} {v.Buffed.ToString("N0", CultureInfo.InvariantCulture)} ({v.Base.ToString("N0", CultureInfo.InvariantCulture)})"
+                : $"{label} {v.Base.ToString("N0", CultureInfo.InvariantCulture)}";
 
     /// <summary>Shows the current fill and includes the limit when reported.</summary>
     private static string Organ(string label, int? value, int? reported)

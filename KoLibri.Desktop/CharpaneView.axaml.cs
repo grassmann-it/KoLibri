@@ -36,6 +36,13 @@ public partial class CharpaneView : UserControl
         SetText("SidebarMp", state.Mp);
         SetBar("SidebarHpBar", state.HpFraction);
         SetBar("SidebarMpBar", state.MpFraction);
+        SetText("SidebarMuscle", state.Muscle);
+        SetText("SidebarMysticality", state.Mysticality);
+        SetText("SidebarMoxie", state.Moxie);
+        if (this.FindControl<StackPanel>("SidebarStatsSection") is { } statsSection)
+            statsSection.IsVisible = state.HasStats;
+        if (this.FindControl<Separator>("SidebarStatsSeparator") is { } statsSeparator)
+            statsSeparator.IsVisible = state.HasStats;
         SetText("SidebarAdventures", state.Adventures);
         SetText("SidebarMeat", state.Meat);
         SetText("SidebarFullness", state.Fullness);

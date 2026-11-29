@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using KoLibri.Internal;
 using CoreSpiel = KoLibri.Core.Spiel;
 
@@ -23,6 +24,9 @@ namespace KoLibri
         public int MaxHp { get; init; }
         public int Mp { get; init; }
         public int MaxMp { get; init; }
+        public StatValue? Muscle { get; init; }
+        public StatValue? Mysticality { get; init; }
+        public StatValue? Moxie { get; init; }
         public OrganState Fullness { get; init; }
         public OrganState Inebriety { get; init; }
         public OrganState Spleen { get; init; }
@@ -43,6 +47,7 @@ namespace KoLibri
         public bool? Hardcore { get; init; }
     }
 
+    public readonly record struct StatValue(int Buffed, int Base);
     public readonly record struct OrganState(int Current, int? Limit);
     public sealed record ActiveEffect(int Id, string Name, int Turns);
 
@@ -134,17 +139,38 @@ namespace KoLibri
                 if (path is null || !Directory.Exists(path)) return result;
                 var data = new CoreSpiel.MafiaDataLoader().Load(path);
 
-                var organs = data.Organs
-                    .Where(o => o.Size > 0)
-                    .GroupBy(o => o.ItemId ?? o.Name, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(g => g.Key, g => g.First().Size, StringComparer.OrdinalIgnoreCase);
+                var organsByIdAndKind = new Dictionary<string, CoreSpiel.MafiaOrganRecord>(StringComparer.OrdinalIgnoreCase);
+                var organsById = new Dictionary<string, CoreSpiel.MafiaOrganRecord>(StringComparer.OrdinalIgnoreCase);
+                var organsByNameAndKind = new Dictionary<string, CoreSpiel.MafiaOrganRecord>(StringComparer.OrdinalIgnoreCase);
+                var organsByName = new Dictionary<string, CoreSpiel.MafiaOrganRecord>(StringComparer.OrdinalIgnoreCase);
+                foreach (var o in data.Organs)
+                {
+                    var kind = o.Kind?.Trim() ?? string.Empty;
+                    if (!string.IsNullOrWhiteSpace(o.ItemId))
+                    {
+                        var oid = o.ItemId.Trim();
+                        if (kind.Length > 0) organsByIdAndKind.TryAdd(oid + "|" + kind, o);
+                        organsById.TryAdd(oid, o);
+                    }
+                    if (!string.IsNullOrWhiteSpace(o.Name))
+                    {
+                        var decoded = DecodeName(o.Name);
+                        if (kind.Length > 0) organsByNameAndKind.TryAdd(decoded + "|" + kind, o);
+                        organsByName.TryAdd(decoded, o);
+                    }
+                }
                 foreach (var item in data.Items)
                 {
                     if (!int.TryParse(item.Id, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || string.IsNullOrWhiteSpace(item.Name)) continue;
                     var (use, slot) = Classify(item);
+                    var organ = MatchOrgan(item, use, organsByIdAndKind, organsById, organsByNameAndKind, organsByName);
                     var info = new ItemInfo(id, item.Name, use, item.Tradeable || item.AccessFlags.Contains("t"), item.Autosell)
                     {
-                        OrganSize = organs.TryGetValue(item.Id, out var size) || organs.TryGetValue(item.Name, out size) ? size : 0,
+                        OrganSize = organ is { Size: > 0 } ? organ.Size : 0,
+                        LevelRequired = organ?.LevelRequired ?? 0,
+                        Quality = string.IsNullOrWhiteSpace(organ?.Quality) ? null : organ!.Quality,
+                        AdventuresMin = organ?.AdventuresMin ?? 0,
+                        AdventuresMax = organ?.AdventuresMax ?? 0,
                         Slot = slot
                     };
                     result.ItemsById.TryAdd(id, info);
@@ -178,6 +204,32 @@ namespace KoLibri
 
             private static int? Positive(int value) => value > 0 ? value : null;
 
+            private static string DecodeName(string name)
+                => name.Contains('&') ? WebUtility.HtmlDecode(name).Trim() : name.Trim();
+
+            private static CoreSpiel.MafiaOrganRecord? MatchOrgan(
+                CoreSpiel.MafiaItemRecord item,
+                ItemUse use,
+                Dictionary<string, CoreSpiel.MafiaOrganRecord> byIdAndKind,
+                Dictionary<string, CoreSpiel.MafiaOrganRecord> byId,
+                Dictionary<string, CoreSpiel.MafiaOrganRecord> byNameAndKind,
+                Dictionary<string, CoreSpiel.MafiaOrganRecord> byName)
+            {
+                var kind = use switch
+                {
+                    ItemUse.Food => "food",
+                    ItemUse.Drink => "drink",
+                    ItemUse.Spleen => "spleen",
+                    _ => null
+                };
+                if (kind is not null && byIdAndKind.TryGetValue(item.Id + "|" + kind, out var found)) return found;
+                if (byId.TryGetValue(item.Id, out found)) return found;
+                var decodedName = DecodeName(item.Name);
+                if (kind is not null && byNameAndKind.TryGetValue(decodedName + "|" + kind, out found)) return found;
+                if (byName.TryGetValue(decodedName, out found)) return found;
+                return null;
+            }
+
             private static (ItemUse, EquipSlot?) Classify(CoreSpiel.MafiaItemRecord item)
             {
                 var primary = item.PrimaryUse.Select(u => u.ToLowerInvariant()).ToArray();
@@ -207,6 +259,12 @@ namespace KoLibri
     public sealed record ItemInfo(ItemRef Item, string Name, ItemUse Use, bool Tradeable, int AutosellPrice)
     {
         public int OrganSize { get; init; }
+        public int LevelRequired { get; init; }
+        public string? Quality { get; init; }
+        public int AdventuresMin { get; init; }
+        public int AdventuresMax { get; init; }
+        public double AverageAdventures => (AdventuresMin + AdventuresMax) / 2.0;
+        public double AdventuresPerOrgan => OrganSize > 0 ? AverageAdventures / OrganSize : 0d;
         public EquipSlot? Slot { get; init; }
     }
     public sealed record SkillInfo(SkillRef Skill, string Name, int MpCost, bool UsableInCombat);
@@ -263,6 +321,9 @@ namespace KoLibri.Internal
                 MaxHp = s.MaximumHp,
                 Mp = s.CurrentMp,
                 MaxMp = s.MaximumMp,
+                Muscle = ToStat(s.BuffedMuscle, s.BaseMuscle),
+                Mysticality = ToStat(s.BuffedMysticality, s.BaseMysticality),
+                Moxie = ToStat(s.BuffedMoxie, s.BaseMoxie),
                 Fullness = new OrganState(s.Fullness ?? 0, known ? s.FullnessLimit : null),
                 Inebriety = new OrganState(s.Inebriety ?? 0, known ? s.InebrietyLimit : null),
                 Spleen = new OrganState(s.Spleen ?? 0, known ? s.SpleenLimit : null),
@@ -280,6 +341,11 @@ namespace KoLibri.Internal
                 Hardcore = s.Hardcore
             };
         }
+
+        private static StatValue? ToStat(int? buffed, int? @base)
+            => buffed is { } b ? new StatValue(b, @base ?? b)
+                : @base is { } bs ? new StatValue(bs, bs)
+                : null;
 
         public static Inventory ToInventory(CoreSpiel.KoLInventorySnapshot s)
             => new(s.Items

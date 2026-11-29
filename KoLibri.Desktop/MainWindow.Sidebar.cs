@@ -23,6 +23,8 @@ public sealed partial class MainWindow
     {
         _charpaneView?.Show(state);
         _skillsEffectsModel?.ApplyStatus(status);
+        if (_inventory is not null)
+            _inventory.ActiveEffects = status?.Effects.Select(e => e.Name).ToArray() ?? Array.Empty<string>();
     }
 
     /// <summary>Reloads the pane for the selected account; never throws.</summary>
@@ -102,6 +104,8 @@ public sealed partial class MainWindow
         _adventureLogin = null;
         _adventureLoginProblem = null;
         _skillsEffectsModel?.ApplyStatus(null);
+        if (_inventory is not null)
+            _inventory.ActiveEffects = Array.Empty<string>();
         UpdateEncounterActions();
     }
 

@@ -4,6 +4,8 @@ const KoLibri.ChoiceDefault.LiveConfidence = "live" -> string!
 const KoLibri.KolibriDiagnostics.CombatMacros = "KOLIBRI0001" -> string!
 KoLibri.Account
 KoLibri.Account.Account(KoLibri.AccountId Id, string! PlayerName, int? PlayerId, string? Label, System.Collections.Generic.IReadOnlyList<string!>! Tags) -> void
+KoLibri.Account.HasPassword.get -> bool
+KoLibri.Account.HasPassword.init -> void
 KoLibri.Account.HasSession.get -> bool
 KoLibri.Account.HasSession.init -> void
 KoLibri.Account.Id.get -> KoLibri.AccountId
@@ -33,14 +35,14 @@ KoLibri.AccountRecord.ExpiresAt.get -> System.DateTimeOffset?
 KoLibri.AccountRecord.ExpiresAt.init -> void
 KoLibri.AccountRecord.Password.get -> string?
 KoLibri.AccountRecord.Password.init -> void
+KoLibri.AccountRecord.UserAgent.get -> string?
+KoLibri.AccountRecord.UserAgent.init -> void
 KoLibri.AccountRegistry
 KoLibri.AccountRegistry.FindAsync(string! idOrName, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.Account?>!
 KoLibri.AccountRegistry.ListAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<KoLibri.Account!>!>!
 KoLibri.AccountRegistry.LogoutAsync(KoLibri.AccountId id, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 KoLibri.AccountRegistry.RemoveAsync(KoLibri.AccountId id, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 KoLibri.AccountRegistry.SetLabelAsync(KoLibri.AccountId id, string? label, System.Collections.Generic.IReadOnlyList<string!>? tags = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.Account!>!
-KoLibri.AccountRecord.UserAgent.get -> string?
-KoLibri.AccountRecord.UserAgent.init -> void
 KoLibri.ActionDeniedException
 KoLibri.ActionDeniedException.Action.get -> KoLibri.GuardedAction!
 KoLibri.ActionDeniedException.ActionDeniedException(KoLibri.GuardedAction! action, string! reason) -> void
@@ -80,8 +82,8 @@ KoLibri.Adventurer
 KoLibri.Adventurer.AdventureAsync(KoLibri.Location location, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.Encounter!>!
 KoLibri.Adventurer.ChooseAsync(int choiceId, int option, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.Encounter!>!
 KoLibri.Adventurer.FightAsync(KoLibri.CombatAction! action, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.FightRound!>!
-KoLibri.Adventurer.FightToEndAsync(KoLibri.ICombatStrategy! strategy, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.FightResult!>!
 KoLibri.Adventurer.FightToEndAsync(KoLibri.ICombatStrategy! strategy, int maxRounds, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<KoLibri.FightResult!>!
+KoLibri.Adventurer.FightToEndAsync(KoLibri.ICombatStrategy! strategy, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.FightResult!>!
 KoLibri.Adventurer.GetLocationAccessAsync(KoLibri.Location location, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.LocationAccess!>!
 KoLibri.Adventurer.GetOpenEncounterAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.Encounter?>!
 KoLibri.Adventurer.RunAsync(KoLibri.RunRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.RunResult!>!
@@ -128,6 +130,57 @@ KoLibri.ChoiceDecisionSource.BuiltIn = 1 -> KoLibri.ChoiceDecisionSource
 KoLibri.ChoiceDecisionSource.Configured = 0 -> KoLibri.ChoiceDecisionSource
 KoLibri.ChoiceDecisionSource.None = 3 -> KoLibri.ChoiceDecisionSource
 KoLibri.ChoiceDecisionSource.Strategy = 2 -> KoLibri.ChoiceDecisionSource
+KoLibri.ChoiceDefault
+KoLibri.ChoiceDefault.ChoiceDefault(int Id, string? Name, int? Snarfblat, int? Default, System.Collections.Generic.IReadOnlyDictionary<int, KoLibri.ChoiceDefaultOption!>! Options, string! Source, string? Note, bool Turtle) -> void
+KoLibri.ChoiceDefault.Confidence.get -> string!
+KoLibri.ChoiceDefault.Confidence.init -> void
+KoLibri.ChoiceDefault.Default.get -> int?
+KoLibri.ChoiceDefault.Default.init -> void
+KoLibri.ChoiceDefault.Id.get -> int
+KoLibri.ChoiceDefault.Id.init -> void
+KoLibri.ChoiceDefault.IsLive.get -> bool
+KoLibri.ChoiceDefault.Location.get -> string?
+KoLibri.ChoiceDefault.Location.init -> void
+KoLibri.ChoiceDefault.Name.get -> string?
+KoLibri.ChoiceDefault.Name.init -> void
+KoLibri.ChoiceDefault.Note.get -> string?
+KoLibri.ChoiceDefault.Note.init -> void
+KoLibri.ChoiceDefault.Options.get -> System.Collections.Generic.IReadOnlyDictionary<int, KoLibri.ChoiceDefaultOption!>!
+KoLibri.ChoiceDefault.Options.init -> void
+KoLibri.ChoiceDefault.Snarfblat.get -> int?
+KoLibri.ChoiceDefault.Snarfblat.init -> void
+KoLibri.ChoiceDefault.Source.get -> string!
+KoLibri.ChoiceDefault.Source.init -> void
+KoLibri.ChoiceDefault.Turtle.get -> bool
+KoLibri.ChoiceDefault.Turtle.init -> void
+KoLibri.ChoiceDefault.Zone.get -> string?
+KoLibri.ChoiceDefault.Zone.init -> void
+KoLibri.ChoiceDefaultOption
+KoLibri.ChoiceDefaultOption.ChoiceDefaultOption(string? Label, bool? CostsTurn, bool? Safe) -> void
+KoLibri.ChoiceDefaultOption.CostsItem.get -> bool
+KoLibri.ChoiceDefaultOption.CostsItem.init -> void
+KoLibri.ChoiceDefaultOption.CostsMeat.get -> bool
+KoLibri.ChoiceDefaultOption.CostsMeat.init -> void
+KoLibri.ChoiceDefaultOption.CostsTurn.get -> bool?
+KoLibri.ChoiceDefaultOption.CostsTurn.init -> void
+KoLibri.ChoiceDefaultOption.Hurts.get -> bool
+KoLibri.ChoiceDefaultOption.Hurts.init -> void
+KoLibri.ChoiceDefaultOption.Items.get -> System.Collections.Generic.IReadOnlyList<string!>!
+KoLibri.ChoiceDefaultOption.Items.init -> void
+KoLibri.ChoiceDefaultOption.Label.get -> string?
+KoLibri.ChoiceDefaultOption.Label.init -> void
+KoLibri.ChoiceDefaultOption.Safe.get -> bool?
+KoLibri.ChoiceDefaultOption.Safe.init -> void
+KoLibri.ChoiceDefaultOption.SkipsTurn.get -> bool
+KoLibri.ChoiceDefaultOption.SkipsTurn.init -> void
+KoLibri.ChoiceDefaultOption.StartsFight.get -> bool
+KoLibri.ChoiceDefaultOption.StartsFight.init -> void
+KoLibri.ChoiceDefaults
+KoLibri.ChoiceDefaultTable
+KoLibri.ChoiceDefaultTable.Entries.get -> System.Collections.Generic.IReadOnlyList<KoLibri.ChoiceDefault!>!
+KoLibri.ChoiceDefaultTable.Resolver(System.Collections.Generic.IReadOnlyDictionary<int, int>? overrides = null, bool stopOnTurtle = false) -> KoLibri.IChoiceResolver!
+KoLibri.ChoiceDefaultTable.TryGet(int choiceId, out KoLibri.ChoiceDefault! entry) -> bool
+KoLibri.ChoiceDefaultTable.Version.get -> int
 KoLibri.ChoiceEncounter
 KoLibri.ChoiceEncounter.ChoiceEncounter(KoLibri.Page! Page, KoLibri.Location? Location, string? Title, int ChoiceId, System.Collections.Generic.IReadOnlyList<KoLibri.ChoiceOption!>! Options) -> void
 KoLibri.ChoiceEncounter.ChoiceId.get -> int
@@ -213,6 +266,7 @@ KoLibri.Encounter.Title.init -> void
 KoLibri.EncounterEventArgs
 KoLibri.EncounterEventArgs.Encounter.get -> KoLibri.Encounter!
 KoLibri.EncounterEventArgs.EncounterEventArgs(KoLibri.AccountId account, System.DateTimeOffset at, KoLibri.Encounter! encounter) -> void
+KoLibri.Encounters
 KoLibri.Equipment
 KoLibri.Equipment.Equipment(System.Collections.Generic.IReadOnlyDictionary<KoLibri.EquipSlot, KoLibri.ItemRef?>! Slots, System.DateTimeOffset FetchedAt) -> void
 KoLibri.Equipment.FetchedAt.get -> System.DateTimeOffset
@@ -238,14 +292,6 @@ KoLibri.FightEncounter.MonsterName.get -> string!
 KoLibri.FightEncounter.MonsterName.init -> void
 KoLibri.FightEncounter.Round.get -> int
 KoLibri.FightEncounter.Round.init -> void
-KoLibri.FinishedFightEncounter
-KoLibri.FinishedFightEncounter.FinishedFightEncounter(KoLibri.Page! Page, KoLibri.Location? Location, string? Title, string! MonsterName, int? MonsterId, KoLibri.FightResult! Result) -> void
-KoLibri.FinishedFightEncounter.MonsterId.get -> int?
-KoLibri.FinishedFightEncounter.MonsterId.init -> void
-KoLibri.FinishedFightEncounter.MonsterName.get -> string!
-KoLibri.FinishedFightEncounter.MonsterName.init -> void
-KoLibri.FinishedFightEncounter.Result.get -> KoLibri.FightResult!
-KoLibri.FinishedFightEncounter.Result.init -> void
 KoLibri.FightEndedEventArgs
 KoLibri.FightEndedEventArgs.FightEndedEventArgs(KoLibri.AccountId account, System.DateTimeOffset at, KoLibri.FightResult! result) -> void
 KoLibri.FightEndedEventArgs.Result.get -> KoLibri.FightResult!
@@ -294,6 +340,14 @@ KoLibri.FightRound.Round.get -> int
 KoLibri.FightRound.Round.init -> void
 KoLibri.FightRound.RoundsInResponse.get -> int
 KoLibri.FightRound.RoundsInResponse.init -> void
+KoLibri.FinishedFightEncounter
+KoLibri.FinishedFightEncounter.FinishedFightEncounter(KoLibri.Page! Page, KoLibri.Location? Location, string? Title, string! MonsterName, int? MonsterId, KoLibri.FightResult! Result) -> void
+KoLibri.FinishedFightEncounter.MonsterId.get -> int?
+KoLibri.FinishedFightEncounter.MonsterId.init -> void
+KoLibri.FinishedFightEncounter.MonsterName.get -> string!
+KoLibri.FinishedFightEncounter.MonsterName.init -> void
+KoLibri.FinishedFightEncounter.Result.get -> KoLibri.FightResult!
+KoLibri.FinishedFightEncounter.Result.init -> void
 KoLibri.GameData
 KoLibri.GameData.FindItem(string! name) -> KoLibri.ItemInfo?
 KoLibri.GameData.FindLocation(string! name) -> KoLibri.LocationInfo?
@@ -316,10 +370,10 @@ KoLibri.GuardedAction.Item.get -> KoLibri.ItemRef?
 KoLibri.GuardedAction.Item.init -> void
 KoLibri.GuardedAction.Kind.get -> KoLibri.GuardedActionKind
 KoLibri.GuardedAction.Kind.init -> void
-KoLibri.GuardedAction.Meat.get -> long
-KoLibri.GuardedAction.Meat.init -> void
 KoLibri.GuardedAction.MaxUnitPrice.get -> long?
 KoLibri.GuardedAction.MaxUnitPrice.init -> void
+KoLibri.GuardedAction.Meat.get -> long
+KoLibri.GuardedAction.Meat.init -> void
 KoLibri.GuardedAction.Path.get -> string?
 KoLibri.GuardedAction.Path.init -> void
 KoLibri.GuardedAction.Quantity.get -> int
@@ -355,6 +409,11 @@ KoLibri.IChoiceResolver
 KoLibri.IChoiceResolver.Resolve(KoLibri.ChoiceContext! context) -> KoLibri.ChoiceDecision!
 KoLibri.ICombatStrategy
 KoLibri.ICombatStrategy.Next(KoLibri.CombatContext! context) -> KoLibri.CombatAction!
+KoLibri.IdentityMismatchException
+KoLibri.IdentityMismatchException.Account.get -> KoLibri.AccountId
+KoLibri.IdentityMismatchException.IdentityMismatchException(KoLibri.AccountId account, string! storedPlayer, string! loginPlayer) -> void
+KoLibri.IdentityMismatchException.LoginPlayer.get -> string!
+KoLibri.IdentityMismatchException.StoredPlayer.get -> string!
 KoLibri.Inventory
 KoLibri.Inventory.Count(KoLibri.ItemRef item) -> int
 KoLibri.Inventory.FetchedAt.get -> System.DateTimeOffset
@@ -382,15 +441,25 @@ KoLibri.ItemAcquiredEventArgs.Item.get -> KoLibri.InventoryItem!
 KoLibri.ItemAcquiredEventArgs.ItemAcquiredEventArgs(KoLibri.AccountId account, System.DateTimeOffset at, KoLibri.InventoryItem! item, KoLibri.ItemSource source) -> void
 KoLibri.ItemAcquiredEventArgs.Source.get -> KoLibri.ItemSource
 KoLibri.ItemInfo
+KoLibri.ItemInfo.AdventuresMax.get -> int
+KoLibri.ItemInfo.AdventuresMax.init -> void
+KoLibri.ItemInfo.AdventuresMin.get -> int
+KoLibri.ItemInfo.AdventuresMin.init -> void
+KoLibri.ItemInfo.AdventuresPerOrgan.get -> double
 KoLibri.ItemInfo.AutosellPrice.get -> int
 KoLibri.ItemInfo.AutosellPrice.init -> void
+KoLibri.ItemInfo.AverageAdventures.get -> double
 KoLibri.ItemInfo.Item.get -> KoLibri.ItemRef
 KoLibri.ItemInfo.Item.init -> void
 KoLibri.ItemInfo.ItemInfo(KoLibri.ItemRef Item, string! Name, KoLibri.ItemUse Use, bool Tradeable, int AutosellPrice) -> void
+KoLibri.ItemInfo.LevelRequired.get -> int
+KoLibri.ItemInfo.LevelRequired.init -> void
 KoLibri.ItemInfo.Name.get -> string!
 KoLibri.ItemInfo.Name.init -> void
 KoLibri.ItemInfo.OrganSize.get -> int
 KoLibri.ItemInfo.OrganSize.init -> void
+KoLibri.ItemInfo.Quality.get -> string?
+KoLibri.ItemInfo.Quality.init -> void
 KoLibri.ItemInfo.Slot.get -> KoLibri.EquipSlot?
 KoLibri.ItemInfo.Slot.init -> void
 KoLibri.ItemInfo.Tradeable.get -> bool
@@ -425,6 +494,7 @@ KoLibri.KolibriClient.Accounts.get -> KoLibri.AccountRegistry!
 KoLibri.KolibriClient.Data.get -> KoLibri.GameData!
 KoLibri.KolibriClient.DisposeAsync() -> System.Threading.Tasks.ValueTask
 KoLibri.KolibriClient.Events.get -> KoLibri.KolibriEvents!
+KoLibri.KolibriClient.GetPriceHistoryAsync(KoLibri.ItemRef item, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.PriceHistory?>!
 KoLibri.KolibriClient.LoginAsync(string! userName, string! password, KoLibri.LoginOptions? options = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.KolibriSession!>!
 KoLibri.KolibriClient.OpenAsync(string! accountIdOrName, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.KolibriSession!>!
 KoLibri.KolibriClient.Options.get -> KoLibri.KolibriOptions!
@@ -447,6 +517,8 @@ KoLibri.KolibriOptions.AccountStore.get -> KoLibri.IAccountStore?
 KoLibri.KolibriOptions.AccountStore.init -> void
 KoLibri.KolibriOptions.ActionGuard.get -> KoLibri.IActionGuard?
 KoLibri.KolibriOptions.ActionGuard.init -> void
+KoLibri.KolibriOptions.AutoReconnect.get -> System.Func<bool>?
+KoLibri.KolibriOptions.AutoReconnect.init -> void
 KoLibri.KolibriOptions.BaseUri.get -> System.Uri!
 KoLibri.KolibriOptions.BaseUri.init -> void
 KoLibri.KolibriOptions.DataDirectory.get -> string?
@@ -487,6 +559,8 @@ KoLibri.LimiterOptions
 KoLibri.LimiterOptions.ActionInterval.get -> System.TimeSpan
 KoLibri.LimiterOptions.ActionInterval.init -> void
 KoLibri.LimiterOptions.LimiterOptions() -> void
+KoLibri.LimiterOptions.MaxPerSecond.get -> double
+KoLibri.LimiterOptions.MaxPerSecond.init -> void
 KoLibri.LimiterOptions.ReadConcurrency.get -> int
 KoLibri.LimiterOptions.ReadConcurrency.init -> void
 KoLibri.LimiterOptions.ReadInterval.get -> System.TimeSpan
@@ -577,8 +651,8 @@ KoLibri.MailSendStatus.Refused = 1 -> KoLibri.MailSendStatus
 KoLibri.MailSendStatus.Sent = 0 -> KoLibri.MailSendStatus
 KoLibri.MailSendStatus.Unclear = 2 -> KoLibri.MailSendStatus
 KoLibri.Mall
-KoLibri.Mall.BuyAsync(KoLibri.PurchaseQuote! quote, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.PurchaseResult!>!
 KoLibri.Mall.BuyAsync(KoLibri.PurchaseQuote! quote, System.Func<System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<KoLibri.GuardDecision!>>! beforeEachSend, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<KoLibri.PurchaseResult!>!
+KoLibri.Mall.BuyAsync(KoLibri.PurchaseQuote! quote, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.PurchaseResult!>!
 KoLibri.Mall.GetOffersAsync(KoLibri.ItemRef item, bool refresh = false, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.MallOffers!>!
 KoLibri.Mall.GetPriceHistoryAsync(KoLibri.ItemRef item, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.PriceHistory?>!
 KoLibri.Mall.QuoteAndBuyAsync(KoLibri.PurchaseOrder! order, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.PurchaseResult!>!
@@ -587,11 +661,15 @@ KoLibri.Mall.SearchAsync(string! term, bool refresh = false, System.Threading.Ca
 KoLibri.MallListing
 KoLibri.MallListing.Item.get -> KoLibri.ItemRef
 KoLibri.MallListing.Item.init -> void
+KoLibri.MallListing.LimitKnown.get -> bool
+KoLibri.MallListing.LimitKnown.init -> void
 KoLibri.MallListing.LimitPerDay.get -> int?
 KoLibri.MallListing.LimitPerDay.init -> void
 KoLibri.MallListing.MallListing(int StoreId, string! StoreName, KoLibri.ItemRef Item, long UnitPrice, int Quantity, int? LimitPerDay) -> void
 KoLibri.MallListing.Quantity.get -> int
 KoLibri.MallListing.Quantity.init -> void
+KoLibri.MallListing.QuantityKnown.get -> bool
+KoLibri.MallListing.QuantityKnown.init -> void
 KoLibri.MallListing.SellerName.get -> string?
 KoLibri.MallListing.SellerName.init -> void
 KoLibri.MallListing.StoreId.get -> int
@@ -665,6 +743,14 @@ KoLibri.PageKind.Normal = 0 -> KoLibri.PageKind
 KoLibri.PageKind.NotInFight = 3 -> KoLibri.PageKind
 KoLibri.PageKind.TooFast = 6 -> KoLibri.PageKind
 KoLibri.PirateKeyCounts
+KoLibri.PirateKeyCounts.Alpha.get -> int
+KoLibri.PirateKeyCounts.Alpha.init -> void
+KoLibri.PirateKeyCounts.Bravo.get -> int
+KoLibri.PirateKeyCounts.Bravo.init -> void
+KoLibri.PirateKeyCounts.Charlie.get -> int
+KoLibri.PirateKeyCounts.Charlie.init -> void
+KoLibri.PirateKeyCounts.Delta.get -> int
+KoLibri.PirateKeyCounts.Delta.init -> void
 KoLibri.PirateKeyCounts.Keys.get -> int
 KoLibri.PirateKeyCounts.Keys.init -> void
 KoLibri.PirateKeyCounts.Parts.get -> int
@@ -682,11 +768,25 @@ KoLibri.PirateKeyResult.Message.init -> void
 KoLibri.PirateKeyResult.PirateKeyResult(int Requested, int Done, KoLibri.PirateKeyCounts! Before, KoLibri.PirateKeyCounts! After, string? Message) -> void
 KoLibri.PirateKeyResult.Requested.get -> int
 KoLibri.PirateKeyResult.Requested.init -> void
+KoLibri.PirateKeyResult.Steps.get -> System.Collections.Generic.IReadOnlyList<KoLibri.PirateKeyStep!>!
+KoLibri.PirateKeyResult.Steps.init -> void
+KoLibri.PirateKeyResult.Unclear.get -> bool
+KoLibri.PirateKeyResult.Unclear.init -> void
 KoLibri.PirateKeys
 KoLibri.PirateKeys.AssembleAsync(int count, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.PirateKeyResult!>!
 KoLibri.PirateKeys.GetCountsAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.PirateKeyCounts!>!
 KoLibri.PirateKeys.GetRareOptionsAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<KoLibri.ChoiceOption!>!>!
 KoLibri.PirateKeys.RedeemAsync(KoLibri.ItemRef rare, int count, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.PirateKeyResult!>!
+KoLibri.PirateKeyStep
+KoLibri.PirateKeyStep.Confirmed.get -> bool
+KoLibri.PirateKeyStep.Confirmed.init -> void
+KoLibri.PirateKeyStep.InventoryDelta.get -> System.Collections.Generic.IReadOnlyDictionary<int, int>!
+KoLibri.PirateKeyStep.InventoryDelta.init -> void
+KoLibri.PirateKeyStep.Message.get -> string?
+KoLibri.PirateKeyStep.Message.init -> void
+KoLibri.PirateKeyStep.Number.get -> int
+KoLibri.PirateKeyStep.Number.init -> void
+KoLibri.PirateKeyStep.PirateKeyStep(int Number, bool Confirmed, string? Message, System.Collections.Generic.IReadOnlyDictionary<int, int>! InventoryDelta) -> void
 KoLibri.PriceHistory
 KoLibri.PriceHistory.FetchedAt.get -> System.DateTimeOffset
 KoLibri.PriceHistory.FetchedAt.init -> void
@@ -791,9 +891,13 @@ KoLibri.RecoveryStepKind.UseItem = 2 -> KoLibri.RecoveryStepKind
 KoLibri.RelayOptions
 KoLibri.RelayOptions.LogPath.get -> string?
 KoLibri.RelayOptions.LogPath.init -> void
+KoLibri.RelayOptions.Output.get -> System.Action<string!>?
+KoLibri.RelayOptions.Output.init -> void
 KoLibri.RelayOptions.Port.get -> int
 KoLibri.RelayOptions.Port.init -> void
 KoLibri.RelayOptions.RelayOptions() -> void
+KoLibri.RelayOptions.SessionCheck.get -> System.Func<System.Threading.Tasks.Task<string?>!>?
+KoLibri.RelayOptions.SessionCheck.init -> void
 KoLibri.RelayOptions.UseBrowserUserAgent.get -> bool
 KoLibri.RelayOptions.UseBrowserUserAgent.init -> void
 KoLibri.RelayServer
@@ -823,10 +927,10 @@ KoLibri.RunRequest.Combat.get -> KoLibri.ICombatStrategy!
 KoLibri.RunRequest.Combat.init -> void
 KoLibri.RunRequest.Location.get -> KoLibri.Location
 KoLibri.RunRequest.Location.init -> void
-KoLibri.RunRequest.MaxRecoveryStepsPerTurn.get -> int
-KoLibri.RunRequest.MaxRecoveryStepsPerTurn.init -> void
 KoLibri.RunRequest.MaxRecoveryAdventures.get -> int
 KoLibri.RunRequest.MaxRecoveryAdventures.init -> void
+KoLibri.RunRequest.MaxRecoveryStepsPerTurn.get -> int
+KoLibri.RunRequest.MaxRecoveryStepsPerTurn.init -> void
 KoLibri.RunRequest.MaxRoundsPerFight.get -> int
 KoLibri.RunRequest.MaxRoundsPerFight.init -> void
 KoLibri.RunRequest.MaxTurns.get -> int
@@ -847,10 +951,10 @@ KoLibri.RunResult.MeatGained.get -> long
 KoLibri.RunResult.MeatGained.init -> void
 KoLibri.RunResult.Open.get -> KoLibri.Encounter?
 KoLibri.RunResult.Open.init -> void
-KoLibri.RunResult.RecoverySteps.get -> System.Collections.Generic.IReadOnlyList<KoLibri.RecoveryStep!>!
-KoLibri.RunResult.RecoverySteps.init -> void
 KoLibri.RunResult.RecoveryAdventuresSpent.get -> int
 KoLibri.RunResult.RecoveryAdventuresSpent.init -> void
+KoLibri.RunResult.RecoverySteps.get -> System.Collections.Generic.IReadOnlyList<KoLibri.RecoveryStep!>!
+KoLibri.RunResult.RecoverySteps.init -> void
 KoLibri.RunResult.RunResult(KoLibri.RunStopReason StopReason, int TurnsSpent, System.Collections.Generic.IReadOnlyList<KoLibri.Encounter!>! Encounters, string? Detail) -> void
 KoLibri.RunResult.StopReason.get -> KoLibri.RunStopReason
 KoLibri.RunResult.StopReason.init -> void
@@ -888,12 +992,12 @@ KoLibri.ShopListing.Quantity.get -> int
 KoLibri.ShopListing.Quantity.init -> void
 KoLibri.ShopListing.ShopListing(KoLibri.ItemRef Item, string! Name, int Quantity, long Price, int LimitPerDay) -> void
 KoLibri.ShopPriceChange
+KoLibri.ShopPriceChange.ExpectedPrice.get -> long?
+KoLibri.ShopPriceChange.ExpectedPrice.init -> void
 KoLibri.ShopPriceChange.Item.get -> KoLibri.ItemRef
 KoLibri.ShopPriceChange.Item.init -> void
 KoLibri.ShopPriceChange.LimitPerDay.get -> int?
 KoLibri.ShopPriceChange.LimitPerDay.init -> void
-KoLibri.ShopPriceChange.ExpectedPrice.get -> long?
-KoLibri.ShopPriceChange.ExpectedPrice.init -> void
 KoLibri.ShopPriceChange.Price.get -> long
 KoLibri.ShopPriceChange.Price.init -> void
 KoLibri.ShopPriceChange.ShopPriceChange(KoLibri.ItemRef Item, long Price, int? LimitPerDay = null) -> void
@@ -904,6 +1008,8 @@ KoLibri.ShopSale.Buyer.get -> string!
 KoLibri.ShopSale.Buyer.init -> void
 KoLibri.ShopSale.Item.get -> KoLibri.ItemRef
 KoLibri.ShopSale.Item.init -> void
+KoLibri.ShopSale.ItemName.get -> string!
+KoLibri.ShopSale.ItemName.init -> void
 KoLibri.ShopSale.Meat.get -> long
 KoLibri.ShopSale.Meat.init -> void
 KoLibri.ShopSale.Quantity.get -> int
@@ -927,14 +1033,22 @@ KoLibri.SkillRef.SkillRef(int Id) -> void
 KoLibri.Status
 KoLibri.Status.Adventures.get -> int
 KoLibri.Status.Adventures.init -> void
+KoLibri.Status.Ascensions.get -> int?
+KoLibri.Status.Ascensions.init -> void
 KoLibri.Status.Effects.get -> System.Collections.Generic.IReadOnlyList<KoLibri.ActiveEffect!>!
 KoLibri.Status.Effects.init -> void
 KoLibri.Status.FamiliarId.get -> int?
 KoLibri.Status.FamiliarId.init -> void
+KoLibri.Status.FamiliarName.get -> string?
+KoLibri.Status.FamiliarName.init -> void
+KoLibri.Status.FamiliarWeight.get -> int?
+KoLibri.Status.FamiliarWeight.init -> void
 KoLibri.Status.FetchedAt.get -> System.DateTimeOffset
 KoLibri.Status.FetchedAt.init -> void
 KoLibri.Status.Fullness.get -> KoLibri.OrganState
 KoLibri.Status.Fullness.init -> void
+KoLibri.Status.Hardcore.get -> bool?
+KoLibri.Status.Hardcore.init -> void
 KoLibri.Status.Hp.get -> int
 KoLibri.Status.Hp.init -> void
 KoLibri.Status.Inebriety.get -> KoLibri.OrganState
@@ -947,10 +1061,20 @@ KoLibri.Status.MaxMp.get -> int
 KoLibri.Status.MaxMp.init -> void
 KoLibri.Status.Meat.get -> long
 KoLibri.Status.Meat.init -> void
+KoLibri.Status.Moxie.get -> KoLibri.StatValue?
+KoLibri.Status.Moxie.init -> void
 KoLibri.Status.Mp.get -> int
 KoLibri.Status.Mp.init -> void
+KoLibri.Status.Muscle.get -> KoLibri.StatValue?
+KoLibri.Status.Muscle.init -> void
+KoLibri.Status.Mysticality.get -> KoLibri.StatValue?
+KoLibri.Status.Mysticality.init -> void
+KoLibri.Status.PathId.get -> int?
+KoLibri.Status.PathId.init -> void
 KoLibri.Status.PathName.get -> string?
 KoLibri.Status.PathName.init -> void
+KoLibri.Status.PlayerId.get -> int?
+KoLibri.Status.PlayerId.init -> void
 KoLibri.Status.PlayerName.get -> string!
 KoLibri.Status.PlayerName.init -> void
 KoLibri.Status.RoninTurnsRemaining.get -> int?
@@ -964,6 +1088,13 @@ KoLibri.StatusChangedEventArgs
 KoLibri.StatusChangedEventArgs.After.get -> KoLibri.Status!
 KoLibri.StatusChangedEventArgs.Before.get -> KoLibri.Status?
 KoLibri.StatusChangedEventArgs.StatusChangedEventArgs(KoLibri.AccountId account, System.DateTimeOffset at, KoLibri.Status? before, KoLibri.Status! after) -> void
+KoLibri.StatValue
+KoLibri.StatValue.Base.get -> int
+KoLibri.StatValue.Base.init -> void
+KoLibri.StatValue.Buffed.get -> int
+KoLibri.StatValue.Buffed.init -> void
+KoLibri.StatValue.StatValue() -> void
+KoLibri.StatValue.StatValue(int Buffed, int Base) -> void
 KoLibri.StopCondition
 KoLibri.StopCondition.Id.get -> int?
 KoLibri.StopCondition.Id.init -> void
@@ -1014,6 +1145,7 @@ static KoLibri.GuardDecision.Deny(string! reason) -> KoLibri.GuardDecision!
 static KoLibri.ItemRef.implicit operator KoLibri.ItemRef(int id) -> KoLibri.ItemRef
 static KoLibri.KolibriClient.Create(KoLibri.KolibriOptions? options = null) -> KoLibri.KolibriClient!
 static KoLibri.Location.implicit operator KoLibri.Location(int snarfblat) -> KoLibri.Location
+static KoLibri.PirateKeys.RareOptions.get -> System.Collections.Generic.IReadOnlyList<KoLibri.ChoiceOption!>!
 static KoLibri.RecoveryPolicies.Combine(params KoLibri.IRecoveryPolicy![]! policies) -> KoLibri.IRecoveryPolicy!
 static KoLibri.RecoveryPolicies.None.get -> KoLibri.IRecoveryPolicy!
 static KoLibri.RecoveryPolicies.Simple(int hpBelowPercent, int mpBelowPercent, System.Collections.Generic.IReadOnlyList<KoLibri.RecoveryStep!>! hpSteps, System.Collections.Generic.IReadOnlyList<KoLibri.RecoveryStep!>! mpSteps) -> KoLibri.IRecoveryPolicy!
@@ -1033,112 +1165,3 @@ static KoLibri.StopCondition.ItemCountAtLeast(KoLibri.ItemRef item, int count) -
 static KoLibri.StopCondition.MonsterSeen(string! name) -> KoLibri.StopCondition!
 static KoLibri.StopCondition.MpBelowPercent(int percent) -> KoLibri.StopCondition!
 static KoLibri.StopCondition.TurtleEncounter() -> KoLibri.StopCondition!
-KoLibri.IdentityMismatchException
-KoLibri.IdentityMismatchException.Account.get -> KoLibri.AccountId
-KoLibri.IdentityMismatchException.IdentityMismatchException(KoLibri.AccountId account, string! storedPlayer, string! loginPlayer) -> void
-KoLibri.IdentityMismatchException.LoginPlayer.get -> string!
-KoLibri.IdentityMismatchException.StoredPlayer.get -> string!
-KoLibri.KolibriClient.GetPriceHistoryAsync(KoLibri.ItemRef item, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.PriceHistory?>!
-KoLibri.PirateKeyCounts.Alpha.get -> int
-KoLibri.PirateKeyCounts.Alpha.init -> void
-KoLibri.PirateKeyCounts.Bravo.get -> int
-KoLibri.PirateKeyCounts.Bravo.init -> void
-KoLibri.PirateKeyCounts.Charlie.get -> int
-KoLibri.PirateKeyCounts.Charlie.init -> void
-KoLibri.PirateKeyCounts.Delta.get -> int
-KoLibri.PirateKeyCounts.Delta.init -> void
-KoLibri.PirateKeyResult.Steps.get -> System.Collections.Generic.IReadOnlyList<KoLibri.PirateKeyStep!>!
-KoLibri.PirateKeyResult.Steps.init -> void
-KoLibri.PirateKeyResult.Unclear.get -> bool
-KoLibri.PirateKeyResult.Unclear.init -> void
-KoLibri.PirateKeyStep
-KoLibri.PirateKeyStep.Confirmed.get -> bool
-KoLibri.PirateKeyStep.Confirmed.init -> void
-KoLibri.PirateKeyStep.InventoryDelta.get -> System.Collections.Generic.IReadOnlyDictionary<int, int>!
-KoLibri.PirateKeyStep.InventoryDelta.init -> void
-KoLibri.PirateKeyStep.Message.get -> string?
-KoLibri.PirateKeyStep.Message.init -> void
-KoLibri.PirateKeyStep.Number.get -> int
-KoLibri.PirateKeyStep.Number.init -> void
-KoLibri.PirateKeyStep.PirateKeyStep(int Number, bool Confirmed, string? Message, System.Collections.Generic.IReadOnlyDictionary<int, int>! InventoryDelta) -> void
-KoLibri.RelayOptions.Output.get -> System.Action<string!>?
-KoLibri.RelayOptions.Output.init -> void
-KoLibri.ShopSale.ItemName.get -> string!
-KoLibri.ShopSale.ItemName.init -> void
-static KoLibri.PirateKeys.RareOptions.get -> System.Collections.Generic.IReadOnlyList<KoLibri.ChoiceOption!>!
-KoLibri.MallListing.LimitKnown.get -> bool
-KoLibri.MallListing.LimitKnown.init -> void
-KoLibri.MallListing.QuantityKnown.get -> bool
-KoLibri.MallListing.QuantityKnown.init -> void
-KoLibri.Account.HasPassword.get -> bool
-KoLibri.Account.HasPassword.init -> void
-KoLibri.ChoiceDefault
-KoLibri.ChoiceDefault.ChoiceDefault(int Id, string? Name, int? Snarfblat, int? Default, System.Collections.Generic.IReadOnlyDictionary<int, KoLibri.ChoiceDefaultOption!>! Options, string! Source, string? Note, bool Turtle) -> void
-KoLibri.ChoiceDefault.Confidence.get -> string!
-KoLibri.ChoiceDefault.Confidence.init -> void
-KoLibri.ChoiceDefault.Default.get -> int?
-KoLibri.ChoiceDefault.Default.init -> void
-KoLibri.ChoiceDefault.Id.get -> int
-KoLibri.ChoiceDefault.Id.init -> void
-KoLibri.ChoiceDefault.IsLive.get -> bool
-KoLibri.ChoiceDefault.Location.get -> string?
-KoLibri.ChoiceDefault.Location.init -> void
-KoLibri.ChoiceDefault.Name.get -> string?
-KoLibri.ChoiceDefault.Name.init -> void
-KoLibri.ChoiceDefault.Note.get -> string?
-KoLibri.ChoiceDefault.Note.init -> void
-KoLibri.ChoiceDefault.Options.get -> System.Collections.Generic.IReadOnlyDictionary<int, KoLibri.ChoiceDefaultOption!>!
-KoLibri.ChoiceDefault.Options.init -> void
-KoLibri.ChoiceDefault.Snarfblat.get -> int?
-KoLibri.ChoiceDefault.Snarfblat.init -> void
-KoLibri.ChoiceDefault.Source.get -> string!
-KoLibri.ChoiceDefault.Source.init -> void
-KoLibri.ChoiceDefault.Turtle.get -> bool
-KoLibri.ChoiceDefault.Turtle.init -> void
-KoLibri.ChoiceDefault.Zone.get -> string?
-KoLibri.ChoiceDefault.Zone.init -> void
-KoLibri.ChoiceDefaultOption
-KoLibri.ChoiceDefaultOption.ChoiceDefaultOption(string? Label, bool? CostsTurn, bool? Safe) -> void
-KoLibri.ChoiceDefaultOption.CostsItem.get -> bool
-KoLibri.ChoiceDefaultOption.CostsItem.init -> void
-KoLibri.ChoiceDefaultOption.CostsMeat.get -> bool
-KoLibri.ChoiceDefaultOption.CostsMeat.init -> void
-KoLibri.ChoiceDefaultOption.CostsTurn.get -> bool?
-KoLibri.ChoiceDefaultOption.CostsTurn.init -> void
-KoLibri.ChoiceDefaultOption.Hurts.get -> bool
-KoLibri.ChoiceDefaultOption.Hurts.init -> void
-KoLibri.ChoiceDefaultOption.Items.get -> System.Collections.Generic.IReadOnlyList<string!>!
-KoLibri.ChoiceDefaultOption.Items.init -> void
-KoLibri.ChoiceDefaultOption.Label.get -> string?
-KoLibri.ChoiceDefaultOption.Label.init -> void
-KoLibri.ChoiceDefaultOption.Safe.get -> bool?
-KoLibri.ChoiceDefaultOption.Safe.init -> void
-KoLibri.ChoiceDefaultOption.SkipsTurn.get -> bool
-KoLibri.ChoiceDefaultOption.SkipsTurn.init -> void
-KoLibri.ChoiceDefaultOption.StartsFight.get -> bool
-KoLibri.ChoiceDefaultOption.StartsFight.init -> void
-KoLibri.ChoiceDefaultTable
-KoLibri.ChoiceDefaultTable.Entries.get -> System.Collections.Generic.IReadOnlyList<KoLibri.ChoiceDefault!>!
-KoLibri.ChoiceDefaultTable.Resolver(System.Collections.Generic.IReadOnlyDictionary<int, int>? overrides = null, bool stopOnTurtle = false) -> KoLibri.IChoiceResolver!
-KoLibri.ChoiceDefaultTable.TryGet(int choiceId, out KoLibri.ChoiceDefault! entry) -> bool
-KoLibri.ChoiceDefaultTable.Version.get -> int
-KoLibri.ChoiceDefaults
-KoLibri.Encounters
-KoLibri.KolibriOptions.AutoReconnect.get -> System.Func<bool>?
-KoLibri.KolibriOptions.AutoReconnect.init -> void
-KoLibri.Status.Ascensions.get -> int?
-KoLibri.Status.Ascensions.init -> void
-KoLibri.Status.FamiliarName.get -> string?
-KoLibri.Status.FamiliarName.init -> void
-KoLibri.Status.FamiliarWeight.get -> int?
-KoLibri.Status.FamiliarWeight.init -> void
-KoLibri.Status.Hardcore.get -> bool?
-KoLibri.Status.Hardcore.init -> void
-KoLibri.Status.PathId.get -> int?
-KoLibri.Status.PathId.init -> void
-KoLibri.Status.PlayerId.get -> int?
-KoLibri.Status.PlayerId.init -> void
-KoLibri.RelayOptions.SessionCheck.get -> System.Func<System.Threading.Tasks.Task<string?>!>?
-KoLibri.RelayOptions.SessionCheck.init -> void
-KoLibri.LimiterOptions.MaxPerSecond.get -> double
-KoLibri.LimiterOptions.MaxPerSecond.init -> void

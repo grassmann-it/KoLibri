@@ -55,6 +55,7 @@ internal static partial class KolibriCli
                 "shop" => await ShopAsync(args[1..]),
                 "crm" => await CrmAsync(args[1..]),
                 "consume" => await ConsumeAsync(args[1..]),
+                "diet" => await DietCommandAsync(args[1..]),
                 "keys" => await KeysAsync(args[1..]),
                 "rest" => await RestAsync(args[1..]),
                 "cast" => await CastAsync(args[1..]),
@@ -144,6 +145,9 @@ internal static partial class KolibriCli
         maximumHp = s.MaxHp,
         currentMp = s.Mp,
         maximumMp = s.MaxMp,
+        muscle = StatDocument(s.Muscle),
+        mysticality = StatDocument(s.Mysticality),
+        moxie = StatDocument(s.Moxie),
         effects = s.Effects.Select(e => e.Name).ToArray(),
         fullness = s.Fullness.Current,
         inebriety = s.Inebriety.Current,
@@ -157,9 +161,21 @@ internal static partial class KolibriCli
         fullnessLimit = s.Fullness.Limit,
         inebrietyLimit = s.Inebriety.Limit,
         spleenLimit = s.Spleen.Limit,
+        fullnessRemaining = RemainingCapacity(s.Fullness),
+        inebrietyRemaining = RemainingCapacity(s.Inebriety),
+        spleenRemaining = RemainingCapacity(s.Spleen),
+        organs = new
+        {
+            fullness = OrganDocument(s.Fullness),
+            inebriety = OrganDocument(s.Inebriety),
+            spleen = OrganDocument(s.Spleen)
+        },
         equipment = equipment?.Slots.Where(kv => kv.Value is not null)
             .ToDictionary(kv => kv.Key.ToString(), kv => kv.Value!.Value.Id.ToString(CultureInfo.InvariantCulture))
     };
+
+    private static object? StatDocument(StatValue? stat)
+        => stat is { } value ? new { buffed = value.Buffed, @base = value.Base } : null;
 
     internal static object InventoryDocument(Inventory inventory) => new
     {
@@ -264,6 +280,7 @@ internal static partial class KolibriCli
         w.WriteLine("  shop --role mallbot [--search TERM] [--hoarding-only] [--refresh]");
         PrintKeysHelp(w);
         w.WriteLine("  consume --role R --kind food|drink|spleen --item ID [--qty N] [--execute]   eat/drink/spleen (preview without --execute)");
+        PrintDietHelp(w);
         w.WriteLine("  rest --role R [--times N] [--execute]            rest at the campground (free rests are free; other rests can cost adventures)");
         w.WriteLine("  mall --role mallbot --item ITEM_ID [--refresh]");
         w.WriteLine("  mall-reconcile --role mallbot [--settle|--release]   resolve unclear Mall purchase Meat (asks to confirm the amount)");

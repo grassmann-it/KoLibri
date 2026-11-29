@@ -38,12 +38,14 @@
 
     <Border Classes="card" Padding="0">
       <Grid RowDefinitions="Auto,*">
-        <Grid Grid.Row="0" ColumnDefinitions="*,84,48" Margin="12,6,12,2">
+        <Grid Grid.Row="0" ColumnDefinitions="*,56,74,44" Margin="12,6,12,2">
           <Button x:Name="InvSortName" Classes="menu-item" Content="Name" Tag="Name" HorizontalAlignment="Left"
                   Padding="4,3" FontSize="12" AutomationProperties.Name="Sort by name" />
           <Button x:Name="InvSortType" Grid.Column="1" Classes="menu-item" Content="Type" Tag="Type" HorizontalAlignment="Left"
                   Padding="4,3" FontSize="12" AutomationProperties.Name="Sort by type" />
-          <Button x:Name="InvSortCount" Grid.Column="2" Classes="menu-item" Content="Count" Tag="Count" HorizontalAlignment="Right"
+          <Button x:Name="InvSortAdvPerOrgan" Grid.Column="2" Classes="menu-item" Content="Adv/organ" Tag="AdventuresPerOrgan" HorizontalAlignment="Right"
+                  Padding="4,3" FontSize="11" AutomationProperties.Name="Sort by adventures per organ" />
+          <Button x:Name="InvSortCount" Grid.Column="3" Classes="menu-item" Content="Count" Tag="Count" HorizontalAlignment="Right"
                   Padding="4,3" FontSize="12" AutomationProperties.Name="Sort by count" />
         </Grid>
         <ListBox x:Name="InventoryList"
@@ -52,11 +54,13 @@
                  AutomationProperties.Name="Inventory items">
           <ListBox.ItemTemplate>
             <DataTemplate x:DataType="local:DesktopInventoryItem">
-              <Grid ColumnDefinitions="*,84,48" Margin="0,1">
+              <Grid ColumnDefinitions="*,56,74,44" Margin="0,1">
                 <TextBlock Text="{Binding Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                <TextBlock Grid.Column="1" Text="{Binding KindLabel}" Classes="muted" FontSize="12"
+                <TextBlock Grid.Column="1" Text="{Binding KindLabel}" Classes="muted" FontSize="11"
                            VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                <TextBlock Grid.Column="2" Text="{Binding Quantity}" HorizontalAlignment="Right"
+                <TextBlock Grid.Column="2" Text="{Binding AdventuresPerOrganText}" Classes="muted" FontSize="11"
+                           HorizontalAlignment="Right" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                <TextBlock Grid.Column="3" Text="{Binding Quantity}" HorizontalAlignment="Right"
                            FontWeight="SemiBold" VerticalAlignment="Center" />
               </Grid>
             </DataTemplate>

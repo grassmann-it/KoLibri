@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using KoLibri.Desktop.ContextMenus;
 
 namespace KoLibri.Desktop;
@@ -26,7 +27,10 @@ public sealed class InventoryViewModel : DesktopViewModel
     private DateTimeOffset? _loadedAt;
 
     private readonly ItemClassifier? _classifier;
+    private readonly Dictionary<string, MafiaOrganRecord>? _organsById;
+    private readonly Dictionary<string, MafiaOrganRecord>? _organsByName;
     private OrganState _organs = OrganState.Unknown;
+    private IReadOnlyCollection<string> _activeEffects = Array.Empty<string>();
     private string _actionResult = string.Empty;
 
     public InventoryViewModel(
@@ -39,6 +43,18 @@ public sealed class InventoryViewModel : DesktopViewModel
         _provider = provider;
         _catalog = catalog;
         _classifier = classifier ?? (catalog is null ? null : new ItemClassifier(catalog));
+        if (catalog is not null)
+        {
+            _organsById = new Dictionary<string, MafiaOrganRecord>(StringComparer.OrdinalIgnoreCase);
+            _organsByName = new Dictionary<string, MafiaOrganRecord>(StringComparer.OrdinalIgnoreCase);
+            foreach (var organ in catalog.Organs)
+            {
+                if (!string.IsNullOrWhiteSpace(organ.ItemId))
+                    _organsById.TryAdd(organ.ItemId.Trim(), organ);
+                if (!string.IsNullOrWhiteSpace(organ.Name))
+                    _organsByName.TryAdd(organ.Name.Trim(), organ);
+            }
+        }
         var categories = BuildCategories(this);
         Categories = new ObservableCollection<DesktopInventoryCategory>(categories);
         SelectedCategory = categories.First(c => c.Id == InventoryFilterCategory.AllId);
@@ -61,6 +77,18 @@ public sealed class InventoryViewModel : DesktopViewModel
     }
 
     public string OrganSummary => _organs.Summary;
+
+    /// <summary>Currently active effect names from the live status; used to warn when Got Milk or Ode to Booze is missing.</summary>
+    public IReadOnlyCollection<string> ActiveEffects
+    {
+        get => _activeEffects;
+        set
+        {
+            _activeEffects = value ?? Array.Empty<string>();
+            OnPropertyChanged(nameof(ActiveEffects));
+            OnPropertyChanged(nameof(Detail));
+        }
+    }
 
     /// <summary>The readable result (or error) of the last inventory action; empty before the first one.</summary>
     public string ActionResult
@@ -98,9 +126,10 @@ public sealed class InventoryViewModel : DesktopViewModel
     public void SortBy(InventorySortKey key)
     {
         if (key == SortKey) SortDescending = !SortDescending;
-        else { SortKey = key; SortDescending = key == InventorySortKey.Count; }
+        else { SortKey = key; SortDescending = key is InventorySortKey.Count or InventorySortKey.AdventuresPerOrgan; }
         ApplyFilter();
         OnPropertyChanged(nameof(SortKey));
+        OnPropertyChanged(nameof(SortDescending));
     }
 
     /// <summary>The selected category tab.</summary>
@@ -146,17 +175,60 @@ public sealed class InventoryViewModel : DesktopViewModel
         : _loadedAt is null ? "Inventory not loaded" : "Inventory is empty";
 
     /// <summary>Everything the detail pane shows about the selected row.</summary>
-    public DesktopItemDetail? Detail => SelectedItem is null
-        ? null
-        : new DesktopItemDetail
+    public DesktopItemDetail? Detail => SelectedItem is null ? null : BuildDetail(SelectedItem);
+
+    private DesktopItemDetail BuildDetail(DesktopInventoryItem item)
+    {
+        var classification = Classify(item);
+        var organ = classification.Organ;
+        if (organ == ItemOrgan.None)
         {
-            ItemId = SelectedItem.ItemId,
-            Name = SelectedItem.Name,
-            Quantity = SelectedItem.Quantity,
-            ImageUrl = SelectedItem.ImageUrl,
-            Uses = SelectedItem.Uses,
-            CheapestMallPrice = SelectedItem.CheapestMallPrice
+            organ = item.KindLabel switch
+            {
+                "Food" => ItemOrgan.Food,
+                "Booze" => ItemOrgan.Drink,
+                "Spleen" => ItemOrgan.Spleen,
+                _ => ItemOrgan.None
+            };
+        }
+        var organUnit = organ switch
+        {
+            ItemOrgan.Food => "fullness",
+            ItemOrgan.Drink => "inebriety",
+            ItemOrgan.Spleen => "spleen",
+            _ => null
         };
+        var shortUnit = organ switch
+        {
+            ItemOrgan.Food => "full",
+            ItemOrgan.Drink => "drunk",
+            ItemOrgan.Spleen => "spleen",
+            _ => "organ"
+        };
+        string? hint = null;
+        if (organ == ItemOrgan.Food && !_activeEffects.Any(e => string.Equals(e, "Got Milk", StringComparison.OrdinalIgnoreCase)))
+            hint = "Hint: Got Milk is not active. Use Milk of Magnesium before eating for bonus adventures.";
+        else if (organ == ItemOrgan.Drink && !_activeEffects.Any(e => string.Equals(e, "Ode to Booze", StringComparison.OrdinalIgnoreCase)))
+            hint = "Hint: Ode to Booze is not active. Cast The Ode to Booze before drinking (+1 adv/drunk).";
+
+        return new DesktopItemDetail
+        {
+            ItemId = item.ItemId,
+            Name = item.Name,
+            Quantity = item.Quantity,
+            ImageUrl = item.ImageUrl,
+            Uses = item.Uses,
+            CheapestMallPrice = item.CheapestMallPrice,
+            OrganUnit = organUnit,
+            OrganShortUnit = shortUnit,
+            OrganSize = item.OrganSize,
+            LevelRequired = item.LevelRequired,
+            Quality = item.Quality,
+            AdventuresMin = item.AdventuresMin,
+            AdventuresMax = item.AdventuresMax,
+            ConsumableHint = hint
+        };
+    }
 
     public DateTimeOffset? LoadedAt
     {
@@ -190,12 +262,101 @@ public sealed class InventoryViewModel : DesktopViewModel
     /// network.</summary>
     public void ApplySnapshot(IReadOnlyList<DesktopInventoryItem> items, DateTimeOffset? observedAt = null)
     {
-        _allItems = new ObservableCollection<DesktopInventoryItem>(items.Select(item =>
-            item with { KindLabel = InventoryActionPlanner.Label(Classify(item)) }));
+        _allItems = new ObservableCollection<DesktopInventoryItem>(items.Select(EnrichItem));
         if (observedAt is { } at) LoadedAt = at;
         ApplyFilter();
         OnPropertyChanged(nameof(TotalCount));
         OnPropertyChanged(nameof(SummaryText));
+    }
+
+    private DesktopInventoryItem EnrichItem(DesktopInventoryItem item)
+    {
+        var classification = Classify(item);
+        var kindLabel = !string.IsNullOrEmpty(item.KindLabel) && _classifier is null
+            ? item.KindLabel
+            : InventoryActionPlanner.Label(classification);
+        var organ = classification.Organ;
+        var size = item.OrganSize;
+        var levelRequired = item.LevelRequired;
+        var quality = item.Quality;
+        var advMin = item.AdventuresMin;
+        var advMax = item.AdventuresMax;
+
+        if (classification.OrganCost is { } cost)
+        {
+            size = cost.Size ?? size;
+            levelRequired = cost.LevelRequired ?? levelRequired;
+            quality = cost.Quality ?? quality;
+            advMin = cost.AdventuresMin ?? advMin;
+            advMax = cost.AdventuresMax ?? advMax;
+        }
+        else if (TryFindOrganRecord(item, out var organRecord))
+        {
+            if (organ == ItemOrgan.None)
+            {
+                organ = organRecord.Kind.ToLowerInvariant() switch
+                {
+                    "food" => ItemOrgan.Food,
+                    "drink" => ItemOrgan.Drink,
+                    "spleen" => ItemOrgan.Spleen,
+                    _ => ItemOrgan.None
+                };
+            }
+            size = organRecord.Size > 0 ? organRecord.Size : size;
+            levelRequired = organRecord.LevelRequired ?? levelRequired;
+            quality = organRecord.Quality ?? quality;
+            advMin = organRecord.AdventuresMin ?? advMin;
+            advMax = organRecord.AdventuresMax ?? advMax;
+        }
+
+        if (organ == ItemOrgan.None)
+        {
+            organ = kindLabel switch
+            {
+                "Food" => ItemOrgan.Food,
+                "Booze" => ItemOrgan.Drink,
+                "Spleen" => ItemOrgan.Spleen,
+                _ => ItemOrgan.None
+            };
+        }
+
+        var advText = item.AdventuresPerOrganText;
+        if (string.IsNullOrEmpty(advText) && size > 0 && advMin is { } min && advMax is { } max)
+        {
+            var avg = (min + max) / 2.0;
+            var perOrgan = avg / size;
+            var unit = organ switch
+            {
+                ItemOrgan.Food => "full",
+                ItemOrgan.Drink => "drunk",
+                ItemOrgan.Spleen => "spleen",
+                _ => "organ"
+            };
+            advText = $"{perOrgan.ToString("0.0", CultureInfo.InvariantCulture)} adv/{unit}";
+        }
+
+        return item with
+        {
+            KindLabel = kindLabel,
+            OrganSize = size,
+            LevelRequired = levelRequired,
+            Quality = quality,
+            AdventuresMin = advMin,
+            AdventuresMax = advMax,
+            AdventuresPerOrganText = advText
+        };
+    }
+
+    private bool TryFindOrganRecord(DesktopInventoryItem item, out MafiaOrganRecord record)
+    {
+        if (_organsById is not null && !string.IsNullOrWhiteSpace(item.ItemId)
+            && _organsById.TryGetValue(item.ItemId.Trim(), out record!))
+            return true;
+        if (_organsByName is not null && !string.IsNullOrWhiteSpace(item.Name)
+            && _organsByName.TryGetValue(item.Name.Trim(), out record!))
+            return true;
+        record = null!;
+        return false;
     }
 
     internal void ApplyLiveSnapshot(DesktopInventorySnapshot snapshot)
@@ -257,6 +418,13 @@ public sealed class InventoryViewModel : DesktopViewModel
             InventorySortKey.Type => SortDescending
                 ? filtered.OrderByDescending(i => i.KindLabel ?? string.Empty, StringComparer.OrdinalIgnoreCase)
                 : filtered.OrderBy(i => i.KindLabel ?? string.Empty, StringComparer.OrdinalIgnoreCase),
+            InventorySortKey.AdventuresPerOrgan => SortDescending
+                ? filtered.OrderBy(i => i.AdventuresPerOrgan is null ? 1 : 0)
+                    .ThenByDescending(i => i.AdventuresPerOrgan ?? 0d)
+                    .ThenByDescending(i => i.AverageAdventures ?? 0d)
+                : filtered.OrderBy(i => i.AdventuresPerOrgan is null ? 1 : 0)
+                    .ThenBy(i => i.AdventuresPerOrgan ?? 0d)
+                    .ThenBy(i => i.AverageAdventures ?? 0d),
             _ => SortDescending ? filtered.OrderByDescending(i => i.Name, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
         };
         var rows = (SortKey == InventorySortKey.Name ? ordered : ordered.ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)).ToArray();
@@ -291,7 +459,7 @@ public sealed class InventoryViewModel : DesktopViewModel
     }
 }
 
-public enum InventorySortKey { Name, Type, Count }
+public enum InventorySortKey { Name, Type, AdventuresPerOrgan, Count }
 
 /// <summary>Stable ids for the inventory categories.</summary>
 public static class InventoryFilterCategory
@@ -315,6 +483,29 @@ public sealed record DesktopItemDetail
     public string? ImageUrl { get; init; }
     public required IReadOnlyList<string> Uses { get; init; }
     public long? CheapestMallPrice { get; init; }
+    public string? OrganUnit { get; init; }
+    public string OrganShortUnit { get; init; } = "organ";
+    public int OrganSize { get; init; }
+    public int? LevelRequired { get; init; }
+    public string? Quality { get; init; }
+    public int? AdventuresMin { get; init; }
+    public int? AdventuresMax { get; init; }
+    public string? ConsumableHint { get; init; }
+
+    public bool IsConsumableOrgan => OrganSize > 0 || !string.IsNullOrEmpty(OrganUnit);
+    public double? AverageAdventures => AdventuresMin is { } min && AdventuresMax is { } max ? (min + max) / 2.0 : null;
+    public double? AdventuresPerOrgan => OrganSize > 0 && AverageAdventures is { } avg ? avg / OrganSize : null;
+    public string SizeText => OrganSize > 0 ? $"{OrganSize} {OrganUnit ?? "organ"}" : "—";
+    public string QualityText => string.IsNullOrWhiteSpace(Quality) ? "—" : Quality;
+    public string LevelText => LevelRequired is { } lvl && lvl > 0 ? $"Level {lvl}" : "None";
+    public string AdventuresText => AdventuresMin is { } min && AdventuresMax is { } max
+        ? (min == max
+            ? min.ToString(CultureInfo.InvariantCulture)
+            : $"{min}–{max} (avg {AverageAdventures!.Value.ToString("0.#", CultureInfo.InvariantCulture)})")
+        : "—";
+    public string AdventuresPerOrganText => AdventuresPerOrgan is { } apo
+        ? $"{apo.ToString("0.0", CultureInfo.InvariantCulture)} adv/{OrganShortUnit}"
+        : "—";
 
     public string UsesText => Uses.Count == 0 ? "—" : string.Join(", ", Uses);
     public string MallPriceText => CheapestMallPrice is { } price
