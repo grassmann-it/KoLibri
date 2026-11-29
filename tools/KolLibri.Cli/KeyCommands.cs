@@ -9,6 +9,7 @@ internal static partial class KolibriCli
         w.WriteLine("  keys assemble --role R --count N [--execute --approval-token TOKEN]");
         w.WriteLine("  keys redeem   --role R --item ID|NAME --count N [--execute --approval-token TOKEN]");
         w.WriteLine("  shop add      --role mallbot --item ID --qty N --price P [--limit L] [--execute --approval-token TOKEN]");
+        w.WriteLine("  shop take-back --role mallbot --item ID --qty N [--execute --approval-token TOKEN]");
     }
 
     /// <summary>keys status|options|assemble|redeem — Crimbo 2023 pirate encryption keys.</summary>
@@ -175,9 +176,9 @@ internal static partial class KolibriCli
         var confirmed = result.Status == ActionStatus.Done;
         var unclear = result.Status == ActionStatus.Unclear;
         ShopListing? after = null;
-        if (confirmed || unclear)
+        if (confirmed)
         {
-            try { after = (await session.Shop.GetListingsAsync(refresh: true)).FirstOrDefault(l => l.Item.Id == item); }
+            try { after = (await session.Shop.GetListingsAsync(refresh: false)).FirstOrDefault(l => l.Item.Id == item); }
             catch (KolibriException) { }
         }
         var outcome = new
@@ -196,6 +197,59 @@ internal static partial class KolibriCli
             storeMessage = (string?)null
         };
         WriteJson(new { command = "shop add", executed = outcome.sent, role = role.ToString(), outcome });
+        return unclear ? 4 : confirmed ? 0 : 3;
+    }
+
+    /// <summary>shop take-back --role R --item ID --qty N [--execute --approval-token T]</summary>
+    private static async Task<int> ShopTakeBackAsync(string[] args)
+    {
+        StrictOptions.Only(args, new[] { "--role", "--item", "--qty", "--approval-token" }, new[] { "--execute" });
+        var role = StrictOptions.Value(args, "--role") is null ? AccountRole.Mallbot : StrictOptions.Role(args);
+        var item = StrictOptions.RequiredInt(args, "--item", 1, int.MaxValue, "ITEM_ID");
+        var qty = StrictOptions.RequiredInt(args, "--qty", 1, 100_000, "amount to take back");
+        if (!HasFlag(args, "--execute"))
+        {
+            WriteJson(new
+            {
+                command = "shop take-back",
+                previewOnly = true,
+                executed = false,
+                approvalRequired = true,
+                role = role.ToString(),
+                item,
+                quantity = qty,
+                requests = "read backoffice.php?which=1, POST backoffice.php action=removeitem, read backoffice.php?which=1 again (listed quantity must drop by --qty)",
+                note = "Preview only; nothing was sent. 'shop --role mallbot' shows the current listings. Add --execute and --approval-token to take items back."
+            });
+            return 0;
+        }
+        await RequireApprovalAsync(args, "Taking items back from the store");
+        var (client, session) = await OpenForActionAsync(role);
+        await using var _ = client;
+        await using var __ = session;
+        var before = (await session.Shop.GetListingsAsync(refresh: true)).FirstOrDefault(l => l.Item.Id == item);
+        var result = await session.Shop.TakeBackAsync(item, qty);
+        var confirmed = result.Status == ActionStatus.Done;
+        var unclear = result.Status == ActionStatus.Unclear;
+        ShopListing? after = null;
+        if (confirmed)
+        {
+            try { after = (await session.Shop.GetListingsAsync(refresh: false)).FirstOrDefault(l => l.Item.Id == item); }
+            catch (KolibriException) { }
+        }
+        var sent = confirmed || unclear || (result.Rejection is { } r && !r.Contains("Nothing was sent", StringComparison.OrdinalIgnoreCase));
+        var outcome = new
+        {
+            sent,
+            confirmed,
+            unclear,
+            problem = confirmed ? null : result.Rejection,
+            itemId = item,
+            quantity = qty,
+            quantityBefore = before?.Quantity ?? 0,
+            quantityAfter = after?.Quantity ?? (confirmed ? Math.Max(0, (before?.Quantity ?? 0) - qty) : (int?)null)
+        };
+        WriteJson(new { command = "shop take-back", executed = outcome.sent, role = role.ToString(), outcome });
         return unclear ? 4 : confirmed ? 0 : 3;
     }
 }

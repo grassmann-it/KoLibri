@@ -454,12 +454,16 @@ namespace KoLibri
                     if (change.ExpectedPrice is { } expected && expected != listing.Price)
                         return new ActionResult(ActionStatus.Rejected, 0,
                             $"{change.Item.Id}: Conflict (the shop shows {listing.Price}, expected {expected}). Nothing was changed.", null);
-                    if (change.LimitPerDay is { } limit && limit != listing.LimitPerDay)
-                        return new ActionResult(ActionStatus.Rejected, 0, "Changing the daily limit is not supported yet. Nothing was changed.", null);
+                    if (change.LimitPerDay is < 0)
+                        return new ActionResult(ActionStatus.Rejected, 0,
+                            $"{change.Item.Id}: Daily limit must not be negative. Nothing was changed.", null);
                     // The caller's expected price, when given, is what the core checks against its own fresh read:
                     // a price that moved in between is a Conflict and nothing is written.
                     updates.Add(new CoreMarkt.ShopPriceUpdate(change.Item.Id.ToString(CultureInfo.InvariantCulture), change.ExpectedPrice ?? listing.Price, change.Price,
-                        listing.LimitPerDay > 0 ? listing.LimitPerDay : null));
+                        listing.LimitPerDay > 0 ? listing.LimitPerDay : null)
+                    {
+                        NewPurchaseLimit = change.LimitPerDay
+                    });
                 }
                 var result = await _session.ActAsync(() => new CoreMarkt.KoLShopMutationClient(_session.Http, _session.Client.Options.BaseUri)
                     .ApplyPriceUpdatesAsync(updates, commit: true, cancellationToken)).ConfigureAwait(false);
@@ -474,9 +478,75 @@ namespace KoLibri
             }, r => r.Status is ActionStatus.Done or ActionStatus.Partial or ActionStatus.Unclear, cancellationToken);
         }
 
-        /// <summary>Nicht in KoLibri 0.5: der Core hat dafür noch keinen geprüften Request (siehe docs/lib-api-0.5.md §11).</summary>
         public Task<ActionResult> TakeBackAsync(ItemRef item, int quantity, CancellationToken cancellationToken = default)
-            => throw new NotSupportedException("Taking items back from the store is not implemented in KoLibri 0.5; nothing was sent.");
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(item.Id);
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(quantity);
+            var action = new GuardedAction(_session.Account.Id, GuardedActionKind.ShopChange,
+                FormattableString.Invariant($"take back {quantity} x item {item.Id}"))
+            {
+                Item = item,
+                Quantity = quantity,
+                Path = "backoffice.php"
+            };
+            return _session.GuardAsync(action, async () =>
+            {
+                var before = await GetListingsAsync(refresh: true, cancellationToken).ConfigureAwait(false);
+                var existing = before.FirstOrDefault(l => l.Item == item);
+                if (existing is null)
+                    return new ActionResult(ActionStatus.Rejected, 0, $"Item {item.Id} is not in the store. Nothing was sent.", null);
+                if (quantity > existing.Quantity)
+                    return new ActionResult(ActionStatus.Rejected, 0,
+                        $"Only {existing.Quantity} of item {item.Id} are in the store (requested {quantity}). Nothing was sent.", null);
+
+                var mutationClient = new CoreMarkt.KoLShopMutationClient(_session.Http, _session.Client.Options.BaseUri);
+                var attemptedPost = false;
+                try
+                {
+                    await _session.ActAsync(() => mutationClient
+                        .TakeBackAsync(item.Id, quantity, () => attemptedPost = true, cancellationToken)).ConfigureAwait(false);
+                }
+                catch (InvalidOperationException ex) when (!attemptedPost && ex.Message.Contains("form token", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new ActionResult(ActionStatus.Rejected, 0, ex.Message + " Nothing was sent.", null);
+                }
+                catch (Exception ex) when (attemptedPost && ex is not OutOfMemoryException)
+                {
+                    _session.MallReader.Invalidate();
+                    return new ActionResult(ActionStatus.Unclear, 0,
+                        $"The take-back request got no usable answer ({ex.Message}); check the store before repeating.", null);
+                }
+
+                IReadOnlyList<CoreMarkt.OwnShopListing> afterRaw;
+                DateTimeOffset observedAt;
+                try
+                {
+                    (observedAt, afterRaw) = await _session.ActAsync(() => mutationClient
+                        .ReadFreshOwnShopAsync(cancellationToken)).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    _session.MallReader.Invalidate();
+                    return new ActionResult(ActionStatus.Unclear, 0,
+                        $"The store was not readable after taking back item {item.Id} ({ex.Message}); check it before repeating.", null);
+                }
+
+                var itemKey = item.Id.ToString(CultureInfo.InvariantCulture);
+                var qtyAfter = afterRaw.Where(l => string.Equals(l.ItemId, itemKey, StringComparison.Ordinal)).Sum(l => l.Quantity);
+                var removed = existing.Quantity - qtyAfter;
+                if (removed == quantity)
+                {
+                    _session.MallReader.ReplaceOwnShopCache(afterRaw, observedAt);
+                    return new ActionResult(ActionStatus.Done, quantity, null, null);
+                }
+                _session.MallReader.Invalidate();
+                if (removed == 0)
+                    return new ActionResult(ActionStatus.Rejected, 0,
+                        $"KoL did not remove item {item.Id} from the store (quantity still {qtyAfter}).", null);
+                return new ActionResult(ActionStatus.Unclear, Math.Max(0, removed),
+                    $"Store quantity for item {item.Id} changed from {existing.Quantity} to {qtyAfter} (expected -{quantity}); check the store before repeating.", null);
+            }, r => r.Status is ActionStatus.Done or ActionStatus.Unclear, cancellationToken);
+        }
 
         public async Task<IReadOnlyList<ShopSale>> GetSalesAsync(bool refresh = false, CancellationToken cancellationToken = default)
         {

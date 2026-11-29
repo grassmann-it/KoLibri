@@ -287,6 +287,77 @@ public sealed class DesktopLiveDataProvider : IDisposable
             : await session.Shop.GetListingsAsync(forceRefresh, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Returns the Pricegun history for an item, or null when unavailable.</summary>
+    public async Task<PriceHistory?> LoadPriceHistoryAsync(
+        ItemRef item,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await _accounts.Client.GetPriceHistoryAsync(item, cancellationToken).ConfigureAwait(false);
+        }
+        catch when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Collects all known own store IDs and player names (Main &amp; Mallbot) so own listings are never treated as competitors.</summary>
+    public async Task<(IReadOnlySet<int> StoreIds, IReadOnlySet<string> StoreNames)> GetOwnStoreIdentityAsync(
+        AccountRole role,
+        CancellationToken cancellationToken = default)
+    {
+        var ids = new HashSet<int>();
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var stored = await _accounts.Client.Accounts.ListAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var account in stored)
+        {
+            if (account.PlayerId is { } id && id > 0) ids.Add(id);
+            if (!string.IsNullOrWhiteSpace(account.PlayerName)) names.Add(account.PlayerName.Trim());
+        }
+        var session = await SessionAsync(role, cancellationToken).ConfigureAwait(false);
+        if (session is not null)
+        {
+            if (session.Account.PlayerId is { } sid && sid > 0) ids.Add(sid);
+            if (!string.IsNullOrWhiteSpace(session.Account.PlayerName)) names.Add(session.Account.PlayerName.Trim());
+        }
+        return (ids, names);
+    }
+
+    /// <summary>Updates prices and/or daily limits in the own store.</summary>
+    public async Task<ActionResult> RepriceOwnShopAsync(
+        AccountRole role,
+        IReadOnlyList<ShopPriceChange> changes,
+        CancellationToken cancellationToken = default)
+    {
+        var session = await RequireSessionAsync(role, "update store prices", cancellationToken).ConfigureAwait(false);
+        return await session.Shop.RepriceAsync(changes, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Takes items back from the own store into inventory.</summary>
+    public async Task<ActionResult> TakeBackFromOwnShopAsync(
+        AccountRole role,
+        ItemRef item,
+        int quantity,
+        CancellationToken cancellationToken = default)
+    {
+        var session = await RequireSessionAsync(role, "take items back from the store", cancellationToken).ConfigureAwait(false);
+        return await session.Shop.TakeBackAsync(item, quantity, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Adds inventory items to the own store.</summary>
+    public async Task<ActionResult> AddToOwnShopAsync(
+        AccountRole role,
+        ItemRef item,
+        int quantity,
+        long price,
+        int limitPerDay = 0,
+        CancellationToken cancellationToken = default)
+    {
+        var session = await RequireSessionAsync(role, "add items to the store", cancellationToken).ConfigureAwait(false);
+        return await session.Shop.AddAsync(item, quantity, price, limitPerDay, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// The median resale price of an item, taken from pricegun. The item id
     /// is the KoL numeric id — the mall search works on names, pricegun on

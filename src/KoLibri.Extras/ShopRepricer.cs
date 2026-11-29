@@ -15,7 +15,11 @@ public sealed record ShopRepricerOptions
 public sealed record RepriceSuggestion(
     int ItemId, string Name, long CurrentPrice, int Quantity,
     long? CompetitorFloor, int? CompetitorFloorStoreId, int CompetitorCount, int OwnListingsExcluded,
-    long? PricegunMedian, long? SuggestedPrice, RepriceDirection Direction, string Advice);
+    long? PricegunMedian, long? SuggestedPrice, RepriceDirection Direction, string Advice)
+{
+    /// <summary>True for hoarding/display listings at or above <see cref="ShopRepricer.HoardingPriceThreshold"/>.</summary>
+    public bool IsHoardingProtected => CurrentPrice >= ShopRepricer.HoardingPriceThreshold;
+}
 
 /// <summary>
 /// Reine Preislogik (keine I/O). Konkurrenz sind nur Listings mit Menge &gt; 0 fremder Stores; eigene Stores
@@ -23,6 +27,9 @@ public sealed record RepriceSuggestion(
 /// </summary>
 public static class ShopRepricer
 {
+    /// <summary>Schützt Anzeige-/Lager-Listings ab 100 Mio. Meat vor automatischer Preissenkung.</summary>
+    public const long HoardingPriceThreshold = 100_000_000L;
+
     public static RepriceSuggestion Suggest(
         ShopListing own, MallOffers offers, IReadOnlySet<int> ownStoreIds, PriceHistory? history, ShopRepricerOptions? options = null)
     {
@@ -42,6 +49,14 @@ public static class ShopRepricer
 
         RepriceSuggestion Result(long? floor, int? floorStore, long? suggested, RepriceDirection dir, string advice)
             => new(own.Item.Id, name, own.Price, own.Quantity, floor, floorStore, competitors.Length, excluded, median, suggested, dir, advice);
+
+        if (own.Price >= HoardingPriceThreshold)
+        {
+            var lowest = competitors.Length == 0 ? null : competitors.OrderBy(l => l.UnitPrice).First();
+            var hoardingAdvice = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"Hoarding-Schutz (>= {HoardingPriceThreshold:N0} Meat): Preis {own.Price:N0} wird nicht automatisch gesenkt");
+            return Result(lowest?.UnitPrice, lowest?.StoreId, null, RepriceDirection.Keep, hoardingAdvice);
+        }
 
         if (competitors.Length == 0)
             return Result(null, null, null, RepriceDirection.Keep,

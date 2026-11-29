@@ -386,6 +386,17 @@ public sealed class KoLMallReadClient : IMallReadClient
         }
     }
 
+    internal void ReplaceOwnShopCache(IReadOnlyList<OwnShopListing> listings, DateTimeOffset observedAt)
+    {
+        lock (_cacheGate)
+        {
+            _ownShopCache.Clear();
+            _ownShopCache.AddRange(listings);
+            _ownShopFetchedAt = observedAt;
+            _ownShopInflight = null;
+        }
+    }
+
     public void Invalidate(string? itemId = null)
     {
         lock (_cacheGate)
@@ -617,7 +628,9 @@ public sealed class KoLMallReadClient : IMallReadClient
         return (MallLimitKind.Unknown, null);
     }
 
-    private static IReadOnlyList<OwnShopListing> ParseOwnShop(string html)
+    internal static int CountOwnShopRows(string html) => OwnRow.Matches(html).Count;
+
+    internal static IReadOnlyList<OwnShopListing> ParseOwnShop(string html)
     {
         var result = new List<OwnShopListing>();
         foreach (Match rowMatch in OwnRow.Matches(html))

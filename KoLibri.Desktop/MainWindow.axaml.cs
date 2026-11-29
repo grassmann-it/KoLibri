@@ -293,6 +293,8 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             _refreshCancellation?.Cancel();
             _encounterBrowser?.Dispose();
             _browserPanel?.Dispose();
+            _mallSearch?.CancelOwnShop();
+            _mall?.CancelPriceCheck();
             _mallSearchModel?.DetachQueue();
             foreach (var queue in _mallQueues.Values) queue.Dispose();
             _live.Dispose();
@@ -942,7 +944,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _inventory.SearchText = _inventorySearchBox?.Text ?? string.Empty;
         _arbitrage = new LiveArbitrageViewModel(_selectedRole, _live, catalog: _catalog);
         _arbitrage.LoadRules();
-        _mall = new LiveMallViewModel(_selectedRole, _live);
+        _mall = new LiveMallViewModel(_selectedRole, _live, _log, _catalog);
         _mallSearchModel?.DetachQueue();
         _mallSearchModel = new MallSearchViewModel(
             new LiveMallSearchBackend(_live, _selectedRole), LookupCatalogItems);
