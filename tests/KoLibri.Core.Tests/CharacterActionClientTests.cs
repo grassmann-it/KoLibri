@@ -11,6 +11,7 @@ public sealed class CharacterActionClientTests
     [InlineData("equip", "/inv_equip.php", "slot=2")]
     [InlineData("unequip", "/inv_equip.php", "type=acc2")]
     [InlineData("outfit", "/inv_equip.php", "whichoutfit=-7")]
+    [InlineData("save outfit", "/inv_equip.php", "action=customoutfit")]
     [InlineData("familiar", "/familiar.php", "newfam=7")]
     [InlineData("familiar gear", "/familiar.php", "whichfam=7")]
     [InlineData("use", "/inv_use.php", "whichitem=123")]
@@ -30,6 +31,7 @@ public sealed class CharacterActionClientTests
             "equip" => new EquipInventoryItem(123, CharacterEquipmentSlot.Accessory2),
             "unequip" => new UnequipInventoryItem(CharacterEquipmentSlot.Accessory2),
             "outfit" => new WearCharacterOutfit(-7),
+            "save outfit" => new SaveCharacterOutfit("Item Farm"),
             "familiar" => new SelectCharacterFamiliar(7),
             "familiar gear" => new EquipCharacterFamiliar(7, 123),
             "food" => new ConsumeCharacterItem(123, CharacterConsumableKind.Food),
@@ -410,6 +412,271 @@ public sealed class CharacterActionClientTests
             () => client.ExecuteAsync(new ConsumeCharacterItem(123, CharacterConsumableKind.Food)));
         Assert.Contains("may have happened", exception.Message);
         Assert.Equal(1, handler.Posts);
+    }
+
+    [Fact]
+    public void Terrarium_and_outfit_parsers_extract_real_kol_html_structures_and_reject_login_pages()
+    {
+        const string terrariumHtml = """
+            <html><body>
+            <b>Current Familiar:</b><p><center><table><tr>
+              <td><img src="/images/itemimages/fairy.gif" onClick='fam(15)'></td>
+              <td valign=center><b>Sparkles</b>, the 20-pound Baby Gravy Fairy (<a href="familiar.php?action=putback&pwd=abc">put back in terrarium</a>)</td>
+              <td><img src="/images/itemimages/amulet.gif" onClick='descitem(999111)' title="amulet coin" alt="amulet coin"> [<a href="familiar.php?action=unequip&famid=15&pwd=abc">unequip</a>]</td>
+            </tr></table>
+            <form><select name="whichitem"><option value="849">Meat detector</option></select></form>
+            <p><b>Your Terrarium:</b>
+            <table>
+              <tr class="famrow">
+                <td><img src="/images/itemimages/lep.gif" onClick='fam(2)'></td>
+                <td><b>Lucky</b>, the 18-pound Leprechaun (324 experience, 12 kills)</td>
+                <td><b>Meat detector</b> (<a href="familiar.php?action=unequip&famid=2&pwd=abc">unequip</a>)</td>
+                <td><a href="familiar.php?action=newfam&newfam=2&pwd=abc">take with you</a></td>
+              </tr>
+              <tr class="famrow">
+                <td><img src="/images/itemimages/volleyball.gif" onClick='fam(12)'></td>
+                <td><b>Spike</b>, the 15-pound Blood-Faced Volleyball</td>
+                <td></td>
+                <td><a href="familiar.php?action=newfam&newfam=12&pwd=abc">take with you</a></td>
+              </tr>
+            </table></body></html>
+            """;
+
+        var familiars = KoLGearPageParser.ParseFamiliars(
+            terrariumHtml,
+            speciesById: id => id switch { 2 => "Leprechaun", 12 => "Blood-Faced Volleyball", 15 => "Baby Gravy Fairy", _ => null },
+            itemIdByName: name => name switch { "amulet coin" => 9345, "Meat detector" => 849, _ => null });
+
+        Assert.Equal(3, familiars.Count);
+        Assert.True(familiars[0].IsActive);
+        Assert.Equal(15, familiars[0].FamiliarId);
+        Assert.Equal("Sparkles", familiars[0].CustomName);
+        Assert.Equal("Baby Gravy Fairy", familiars[0].Species);
+        Assert.Equal(20, familiars[0].Weight);
+        Assert.Equal(9345, familiars[0].EquippedItemId);
+        Assert.Equal("amulet coin", familiars[0].EquippedItemName);
+
+        var lep = Assert.Single(familiars, f => f.FamiliarId == 2);
+        Assert.False(lep.IsActive);
+        Assert.Equal("Lucky", lep.CustomName);
+        Assert.Equal("Leprechaun", lep.Species);
+        Assert.Equal(18, lep.Weight);
+        Assert.Equal(849, lep.EquippedItemId);
+        Assert.Equal("Meat detector", lep.EquippedItemName);
+
+        var volley = Assert.Single(familiars, f => f.FamiliarId == 12);
+        Assert.Null(volley.EquippedItemId);
+        Assert.Null(volley.EquippedItemName);
+
+        const string outfitsHtml = """
+            <html><body><form action="inv_equip.php" method="post">
+            <select name="whichoutfit">
+              <option value="0">(select an outfit)</option>
+              <option value="last">Your Previous Outfit</option>
+              <optgroup label="Custom Outfits">
+                <option value="-2">Rollover &amp; Adv</option>
+                <option value="-1">Item Farm</option>
+              </optgroup>
+              <optgroup label="Normal Outfits">
+                <option value="9">Swashbuckling Getup</option>
+                <option value="1"></option>
+              </optgroup>
+            </select></form></body></html>
+            """;
+
+        var outfits = KoLGearPageParser.ParseOutfits(outfitsHtml, id => id == 1 ? "Bugbear Costume" : null);
+        Assert.Equal(4, outfits.Count);
+        Assert.Equal(-1, outfits[0].OutfitId);
+        Assert.True(outfits[0].IsCustom);
+        Assert.Equal("Item Farm", outfits[0].Name);
+        Assert.Equal(-2, outfits[1].OutfitId);
+        Assert.Equal("Rollover & Adv", outfits[1].Name);
+        Assert.Equal(1, outfits[2].OutfitId);
+        Assert.False(outfits[2].IsCustom);
+        Assert.Equal("Bugbear Costume", outfits[2].Name);
+        Assert.Equal(9, outfits[3].OutfitId);
+
+        const string loginHtml = "<html><body><form action=\"login.php\"><input name=\"loginname\"></form></body></html>";
+        Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseFamiliars(loginHtml));
+        Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseOutfits(loginHtml));
+    }
+
+    [Fact]
+    public async Task Save_equip_and_unequip_require_kol_confirmation_or_verified_slot_change()
+    {
+        // SaveCharacterOutfit must send ajax=1 and distinguish confirmation, rejection, and empty/unclear HTTP 200.
+        using (var okHandler = new RecordingHandler(
+            observations: ["""{"equipment":{}}""", "{}"],
+            posts: ["<html><body>Your custom outfit has been saved.<!-- outfitid: 12 --></body></html>"]))
+        {
+            var res = await Client(okHandler, out var http).ExecuteAsync(new SaveCharacterOutfit("Boss Set"));
+            http.Dispose();
+            Assert.True(res.ExplicitConfirmation);
+            Assert.Null(res.RejectionReason);
+            Assert.Null(res.UnclearReason);
+            Assert.Contains("ajax=1", okHandler.Requests[0].Body);
+            Assert.Contains("action=customoutfit", okHandler.Requests[0].Body);
+        }
+
+        using (var emptySaveHandler = new RecordingHandler(
+            observations: ["""{"equipment":{}}""", "{}"],
+            posts: [""]))
+        {
+            var res = await Client(emptySaveHandler, out var http).ExecuteAsync(new SaveCharacterOutfit("Boss Set"));
+            http.Dispose();
+            Assert.False(res.ExplicitConfirmation);
+            Assert.Null(res.RejectionReason);
+            Assert.NotNull(res.UnclearReason);
+        }
+
+        using (var rejectedSaveHandler = new RecordingHandler(
+            observations: ["""{"equipment":{}}""", "{}"],
+            posts: ["<html><body>You are not wearing any equipment!</body></html>"]))
+        {
+            var res = await Client(rejectedSaveHandler, out var http).ExecuteAsync(new SaveCharacterOutfit("Boss Set"));
+            http.Dispose();
+            Assert.NotNull(res.RejectionReason);
+            Assert.Null(res.UnclearReason);
+        }
+
+        // Empty HTTP 200 body on Equip with unchanged slot -> Unclear; with updated slot -> confirmed; with refusal -> Rejected.
+        using (var emptyEquipHandler = new RecordingHandler(
+            observations: ["""{"equipment":{"hat":"3"}}""", "{}"],
+            posts: [""]))
+        {
+            var res = await Client(emptyEquipHandler, out var http).ExecuteAsync(new EquipInventoryItem(2624, CharacterEquipmentSlot.Hat));
+            http.Dispose();
+            Assert.Null(res.RejectionReason);
+            Assert.NotNull(res.UnclearReason);
+        }
+
+        using (var rejectedEquipHandler = new RecordingHandler(
+            observations: ["""{"equipment":{"hat":"3"}}""", "{}"],
+            posts: ["<html><body>You can't equip that item.</body></html>"]))
+        {
+            var res = await Client(rejectedEquipHandler, out var http).ExecuteAsync(new EquipInventoryItem(2624, CharacterEquipmentSlot.Hat));
+            http.Dispose();
+            Assert.NotNull(res.RejectionReason);
+        }
+
+        // Empty HTTP 200 body on Unequip with slot still occupied -> Unclear; with slot cleared -> confirmed.
+        using (var emptyUnequipHandler = new RecordingHandler(
+            observations: ["""{"equipment":{"hat":"3"}}""", "{}"],
+            posts: [""]))
+        {
+            var res = await Client(emptyUnequipHandler, out var http).ExecuteAsync(new UnequipInventoryItem(CharacterEquipmentSlot.Hat));
+            http.Dispose();
+            Assert.Null(res.RejectionReason);
+            Assert.NotNull(res.UnclearReason);
+        }
+
+        using (var verifiedUnequipHandler = new RecordingHandler(
+            observations: ["""{"equipment":{"hat":"0"}}""", "{}"],
+            posts: [""]))
+        {
+            var res = await Client(verifiedUnequipHandler, out var http).ExecuteAsync(new UnequipInventoryItem(CharacterEquipmentSlot.Hat));
+            http.Dispose();
+            Assert.Null(res.RejectionReason);
+            Assert.Null(res.UnclearReason);
+        }
+    }
+
+    [Fact]
+    public void Terrarium_parser_handles_real_kol_current_familiar_br_format_nested_tables_encoded_queries_and_strict_equipment()
+    {
+        // Real KoL structure from KoLmafia's test_terrarium_standard.html (line 92 + famlist rows wrapped in outer layout table).
+        const string realKolHtml = """
+            <html><body>
+            <table width=95%><tr><td><b>Manage your Familiar:</b></td></tr>
+            <tr><td><table><tr><td><center>Current Familiar:<br><img onClick='fam(171)' src="/images/itemimages/gcube.gif"><br><b>Schluuuuuulp</b><br>9-pound Gelatinous Cubeling (87 experience, 2,073 kills)
+            <table><tr><td valign=center>Equipment:</td><td><img src="/images/itemimages/ast_sweater.gif" class=hand onClick='descitem(648386354)'></td><td valign=center>astral pet sweater <font size=1><a href='inv_equip.php?pwd=abc&amp;action=unequip&amp;type=familiarequip&amp;terrarium=1'>[unequip]</a></font></td></tr></table>
+            <form name=putback action=familiar.php method=post><input type=hidden name=action value="putback"><input type=submit value="Put Schluuuuuulp in the Terrarium"></form>
+            <hr><b>Familiar Equipment:</b><form name=famequip><select name=whichitem><option value=849>Meat detector</option></select></form>
+            <hr><p>Your Familiar-Gro&trade; Terrarium contains the following creatures:
+            <table class="famlist">
+              <tr class="frow ">
+                <td><input type=radio value=279 name=newfam></td>
+                <td><b>Mr. Camel, the Dromedary</b>, the 10-pound Melodramedary (100 exp, 4,898 kills) <a href="familiar.php?action=newfam&amp;newfam=279&amp;pwd=abc">[take with you]</a></td>
+                <td><center><b>(</b><img onClick='descitem(320248255)'><b>)</b><br><a href='familiar.php?pwd=abc&amp;action=unequip&amp;famid=279'>[unequip]</a></center></td>
+              </tr>
+              <tr class="frow ">
+                <td><a href="familiar.php?action=newfam&amp;newfam=89&amp;pwd=abc">take</a></td>
+                <td><b>Steal</b>, the 9-pound Hobo Monkey (94 exp)</td>
+                <td><a href="familiar.php?action=equip&amp;whichfam=89&amp;whichitem=849&amp;pwd=abc">equip Meat detector</a></td>
+              </tr>
+            </table>
+            </td></tr></table></td></tr></table>
+            </body></html>
+            """;
+
+        var familiars = KoLGearPageParser.ParseFamiliars(
+            realKolHtml,
+            speciesById: id => id switch { 171 => "Gelatinous Cubeling", 279 => "Melodramedary", 89 => "Hobo Monkey", _ => null },
+            itemIdByName: name => name.Equals("astral pet sweater", StringComparison.OrdinalIgnoreCase) ? 5042 : null,
+            itemByDescId: desc => desc switch { "320248255" => (999, "familiar scrapbook"), _ => null });
+
+        Assert.Equal(3, familiars.Count);
+
+        var active = Assert.Single(familiars, f => f.FamiliarId == 171);
+        Assert.True(active.IsActive);
+        Assert.Equal("Schluuuuuulp", active.CustomName);
+        Assert.Equal("Gelatinous Cubeling", active.Species);
+        Assert.Equal(9, active.Weight);
+        Assert.Equal(5042, active.EquippedItemId);
+        Assert.Equal("astral pet sweater", active.EquippedItemName);
+
+        var camel = Assert.Single(familiars, f => f.FamiliarId == 279);
+        Assert.False(camel.IsActive);
+        Assert.Equal("Mr. Camel, the Dromedary", camel.CustomName);
+        Assert.Equal(10, camel.Weight);
+        Assert.Equal(999, camel.EquippedItemId);
+        Assert.Equal("familiar scrapbook", camel.EquippedItemName);
+
+        // action=equip&whichitem=849 must NEVER be misread as an already equipped familiar item!
+        var monkey = Assert.Single(familiars, f => f.FamiliarId == 89);
+        Assert.False(monkey.IsActive);
+        Assert.Equal("Steal", monkey.CustomName);
+        Assert.Equal(9, monkey.Weight);
+        Assert.Null(monkey.EquippedItemId);
+        Assert.Null(monkey.EquippedItemName);
+    }
+
+    [Fact]
+    public void Gear_parsers_throw_on_empty_or_unexpected_non_gear_pages_and_allow_valid_empty_pages()
+    {
+        const string choicePage = """<html><body><b>A Fork in the Road</b><form action="choice.php"><input type="hidden" name="whichchoice" value="1234"></form></body></html>""";
+        const string foreignPage = "<html><body><p>Welcome to the Kingdom.</p></body></html>";
+
+        Assert.Equal(KoLHtmlResponseKind.Empty, Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseFamiliars("")).Kind);
+        Assert.Equal(KoLHtmlResponseKind.Empty, Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseOutfits("   ")).Kind);
+        Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseFamiliars(choicePage));
+        Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseOutfits(choicePage));
+        Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseFamiliars(foreignPage));
+        Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseOutfits(foreignPage));
+
+        // Legitimate empty pages with real familiar.php / inventory.php?which=2 context still return empty lists.
+        const string emptyTerrarium = "<html><body><b>Manage your Familiar:</b><p>You don't have any familiars yet.</p></body></html>";
+        const string emptyEquipment = "<html><body><b>Current Equipment:</b><form action=\"inv_equip.php\"><p>You have no outfits yet.</p></form></body></html>";
+        Assert.Empty(KoLGearPageParser.ParseFamiliars(emptyTerrarium));
+        Assert.Empty(KoLGearPageParser.ParseOutfits(emptyEquipment));
+
+        // Fight page containing a generic top-bar link to inventory.php?which=2 must throw, never return [].
+        const string fightWithNavLink = """<html><body><a href="inventory.php?which=2">Equipment</a><form action="fight.php"><b>Combat!</b></form></body></html>""";
+        Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseOutfits(fightWithNavLink));
+
+        // Entity-encoded &amp;action=equip candidate link in the same cell as [unequip] must not shadow the equipped item.
+        const string cellWithEncodedEquipAndUnequip = """
+            <html><body><b>Current Familiar:</b><table><tr>
+              <td><img onClick="fam(15)"></td>
+              <td><b>Sparkles</b>, the 20-pound Baby Gravy Fairy</td>
+              <td><a href="familiar.php?pwd=abc&amp;action=equip&amp;whichitem=999">equip wrong</a>
+                  <b>amulet coin</b> [<a href="familiar.php?pwd=abc&amp;action=unequip&amp;famid=15">unequip</a>]</td>
+            </tr></table></body></html>
+            """;
+        var parsed = KoLGearPageParser.ParseFamiliars(cellWithEncodedEquipAndUnequip);
+        var fam = Assert.Single(parsed);
+        Assert.Equal("amulet coin", fam.EquippedItemName);
+        Assert.NotEqual(999, fam.EquippedItemId);
     }
 
     private sealed class PostThenFailHandler : HttpMessageHandler

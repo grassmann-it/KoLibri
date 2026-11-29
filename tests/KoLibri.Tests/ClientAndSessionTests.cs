@@ -11,7 +11,7 @@ public sealed class ClientAndSessionTests
     {
         var lib = typeof(KolibriClient).Assembly.GetExportedTypes();
         Assert.All(lib, t => Assert.Equal("KoLibri", t.Namespace));
-        Assert.Equal(123, lib.Length); // 108 + IdentityMismatchException, PirateKeyStep + 5 recovery types (P2-W1) + CombatOption (P2-W2) + 5 choice-default/encounter types (P2-W3) + FinishedFightEncounter (live fixes) + StatValue (next: organs-and-diet)
+        Assert.Equal(125, lib.Length); // 108 + IdentityMismatchException, PirateKeyStep + 5 recovery types (P2-W1) + CombatOption (P2-W2) + 5 choice-default/encounter types (P2-W3) + FinishedFightEncounter (live fixes) + StatValue (next: organs-and-diet) + OwnedFamiliar, AvailableOutfit (next: modifier-maximizer-and-gear)
         Assert.NotNull(typeof(Adventurer).GetMethod(nameof(Adventurer.FightToEndAsync),
             [typeof(ICombatStrategy), typeof(int), typeof(CancellationToken)]));
         var safety = typeof(KoLibri.Safety.CompositeGuard).Assembly.GetExportedTypes();

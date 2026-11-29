@@ -87,6 +87,14 @@ KoLibri.Adventurer.FightToEndAsync(KoLibri.ICombatStrategy! strategy, System.Thr
 KoLibri.Adventurer.GetLocationAccessAsync(KoLibri.Location location, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.LocationAccess!>!
 KoLibri.Adventurer.GetOpenEncounterAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.Encounter?>!
 KoLibri.Adventurer.RunAsync(KoLibri.RunRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.RunResult!>!
+KoLibri.AvailableOutfit
+KoLibri.AvailableOutfit.AvailableOutfit(int OutfitId, string! Name, bool IsCustom) -> void
+KoLibri.AvailableOutfit.IsCustom.get -> bool
+KoLibri.AvailableOutfit.IsCustom.init -> void
+KoLibri.AvailableOutfit.Name.get -> string!
+KoLibri.AvailableOutfit.Name.init -> void
+KoLibri.AvailableOutfit.OutfitId.get -> int
+KoLibri.AvailableOutfit.OutfitId.init -> void
 KoLibri.BlockedEncounter
 KoLibri.BlockedEncounter.BlockedEncounter(KoLibri.Page! Page, KoLibri.Location? Location, string? Title, KoLibri.BlockReason Reason) -> void
 KoLibri.BlockedEncounter.Reason.get -> KoLibri.BlockReason
@@ -101,8 +109,11 @@ KoLibri.CharacterActions
 KoLibri.CharacterActions.CastAsync(KoLibri.SkillRef skill, int times = 1, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.ActionResult!>!
 KoLibri.CharacterActions.ConsumeAsync(KoLibri.ItemRef item, KoLibri.ConsumeKind kind, int quantity = 1, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.ActionResult!>!
 KoLibri.CharacterActions.EquipAsync(KoLibri.ItemRef item, KoLibri.EquipSlot? slot = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.ActionResult!>!
+KoLibri.CharacterActions.GetFamiliarsAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<KoLibri.OwnedFamiliar!>!>!
+KoLibri.CharacterActions.GetOutfitsAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<KoLibri.AvailableOutfit!>!>!
 KoLibri.CharacterActions.GetStatusAsync(bool refresh = false, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.Status!>!
 KoLibri.CharacterActions.RestAsync(int times = 1, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.ActionResult!>!
+KoLibri.CharacterActions.SaveOutfitAsync(string! name, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.ActionResult!>!
 KoLibri.CharacterActions.SetFamiliarAsync(int familiarId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.ActionResult!>!
 KoLibri.CharacterActions.UnequipAsync(KoLibri.EquipSlot slot, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.ActionResult!>!
 KoLibri.CharacterActions.UseAsync(KoLibri.ItemRef item, int quantity = 1, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<KoLibri.ActionResult!>!
@@ -721,6 +732,22 @@ KoLibri.OrganState.Limit.get -> int?
 KoLibri.OrganState.Limit.init -> void
 KoLibri.OrganState.OrganState() -> void
 KoLibri.OrganState.OrganState(int Current, int? Limit) -> void
+KoLibri.OwnedFamiliar
+KoLibri.OwnedFamiliar.CustomName.get -> string!
+KoLibri.OwnedFamiliar.CustomName.init -> void
+KoLibri.OwnedFamiliar.EquippedItemId.get -> int?
+KoLibri.OwnedFamiliar.EquippedItemId.init -> void
+KoLibri.OwnedFamiliar.EquippedItemName.get -> string?
+KoLibri.OwnedFamiliar.EquippedItemName.init -> void
+KoLibri.OwnedFamiliar.FamiliarId.get -> int
+KoLibri.OwnedFamiliar.FamiliarId.init -> void
+KoLibri.OwnedFamiliar.IsActive.get -> bool
+KoLibri.OwnedFamiliar.IsActive.init -> void
+KoLibri.OwnedFamiliar.OwnedFamiliar(int FamiliarId, string! Species, string! CustomName, int Weight, int? EquippedItemId, string? EquippedItemName, bool IsActive) -> void
+KoLibri.OwnedFamiliar.Species.get -> string!
+KoLibri.OwnedFamiliar.Species.init -> void
+KoLibri.OwnedFamiliar.Weight.get -> int
+KoLibri.OwnedFamiliar.Weight.init -> void
 KoLibri.Page
 KoLibri.Page.Html.get -> string!
 KoLibri.Page.Html.init -> void

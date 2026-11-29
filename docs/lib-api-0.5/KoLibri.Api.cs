@@ -336,10 +336,19 @@ namespace KoLibri
         public Task<ActionResult> EquipAsync(ItemRef item, EquipSlot? slot = null, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<ActionResult> UnequipAsync(EquipSlot slot, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<ActionResult> WearOutfitAsync(int outfitId, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+        public Task<ActionResult> SaveOutfitAsync(string name, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<ActionResult> SetFamiliarAsync(int familiarId, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+        public Task<IReadOnlyList<OwnedFamiliar>> GetFamiliarsAsync(CancellationToken cancellationToken = default) => throw new NotImplementedException();
+        public Task<IReadOnlyList<AvailableOutfit>> GetOutfitsAsync(CancellationToken cancellationToken = default) => throw new NotImplementedException();
     }
 
     public enum ActionStatus { Done, Partial, Rejected, Unclear }
+
+    /// <summary>Ein eigenes Familiar aus dem Terrarium (familiar.php).</summary>
+    public sealed record OwnedFamiliar(int FamiliarId, string Species, string CustomName, int Weight, int? EquippedItemId, string? EquippedItemName, bool IsActive);
+
+    /// <summary>Ein verfügbares Standard- (&gt; 0) oder Custom-Outfit (&lt; 0) aus inventory.php?which=2.</summary>
+    public sealed record AvailableOutfit(int OutfitId, string Name, bool IsCustom);
 
     /// <summary>Ergebnis einer verändernden Aktion, mit Status vorher/nachher, wo gelesen.</summary>
     public sealed record ActionResult(ActionStatus Status, int Completed, string? Rejection, Page? Page)

@@ -27,10 +27,13 @@ public sealed record KoLStatusSnapshot(
     public int MaximumMp { get; init; }
     public int? BuffedMuscle { get; init; }
     public int? BaseMuscle { get; init; }
+    public bool BaseMuscleIsFallback { get; init; }
     public int? BuffedMysticality { get; init; }
     public int? BaseMysticality { get; init; }
+    public bool BaseMysticalityIsFallback { get; init; }
     public int? BuffedMoxie { get; init; }
     public int? BaseMoxie { get; init; }
+    public bool BaseMoxieIsFallback { get; init; }
     public IReadOnlyCollection<string> Effects { get; init; } = Array.Empty<string>();
     public int? Fullness { get; init; }
     public int? Inebriety { get; init; }
@@ -60,6 +63,7 @@ public sealed record KoLStatusSnapshot(
     public string? ClassId { get; init; }
     public IReadOnlyDictionary<string, string> Equipment { get; init; }
         = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public bool EquipmentKnown { get; init; }
 }
 
 public sealed record KoLInventoryItem(
@@ -175,8 +179,11 @@ public sealed class KoLAccountReadClient : IAccountReadClient
             snapshot = snapshot with
             {
                 BaseMuscle = snapshot.BaseMuscle ?? snapshot.BuffedMuscle,
+                BaseMuscleIsFallback = snapshot.BaseMuscle is null && snapshot.BuffedMuscle is not null,
                 BaseMysticality = snapshot.BaseMysticality ?? snapshot.BuffedMysticality,
-                BaseMoxie = snapshot.BaseMoxie ?? snapshot.BuffedMoxie
+                BaseMysticalityIsFallback = snapshot.BaseMysticality is null && snapshot.BuffedMysticality is not null,
+                BaseMoxie = snapshot.BaseMoxie ?? snapshot.BuffedMoxie,
+                BaseMoxieIsFallback = snapshot.BaseMoxie is null && snapshot.BuffedMoxie is not null
             };
             snapshot = OrganLimitDeriver.Apply(snapshot);
             lock (_cacheGate)
@@ -845,7 +852,9 @@ public sealed class KoLAccountReadClient : IAccountReadClient
             TimedEffects = timedEffects,
             Effects = StringCollection(root, "effects", "active_effects")
                 .Concat(timedEffects.Select(effect => effect.Name)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-            Equipment = StringMap(root, "equipment", "equipped")
+            Equipment = StringMap(root, "equipment", "equipped"),
+            EquipmentKnown = root.TryGetProperty("equipment", out var eqProp) && eqProp.ValueKind == JsonValueKind.Object
+                || root.TryGetProperty("equipped", out var eqProp2) && eqProp2.ValueKind == JsonValueKind.Object
         };
     }
 

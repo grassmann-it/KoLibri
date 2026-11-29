@@ -54,6 +54,24 @@ kolibri diet preview --role main [--kind all|food|drink|spleen] [--top N] [--ref
 
 Strictly read-only (`readOnly: true`, `previewOnly: true`, exit `0`, zero write requests). Reads live status and inventory, ranks held consumables by `adventuresPerOrgan` (tie-break: `averageAdventures`, then `name`), builds a deterministic greedy `suggestedPlan` within remaining organ capacities and level requirements, and warns if *Ode to Booze* (for drinks) or *Got Milk* / *Milk of Magnesium* (`#1650`, for food) is not currently active.
 
+### Gear, Outfits, Familiars & Loadout Maximizer
+
+```bash
+kolibri equip --role main --item "bat hat" [--slot hat] [--execute]
+kolibri equip --role main --unequip offhand [--execute]
+kolibri outfit --role main --list                                    # strictly read-only
+kolibri outfit --role main --wear -1 [--execute]                     # positive standard or negative custom ID, or outfit name
+kolibri outfit --role main --save "Item Farm" [--execute]
+kolibri familiar --role main --list                                  # strictly read-only terrarium list
+kolibri familiar --role main --use "Baby Gravy Fairy" [--execute]
+kolibri familiar --role main --equip "amulet coin" [--execute]
+kolibri familiar --role main --unequip [--execute]
+kolibri use --role main --item "seal tooth" [--qty 1] [--execute]
+kolibri maximize --role main --goal +item [--execute]                # +item, +meat, +adventures, +ml, +init, hot/cold/spooky/stench/sleaze/all res
+```
+
+All mutating gear commands default to dry-run preview (`previewOnly: true`, `executed: false`, exit `0`, zero write requests) and require `--execute` to apply changes. `outfit --list`, `familiar --list` and `maximize` preview are strictly read-only with auto-reconnect disabled so no silent login POST is sent. `maximize` respects Torso Awaregness, 1H/2H weapon + OffHand rules, owned stock, `Single Equip` flags, base stat requirements, and executes ordered unequip-before-equip steps (stopping immediately on refusal or unclear outcome).
+
 ### Daily routine
 
 `daily run` covers the Day Shortener (campfire), Hermit clovers and the Internet Meme Shop, each at most once per KoL

@@ -124,19 +124,39 @@ async Task RunAsync()
             if (set("inventory-items") || set("inventory-gear") || set("inventory-skills") || set("charpane-skills"))
             {
                 await Section(window, "NavInventory"); SeedFixtures(window); await Pump(500); Shot(window, P("inventory-items"));
-                Click(window, "InvViewGear"); await Pump(400); Shot(window, P("inventory-gear"));
-                Click(window, "InvViewSkills"); await Pump(400);
-                var skills = window.FindControl<ListBox>("SkillList")!;
-                var message = window.FindControl<TextBlock>("SkillListMessage")!;
-                if (skills.Items.Count != 0 || !message.IsEffectivelyVisible || message.Text != "Sign in to see your skills")
-                    throw new InvalidOperationException("Signed-out Inventory Skills must show the sign-in prompt.");
-                Shot(window, P("inventory-skills-signed-out"));
-                SeedCharpane(window, withSkills: true);
-                await Pump(300);
-                if (!skills.Items.OfType<SkillRow>().Select(skill => skill.Name).SequenceEqual(["Cannelloni Cocoon", "The Ode to Booze"])
-                    || message.IsVisible)
-                    throw new InvalidOperationException("Inventory Skills must show the fixture character's castable skills.");
-                Shot(window, P("inventory-skills")); Shot(window, P("charpane-skills"));
+                if (set("inventory-gear"))
+                {
+                    SeedCharpane(window);
+                    Click(window, "InvViewGear");
+                    SeedGear(window);
+                    await Pump(400);
+                    var gear = window.FindControl<GearView>("InventoryGearView")!;
+                    var famPicker = gear.FindControl<ComboBox>("FamiliarPicker")!;
+                    var outfitPicker = gear.FindControl<ComboBox>("OutfitPicker")!;
+                    var equipBtn = gear.FindControl<Button>("EquipMaximizedButton")!;
+                    var changes = gear.FindControl<ItemsControl>("MaximizerChangesList")!;
+                    if (!famPicker.IsEffectivelyVisible || famPicker.ItemCount < 2
+                        || !outfitPicker.IsEffectivelyVisible || outfitPicker.ItemCount < 2
+                        || !equipBtn.IsEffectivelyVisible || !equipBtn.IsEnabled
+                        || changes.ItemCount == 0)
+                        throw new InvalidOperationException("GearView controls or maximizer preview rows are missing.");
+                    Shot(window, P("inventory-gear"));
+                }
+                if (set("inventory-skills") || set("charpane-skills"))
+                {
+                    Click(window, "InvViewSkills"); await Pump(400);
+                    var skills = window.FindControl<ListBox>("SkillList")!;
+                    var message = window.FindControl<TextBlock>("SkillListMessage")!;
+                    if (skills.Items.Count != 0 || !message.IsEffectivelyVisible || message.Text != "Sign in to see your skills")
+                        throw new InvalidOperationException("Signed-out Inventory Skills must show the sign-in prompt.");
+                    Shot(window, P("inventory-skills-signed-out"));
+                    SeedCharpane(window, withSkills: true);
+                    await Pump(300);
+                    if (!skills.Items.OfType<SkillRow>().Select(skill => skill.Name).SequenceEqual(["Cannelloni Cocoon", "The Ode to Booze"])
+                        || message.IsVisible)
+                        throw new InvalidOperationException("Inventory Skills must show the fixture character's castable skills.");
+                    Shot(window, P("inventory-skills")); Shot(window, P("charpane-skills"));
+                }
                 Click(window, "InvViewItems");
             }
             else SeedCharpane(window);
@@ -451,6 +471,102 @@ static void SeedFixtures(MainWindow w)
     inv.Organs = new KoLibri.Desktop.OrganState(3, 2, 5);
     inv.SelectedItem = inv.Items.First(i => i.Name == "hot wing");
     inv.ActionResult = "Ate 2 × hot wing; 10 left. " + inv.OrganSummary;
+}
+
+static void SeedGear(MainWindow w)
+{
+    var now = DateTimeOffset.UtcNow;
+    var catalog = Priv<KoLmafiaCatalog?>(w, "_catalog");
+    var status = new Status("QA Tester", 13, 2_345_678, 87, now)
+    {
+        Hp = 120, MaxHp = 200, Mp = 85, MaxMp = 150,
+        Muscle = new StatValue(210, 150),
+        Mysticality = new StatValue(185, 160),
+        Moxie = new StatValue(140, 140),
+        FamiliarId = 15,
+        FamiliarName = "Sparkles",
+        FamiliarWeight = 20
+    };
+    var equipment = new Equipment(new Dictionary<EquipSlot, ItemRef?>
+    {
+        [EquipSlot.Hat] = new ItemRef(306),
+        [EquipSlot.Back] = null,
+        [EquipSlot.Shirt] = null,
+        [EquipSlot.Weapon] = new ItemRef(1),
+        [EquipSlot.OffHand] = null,
+        [EquipSlot.Pants] = new ItemRef(305),
+        [EquipSlot.Accessory1] = null,
+        [EquipSlot.Accessory2] = null,
+        [EquipSlot.Accessory3] = null,
+        [EquipSlot.Familiar] = null
+    }, now);
+    var inventory = new Inventory(
+    [
+        new InventoryItem(new ItemRef(2624), "bat hat", 1),
+        new InventoryItem(new ItemRef(194), "Mr. Accessory", 1),
+        new InventoryItem(new ItemRef(9345), "amulet coin", 1),
+        new InventoryItem(new ItemRef(2385), "annoying pitchfork", 1)
+    ], now);
+
+    var equipmentRows = new EquipmentSlotRow[]
+    {
+        new("Hat", "Knob Goblin harem veil"),
+        new("Weapon", "seal-clubbing club"),
+        new("Off-hand", "—"),
+        new("Back", "—"),
+        new("Shirt", "—"),
+        new("Pants", "Knob Goblin harem pants"),
+        new("Accessory 1", "—"),
+        new("Accessory 2", "—"),
+        new("Accessory 3", "—"),
+        new("Familiar equipment", "—"),
+        new("Familiar", "Sparkles · Baby Gravy Fairy (20 lb)")
+    };
+
+    var familiars = new OwnedFamiliar[]
+    {
+        new(15, "Baby Gravy Fairy", "Sparkles", 20, null, null, IsActive: true),
+        new(2, "Leprechaun", "Lucky", 18, 849, "Meat detector", IsActive: false),
+        new(12, "Blood-Faced Volleyball", "Spike", 15, null, null, IsActive: false)
+    };
+
+    var outfits = new AvailableOutfit[]
+    {
+        new(-1, "Item Farm", IsCustom: true),
+        new(-2, "Rollover Adv", IsCustom: true),
+        new(4, "Knob Goblin Harem Girl Disguise", IsCustom: false),
+        new(9, "Swashbuckling Getup", IsCustom: false)
+    };
+
+    ModifierMaximizerResult maxResult;
+    if (catalog is not null)
+    {
+        maxResult = ModifierMaximizer.Maximize(catalog, status, equipment, inventory, ModifierGoal.ItemDrop);
+        if (maxResult.Changes.Count == 0)
+        {
+            maxResult = new ModifierMaximizerResult(
+                ModifierGoal.ItemDrop,
+                ModifierMaximizer.GoalDisplayName(ModifierGoal.ItemDrop),
+                0m, 25m, 25m,
+                equipment.Slots,
+                equipment.Slots,
+                [new MaximizerSlotChange(EquipSlot.Hat, 306, "Knob Goblin harem veil", 2624, "bat hat", 0m, 5m, 5m)],
+                [new MaximizerStep(MaximizerStepKind.Equip, EquipSlot.Hat, 2624, "bat hat")]);
+        }
+    }
+    else
+    {
+        maxResult = new ModifierMaximizerResult(
+            ModifierGoal.ItemDrop,
+            ModifierMaximizer.GoalDisplayName(ModifierGoal.ItemDrop),
+            0m, 5m, 5m,
+            equipment.Slots,
+            equipment.Slots,
+            [new MaximizerSlotChange(EquipSlot.Hat, 306, "Knob Goblin harem veil", 2624, "bat hat", 0m, 5m, 5m)],
+            [new MaximizerStep(MaximizerStepKind.Equip, EquipSlot.Hat, 2624, "bat hat")]);
+    }
+
+    w.SeedGearForQa(equipmentRows, familiars, outfits, inventory, maxResult);
 }
 
 async Task SeedCloverResults(MainWindow w)

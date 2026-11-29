@@ -65,9 +65,18 @@ public interface IGearViewHandlers
     void ReadCharacterEquipmentClick(object? sender, RoutedEventArgs e);
     void UnequipCharacterSlotClick(object? sender, RoutedEventArgs e);
     void WearCharacterOutfitClick(object? sender, RoutedEventArgs e);
+    void SaveCharacterOutfitClick(object? sender, RoutedEventArgs e);
     void SwitchCharacterFamiliarClick(object? sender, RoutedEventArgs e);
+    void EquipCharacterFamiliarItemClick(object? sender, RoutedEventArgs e);
     void UnequipCharacterFamiliarClick(object? sender, RoutedEventArgs e);
-    void CompareCharacterEquipmentClick(object? sender, RoutedEventArgs e);
+    void MaximizeLoadoutPreviewClick(object? sender, RoutedEventArgs e);
+    void EquipMaximizedLoadoutClick(object? sender, RoutedEventArgs e);
+    void FamiliarSearchChanged(object? sender, TextChangedEventArgs e);
+    void FamiliarItemSearchChanged(object? sender, TextChangedEventArgs e);
+    void OutfitSearchChanged(object? sender, TextChangedEventArgs e);
+    void FamiliarSelectionChanged(object? sender, SelectionChangedEventArgs e);
+    void OutfitSelectionChanged(object? sender, SelectionChangedEventArgs e);
+    void MaximizerGoalSelectionChanged(object? sender, SelectionChangedEventArgs e);
 }
 
 public interface ISkillsEffectsViewHandlers

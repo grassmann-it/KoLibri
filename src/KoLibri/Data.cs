@@ -27,6 +27,9 @@ namespace KoLibri
         public StatValue? Muscle { get; init; }
         public StatValue? Mysticality { get; init; }
         public StatValue? Moxie { get; init; }
+        internal bool BaseMuscleIsBuffedFallback { get; init; }
+        internal bool BaseMysticalityIsBuffedFallback { get; init; }
+        internal bool BaseMoxieIsBuffedFallback { get; init; }
         public OrganState Fullness { get; init; }
         public OrganState Inebriety { get; init; }
         public OrganState Spleen { get; init; }
@@ -110,22 +113,85 @@ namespace KoLibri
         public MonsterInfo? FindMonster(string name)
             => string.IsNullOrWhiteSpace(name) ? null : _catalog.Value.MonstersByName.TryGetValue(name.Trim(), out var info) ? info : null;
 
+        internal IReadOnlyList<ItemInfo> FindAllItems(string name)
+            => string.IsNullOrWhiteSpace(name) ? Array.Empty<ItemInfo>()
+                : _catalog.Value.ItemsByNameAll.TryGetValue(name.Trim(), out var list) ? list : Array.Empty<ItemInfo>();
+
+        internal bool TryValidateSlot(ItemRef item, EquipSlot slot, out string? error)
+        {
+            var info = Item(item);
+            if (info is null)
+            {
+                error = $"Item #{item.Id} is not in the KoLmafia catalog; its compatible equipment slot cannot be verified.";
+                return false;
+            }
+            var allowed = AllowedSlotsFor(info.PrimaryUses);
+            if (allowed.Contains(slot))
+            {
+                error = null;
+                return true;
+            }
+            var allowedText = allowed.Count == 0
+                ? "none (item is not equippable)"
+                : string.Join(", ", allowed);
+            error = $"Item #{info.Item.Id} ({info.Name}) cannot be equipped in slot {slot}. Allowed slot(s): {allowedText}.";
+            return false;
+        }
+
+        internal static IReadOnlyList<EquipSlot> AllowedSlotsFor(IReadOnlyList<string> primaryUses)
+        {
+            var allowed = new List<EquipSlot>();
+            foreach (var raw in primaryUses)
+            {
+                switch (raw.Trim().ToLowerInvariant())
+                {
+                    case "hat": AddUnique(allowed, EquipSlot.Hat); break;
+                    case "container": AddUnique(allowed, EquipSlot.Back); break;
+                    case "shirt": AddUnique(allowed, EquipSlot.Shirt); break;
+                    case "weapon": AddUnique(allowed, EquipSlot.Weapon); break;
+                    case "offhand": AddUnique(allowed, EquipSlot.OffHand); break;
+                    case "pants": AddUnique(allowed, EquipSlot.Pants); break;
+                    case "accessory":
+                        AddUnique(allowed, EquipSlot.Accessory1);
+                        AddUnique(allowed, EquipSlot.Accessory2);
+                        AddUnique(allowed, EquipSlot.Accessory3);
+                        break;
+                    case "familiar": AddUnique(allowed, EquipSlot.Familiar); break;
+                }
+            }
+            return allowed;
+        }
+
+        private static void AddUnique(List<EquipSlot> list, EquipSlot slot)
+        {
+            if (!list.Contains(slot)) list.Add(slot);
+        }
+
         internal Func<string, string?> ItemNameResolver => id
             => int.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && Item(n) is { } info ? info.Name : null;
 
         internal int EffectId(string name) => _catalog.Value.EffectIds.TryGetValue(name.Trim(), out var id) ? id : 0;
+        internal string? FamiliarSpecies(int familiarId) => _catalog.Value.FamiliarSpeciesById.TryGetValue(familiarId, out var name) ? name : null;
+        internal string? OutfitName(int outfitId) => _catalog.Value.OutfitNamesById.TryGetValue(outfitId, out var name) ? name : null;
+        internal (int Id, string Name)? FindItemByDescId(string descId)
+            => string.IsNullOrWhiteSpace(descId) ? null
+                : _catalog.Value.ItemsByDescId.TryGetValue(descId.Trim(), out var info) ? (info.Item.Id, info.Name) : null;
 
         private sealed class Catalog
         {
             public Dictionary<int, ItemInfo> ItemsById { get; } = new();
             public Dictionary<string, ItemInfo> ItemsByName { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, List<ItemInfo>> ItemsByNameAll { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<string, ItemInfo> ItemsByPlural { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, ItemInfo> ItemsByDescId { get; } = new(StringComparer.Ordinal);
             public Dictionary<int, SkillInfo> SkillsById { get; } = new();
             public Dictionary<string, SkillInfo> SkillsByName { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<int, LocationInfo> LocationsById { get; } = new();
             public Dictionary<string, LocationInfo> LocationsByName { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<string, MonsterInfo> MonstersByName { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<string, int> EffectIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<int, string> FamiliarSpeciesById { get; } = new();
+            public Dictionary<int, string> OutfitNamesById { get; } = new();
 
             public static Catalog Load(string? directory)
             {
@@ -171,10 +237,17 @@ namespace KoLibri
                         Quality = string.IsNullOrWhiteSpace(organ?.Quality) ? null : organ!.Quality,
                         AdventuresMin = organ?.AdventuresMin ?? 0,
                         AdventuresMax = organ?.AdventuresMax ?? 0,
-                        Slot = slot
+                        Slot = slot,
+                        PrimaryUses = item.PrimaryUse
                     };
                     result.ItemsById.TryAdd(id, info);
                     result.ItemsByName.TryAdd(item.Name, info);
+                    AddByName(result.ItemsByNameAll, item.Name, info);
+                    var decodedItemName = DecodeName(item.Name);
+                    if (!string.Equals(decodedItemName, item.Name, StringComparison.OrdinalIgnoreCase))
+                        AddByName(result.ItemsByNameAll, decodedItemName, info);
+                    if (!string.IsNullOrWhiteSpace(item.DescId))
+                        result.ItemsByDescId.TryAdd(item.DescId.Trim(), info);
                     if (!string.IsNullOrWhiteSpace(item.Plural) && !string.Equals(item.Plural, item.Name, StringComparison.OrdinalIgnoreCase))
                         result.ItemsByPlural.TryAdd(item.Plural, info);
                 }
@@ -199,10 +272,23 @@ namespace KoLibri
                 }
                 foreach (var effect in data.Effects.Where(e => !string.IsNullOrWhiteSpace(e.Name)))
                     result.EffectIds.TryAdd(effect.Name, effect.Id);
+                foreach (var (fidRaw, species) in data.FamiliarSpecies)
+                    if (int.TryParse(fidRaw, NumberStyles.None, CultureInfo.InvariantCulture, out var fid) && fid > 0 && !string.IsNullOrWhiteSpace(species))
+                        result.FamiliarSpeciesById.TryAdd(fid, species);
+                foreach (var outfit in data.Outfits.Where(o => o.Id > 0 && !string.IsNullOrWhiteSpace(o.Name)))
+                    result.OutfitNamesById.TryAdd(outfit.Id, outfit.Name);
                 return result;
             }
 
             private static int? Positive(int value) => value > 0 ? value : null;
+
+            private static void AddByName(Dictionary<string, List<ItemInfo>> map, string key, ItemInfo info)
+            {
+                if (!map.TryGetValue(key, out var list))
+                    map[key] = list = new List<ItemInfo>();
+                if (list.All(x => x.Item.Id != info.Item.Id))
+                    list.Add(info);
+            }
 
             private static string DecodeName(string name)
                 => name.Contains('&') ? WebUtility.HtmlDecode(name).Trim() : name.Trim();
@@ -279,6 +365,7 @@ namespace KoLibri
         public double AverageAdventures => (AdventuresMin + AdventuresMax) / 2.0;
         public double AdventuresPerOrgan => OrganSize > 0 ? AverageAdventures / OrganSize : 0d;
         public EquipSlot? Slot { get; init; }
+        internal IReadOnlyList<string> PrimaryUses { get; init; } = Array.Empty<string>();
     }
     public sealed record SkillInfo(SkillRef Skill, string Name, int MpCost, bool UsableInCombat);
     public sealed record LocationInfo(Location Location, string Name, string Zone);
@@ -337,6 +424,9 @@ namespace KoLibri.Internal
                 Muscle = ToStat(s.BuffedMuscle, s.BaseMuscle),
                 Mysticality = ToStat(s.BuffedMysticality, s.BaseMysticality),
                 Moxie = ToStat(s.BuffedMoxie, s.BaseMoxie),
+                BaseMuscleIsBuffedFallback = s.BaseMuscleIsFallback,
+                BaseMysticalityIsBuffedFallback = s.BaseMysticalityIsFallback,
+                BaseMoxieIsBuffedFallback = s.BaseMoxieIsFallback,
                 Fullness = s.Fullness is { } full ? new OrganState(full, known ? s.FullnessLimit : null) : new OrganState(0, null),
                 Inebriety = s.Inebriety is { } drunk ? new OrganState(drunk, known ? s.InebrietyLimit : null) : new OrganState(0, null),
                 Spleen = s.Spleen is { } spleen ? new OrganState(spleen, known ? s.SpleenLimit : null) : new OrganState(0, null),

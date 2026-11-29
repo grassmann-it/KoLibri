@@ -147,8 +147,13 @@ namespace KoLibri
 
         public Task<ActionResult> EquipAsync(ItemRef item, EquipSlot? slot = null, CancellationToken cancellationToken = default)
         {
-            var target = slot ?? _session.Client.Data.Item(item)?.Slot
+            var info = _session.Client.Data.Item(item);
+            var inferred = info?.Slot
+                ?? (info is not null && GameData.AllowedSlotsFor(info.PrimaryUses).Contains(EquipSlot.Familiar) ? EquipSlot.Familiar : (EquipSlot?)null);
+            var target = slot ?? inferred
                 ?? throw new ArgumentException($"The slot of item {item.Id} is unknown; pass it explicitly.", nameof(slot));
+            if (!_session.Client.Data.TryValidateSlot(item, target, out var slotError))
+                throw new ArgumentException(slotError, nameof(slot));
             return SimpleAsync(GuardedActionKind.Equip, $"equip item {item.Id} ({target})", item, async (actions, status) =>
                 target == EquipSlot.Familiar
                     ? new CoreSpiel.EquipCharacterFamiliar(status.FamiliarId is { } id && int.TryParse(id, out var fam) ? fam
@@ -164,12 +169,49 @@ namespace KoLibri
                     : new CoreSpiel.UnequipInventoryItem(Mapping.ToCoreSlot(slot)), cancellationToken);
 
         public Task<ActionResult> WearOutfitAsync(int outfitId, CancellationToken cancellationToken = default)
-            => SimpleAsync(GuardedActionKind.Equip, $"wear outfit {outfitId}", null,
+        {
+            ArgumentOutOfRangeException.ThrowIfZero(outfitId);
+            return SimpleAsync(GuardedActionKind.Equip, $"wear outfit {outfitId}", null,
                 (_, _) => Task.FromResult<CoreSpiel.CharacterAction>(new CoreSpiel.WearCharacterOutfit(outfitId)), cancellationToken);
+        }
+
+        public Task<ActionResult> SaveOutfitAsync(string name, CancellationToken cancellationToken = default)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+            var trimmed = name.Trim();
+            return SimpleAsync(GuardedActionKind.Equip, $"save outfit \"{trimmed}\"", null,
+                (_, _) => Task.FromResult<CoreSpiel.CharacterAction>(new CoreSpiel.SaveCharacterOutfit(trimmed)), cancellationToken);
+        }
 
         public Task<ActionResult> SetFamiliarAsync(int familiarId, CancellationToken cancellationToken = default)
             => SimpleAsync(GuardedActionKind.Equip, $"take familiar {familiarId}", null,
                 (_, _) => Task.FromResult<CoreSpiel.CharacterAction>(new CoreSpiel.SelectCharacterFamiliar(familiarId)), cancellationToken);
+
+        public async Task<IReadOnlyList<OwnedFamiliar>> GetFamiliarsAsync(CancellationToken cancellationToken = default)
+        {
+            var page = await _session.GetPageAsync("familiar.php", cancellationToken: cancellationToken).ConfigureAwait(false);
+            var data = _session.Client.Data;
+            var parsed = CoreSpiel.KoLGearPageParser.ParseFamiliars(
+                page.Html,
+                speciesById: id => data.FamiliarSpecies(id),
+                itemIdByName: name => data.FindItem(name)?.Item.Id,
+                itemByDescId: descId => data.FindItemByDescId(descId));
+            return parsed.Select(f => new OwnedFamiliar(
+                f.FamiliarId, f.Species, f.CustomName, f.Weight, f.EquippedItemId, f.EquippedItemName, f.IsActive)).ToArray();
+        }
+
+        public async Task<IReadOnlyList<AvailableOutfit>> GetOutfitsAsync(CancellationToken cancellationToken = default)
+        {
+            var page = await _session.GetPageAsync(
+                "inventory.php",
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["which"] = "2" },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            var data = _session.Client.Data;
+            var parsed = CoreSpiel.KoLGearPageParser.ParseOutfits(
+                page.Html,
+                outfitNameById: id => data.OutfitName(id));
+            return parsed.Select(o => new AvailableOutfit(o.OutfitId, o.Name, o.IsCustom)).ToArray();
+        }
 
         // ------------------------------------------------------------------ helpers
 
@@ -185,7 +227,13 @@ namespace KoLibri
                 try
                 {
                     var after = await _session.ActAsync(() => actions.ExecuteAsync(request, cancellationToken)).ConfigureAwait(false);
-                    return Result(after.RejectionReason is null ? 1 : 0, 1, after.RejectionReason, before, after, ItemSource.Other);
+                    if (after.RejectionReason is not null)
+                        return Result(0, 1, after.RejectionReason, before, after, ItemSource.Other);
+                    if (after.UnclearReason is not null)
+                        return Unclear(after.UnclearReason, 0, before, after);
+                    if (!after.ExplicitConfirmation && VerifyUnchangedWithoutConfirmation(request, before.Status, after.Status) is { } unchanged)
+                        return Unclear(unchanged, 0, before, after);
+                    return Result(1, 1, null, before, after, ItemSource.Other);
                 }
                 catch (CoreSpiel.CharacterActionOutcomeUnknownException unknown)
                 {
@@ -252,13 +300,64 @@ namespace KoLibri
             return result;
         }
 
-        private ActionResult Unclear(string message, int completed, CoreSpiel.CharacterActionSnapshot before)
-            => new(ActionStatus.Unclear, completed, message, null) { Before = ToStatus(before.Status) };
+        private ActionResult Unclear(string message, int completed, CoreSpiel.CharacterActionSnapshot before, CoreSpiel.CharacterActionSnapshot? after = null)
+        {
+            var result = new ActionResult(ActionStatus.Unclear, completed, message, null)
+            {
+                Before = ToStatus(before.Status),
+                After = after is { Status.IsStale: false } ? ToStatus(after.Status) : null
+            };
+            if (result.After is { } fresh) _session.RaiseStatus(result.Before, fresh);
+            return result;
+        }
+
+        private static string? VerifyUnchangedWithoutConfirmation(
+            CoreSpiel.CharacterAction request,
+            CoreSpiel.KoLStatusSnapshot before,
+            CoreSpiel.KoLStatusSnapshot after)
+        {
+            static int? ReadSlot(CoreSpiel.KoLStatusSnapshot s, string key, bool familiar = false)
+            {
+                if (s.Equipment.TryGetValue(key, out var raw) || (familiar && s.Equipment.TryGetValue("familiar", out raw)))
+                    return int.TryParse(raw, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var id) ? id : null;
+                return (s.EquipmentKnown || s.Equipment.Count > 0) ? 0 : null;
+            }
+
+            return request switch
+            {
+                CoreSpiel.EquipInventoryItem equip => ReadSlot(before, CoreSpiel.CharacterActionClient.SlotName(equip.Slot)) == equip.ItemId
+                    ? $"KoL did not confirm equipping item #{equip.ItemId} in {equip.Slot} (slot did not change)."
+                    : null,
+                CoreSpiel.UnequipInventoryItem unequip => ReadSlot(before, CoreSpiel.CharacterActionClient.SlotName(unequip.Slot)) is null or 0
+                    ? $"KoL did not confirm unequipping {unequip.Slot} (slot was not observed to change)."
+                    : null,
+                CoreSpiel.EquipCharacterFamiliar fam => ReadSlot(before, "familiarequip", familiar: true) == (fam.ItemId ?? 0)
+                    ? $"KoL did not confirm updating familiar #{fam.FamiliarId} equipment (slot did not change)."
+                    : null,
+                _ => null
+            };
+        }
 
         private static bool Succeeded(ActionResult result) => result.Status is ActionStatus.Done or ActionStatus.Partial or ActionStatus.Unclear;
     }
 
     public enum ActionStatus { Done, Partial, Rejected, Unclear }
+
+    /// <summary>Ein eigenes Familiar aus dem Terrarium (<c>familiar.php</c>).</summary>
+    public sealed record OwnedFamiliar(
+        int FamiliarId,
+        string Species,
+        string CustomName,
+        int Weight,
+        int? EquippedItemId,
+        string? EquippedItemName,
+        bool IsActive);
+
+    /// <summary>Ein verfügbares Standard- (&gt; 0) oder Custom-Outfit (&lt; 0) aus <c>inventory.php?which=2</c>.</summary>
+    public sealed record AvailableOutfit(
+        int OutfitId,
+        string Name,
+        bool IsCustom);
 
     /// <summary>Ergebnis einer verändernden Aktion, mit Status vorher/nachher, wo gelesen.</summary>
     public sealed record ActionResult(ActionStatus Status, int Completed, string? Rejection, Page? Page)
