@@ -160,18 +160,24 @@ public sealed class KoLAccountReadClient : IAccountReadClient
             var snapshot = ParseStatus(json, _clock.GetUtcNow());
             if (snapshot.Skills is null && ReadCharsheetForOrganLimits)
             {
-                var (skills, stats) = await ReadCharsheetDataAsync(cancellationToken).ConfigureAwait(false);
+                var (skills, stats, statsAreFresh) = await ReadCharsheetDataAsync(cancellationToken).ConfigureAwait(false);
                 snapshot = snapshot with
                 {
                     Skills = skills,
-                    BuffedMuscle = snapshot.BuffedMuscle ?? stats?.BuffedMuscle,
+                    BuffedMuscle = snapshot.BuffedMuscle ?? (statsAreFresh ? stats?.BuffedMuscle : null),
                     BaseMuscle = snapshot.BaseMuscle ?? stats?.BaseMuscle,
-                    BuffedMysticality = snapshot.BuffedMysticality ?? stats?.BuffedMysticality,
+                    BuffedMysticality = snapshot.BuffedMysticality ?? (statsAreFresh ? stats?.BuffedMysticality : null),
                     BaseMysticality = snapshot.BaseMysticality ?? stats?.BaseMysticality,
-                    BuffedMoxie = snapshot.BuffedMoxie ?? stats?.BuffedMoxie,
+                    BuffedMoxie = snapshot.BuffedMoxie ?? (statsAreFresh ? stats?.BuffedMoxie : null),
                     BaseMoxie = snapshot.BaseMoxie ?? stats?.BaseMoxie
                 };
             }
+            snapshot = snapshot with
+            {
+                BaseMuscle = snapshot.BaseMuscle ?? snapshot.BuffedMuscle,
+                BaseMysticality = snapshot.BaseMysticality ?? snapshot.BuffedMysticality,
+                BaseMoxie = snapshot.BaseMoxie ?? snapshot.BuffedMoxie
+            };
             snapshot = OrganLimitDeriver.Apply(snapshot);
             lock (_cacheGate)
             {
@@ -210,13 +216,13 @@ public sealed class KoLAccountReadClient : IAccountReadClient
     private DateTimeOffset _charsheetSkillsAt;
 
     /// <summary>When api.php status has no skill list, the character's skills (and fallback main stats) come from
-    /// charsheet.php (cached for an hour; skills change rarely). Session rejection propagates. Other failures leave
-    /// the last good data, or null.</summary>
-    private async Task<(IReadOnlyList<string>? Skills, CharsheetStats? Stats)> ReadCharsheetDataAsync(CancellationToken cancellationToken)
+    /// charsheet.php (cached for an hour; skills and base stats change rarely). Session rejection propagates. Other
+    /// failures leave the last good data, or null. Cached stats never supply buffed values on subsequent refreshes.</summary>
+    private async Task<(IReadOnlyList<string>? Skills, CharsheetStats? Stats, bool StatsAreFresh)> ReadCharsheetDataAsync(CancellationToken cancellationToken)
     {
         var now = _clock.GetUtcNow();
         if (_charsheetSkills is not null && now - _charsheetSkillsAt < TimeSpan.FromHours(1))
-            return (_charsheetSkills, _charsheetStats);
+            return (_charsheetSkills, _charsheetStats, false);
         try
         {
             var html = await ReadAccountPageAsync("charsheet.php", cancellationToken).ConfigureAwait(false);
@@ -226,7 +232,11 @@ public sealed class KoLAccountReadClient : IAccountReadClient
                 _charsheetSkillsAt = now;
             }
             if (OrganLimitDeriver.ParseCharsheetStats(html) is { } stats)
+            {
                 _charsheetStats = stats;
+                return (_charsheetSkills, stats, true);
+            }
+            return (_charsheetSkills, _charsheetStats, false);
         }
         catch (HttpRequestException exception) when (exception.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
@@ -234,7 +244,7 @@ public sealed class KoLAccountReadClient : IAccountReadClient
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
             && KoLHtmlResponseClassifier.IsActionFailure(exception, cancellationToken)) { }
-        return (_charsheetSkills, _charsheetStats);
+        return (_charsheetSkills, _charsheetStats, false);
     }
 
     public async Task<KoLInventorySnapshot> FetchInventoryAsync(bool forceRefresh = false, CancellationToken cancellationToken = default)
@@ -986,12 +996,22 @@ public sealed class KoLAccountReadClient : IAccountReadClient
 
     private static (int? Buffed, int? Base) ReadStat(JsonElement root, string buffedKey, string baseKey, string rawKey)
     {
-        var buffed = NullableIntValue(root, buffedKey);
-        int? baseValue = NullableIntValue(root, baseKey);
+        int? buffed = NullableIntValue(root, buffedKey) is { } parsedBuffed && parsedBuffed >= 0 ? parsedBuffed : null;
+        int? baseValue = NullableIntValue(root, baseKey) is { } parsedBase && parsedBase >= 0 ? parsedBase : null;
         if (baseValue is null && NullableLongValue(root, rawKey) is { } raw && raw >= 0)
-            baseValue = (int)Math.Floor(Math.Sqrt(raw));
-        if (baseValue is null && buffed is not null)
-            baseValue = buffed;
+            baseValue = IntegerSqrtClampedToInt(raw);
         return (buffed, baseValue);
+    }
+
+    internal static int IntegerSqrtClampedToInt(long raw)
+    {
+        if (raw <= 0) return 0;
+        const long maxIntSquared = (long)int.MaxValue * int.MaxValue;
+        if (raw >= maxIntSquared) return int.MaxValue;
+        var target = (ulong)raw;
+        var root = (ulong)Math.Sqrt(raw);
+        while ((root + 1) * (root + 1) <= target) root++;
+        while (root * root > target) root--;
+        return (int)root;
     }
 }

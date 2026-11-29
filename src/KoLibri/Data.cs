@@ -146,9 +146,9 @@ namespace KoLibri
                 foreach (var o in data.Organs)
                 {
                     var kind = o.Kind?.Trim() ?? string.Empty;
-                    if (!string.IsNullOrWhiteSpace(o.ItemId))
+                    var oid = !string.IsNullOrWhiteSpace(o.ItemId) ? o.ItemId.Trim() : ExtractBracketedItemId(o.Name);
+                    if (!string.IsNullOrWhiteSpace(oid))
                     {
-                        var oid = o.ItemId.Trim();
                         if (kind.Length > 0) organsByIdAndKind.TryAdd(oid + "|" + kind, o);
                         organsById.TryAdd(oid, o);
                     }
@@ -206,6 +206,19 @@ namespace KoLibri
 
             private static string DecodeName(string name)
                 => name.Contains('&') ? WebUtility.HtmlDecode(name).Trim() : name.Trim();
+
+            private static string? ExtractBracketedItemId(string? name)
+            {
+                if (string.IsNullOrWhiteSpace(name)) return null;
+                var trimmed = name.TrimStart();
+                if (trimmed.Length < 3 || trimmed[0] != '[') return null;
+                var close = trimmed.IndexOf(']');
+                if (close <= 1) return null;
+                var digits = trimmed.AsSpan(1, close - 1);
+                foreach (var ch in digits)
+                    if (ch is < '0' or > '9') return null;
+                return digits.ToString();
+            }
 
             private static CoreSpiel.MafiaOrganRecord? MatchOrgan(
                 CoreSpiel.MafiaItemRecord item,
@@ -324,10 +337,10 @@ namespace KoLibri.Internal
                 Muscle = ToStat(s.BuffedMuscle, s.BaseMuscle),
                 Mysticality = ToStat(s.BuffedMysticality, s.BaseMysticality),
                 Moxie = ToStat(s.BuffedMoxie, s.BaseMoxie),
-                Fullness = new OrganState(s.Fullness ?? 0, known ? s.FullnessLimit : null),
-                Inebriety = new OrganState(s.Inebriety ?? 0, known ? s.InebrietyLimit : null),
-                Spleen = new OrganState(s.Spleen ?? 0, known ? s.SpleenLimit : null),
-                Effects = s.TimedEffects.Select(e => new ActiveEffect(data.EffectId(e.Name), e.Name, e.TurnsRemaining)).ToArray(),
+                Fullness = s.Fullness is { } full ? new OrganState(full, known ? s.FullnessLimit : null) : new OrganState(0, null),
+                Inebriety = s.Inebriety is { } drunk ? new OrganState(drunk, known ? s.InebrietyLimit : null) : new OrganState(0, null),
+                Spleen = s.Spleen is { } spleen ? new OrganState(spleen, known ? s.SpleenLimit : null) : new OrganState(0, null),
+                Effects = ToEffects(s, data),
                 Skills = s.Skills,
                 FamiliarId = int.TryParse(s.FamiliarId, NumberStyles.None, CultureInfo.InvariantCulture, out var fam) ? fam : null,
                 PathName = s.PathName,
@@ -340,6 +353,27 @@ namespace KoLibri.Internal
                 Ascensions = s.Ascensions,
                 Hardcore = s.Hardcore
             };
+        }
+
+        private static IReadOnlyList<ActiveEffect> ToEffects(CoreSpiel.KoLStatusSnapshot s, GameData data)
+        {
+            var result = new List<ActiveEffect>(s.TimedEffects.Count);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var e in s.TimedEffects)
+            {
+                if (string.IsNullOrWhiteSpace(e.Name)) continue;
+                var name = e.Name.Trim();
+                result.Add(new ActiveEffect(data.EffectId(name), name, e.TurnsRemaining));
+                seen.Add(name);
+            }
+            foreach (var raw in s.Effects)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var name = raw.Trim();
+                if (!seen.Add(name)) continue;
+                result.Add(new ActiveEffect(data.EffectId(name), name, 1));
+            }
+            return result;
         }
 
         private static StatValue? ToStat(int? buffed, int? @base)

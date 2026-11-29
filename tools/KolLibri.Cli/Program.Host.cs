@@ -29,10 +29,10 @@ internal static partial class KolibriCli
 
     /// <summary>One client per command; the limiter comes from the same environment variables as in 0.4.</summary>
     internal static KolibriClient CreateClient(Func<string, string?>? env = null)
-        => CreateClient(extraGuard: null, env);
+        => CreateClient(extraGuard: null, env, allowAutoReconnect: true);
 
     /// <summary>One client per command, optionally chaining an extra <see cref="IActionGuard"/> via <see cref="CompositeGuard"/>.</summary>
-    internal static KolibriClient CreateClient(IActionGuard? extraGuard, Func<string, string?>? env = null)
+    internal static KolibriClient CreateClient(IActionGuard? extraGuard, Func<string, string?>? env = null, bool allowAutoReconnect = true)
     {
         KolibriOptions options;
         if (GuardedOptionsOverride is { } guardedFactory)
@@ -52,6 +52,8 @@ internal static partial class KolibriCli
                 ActionGuard = extraGuard
             };
         }
+        if (!allowAutoReconnect)
+            options = WithNoAutoReconnect(options);
         return KolibriClient.Create(options);
     }
 
@@ -76,14 +78,36 @@ internal static partial class KolibriCli
         };
     }
 
+    internal static KolibriOptions WithNoAutoReconnect(KolibriOptions baseOptions) => new()
+    {
+        BaseUri = baseOptions.BaseUri,
+        StateDirectory = baseOptions.StateDirectory,
+        DataDirectory = baseOptions.DataDirectory,
+        UserAgent = baseOptions.UserAgent,
+        RequestTimeout = baseOptions.RequestTimeout,
+        Limiter = baseOptions.Limiter,
+        AccountStore = baseOptions.AccountStore,
+        HttpHandler = baseOptions.HttpHandler,
+        ActionGuard = baseOptions.ActionGuard,
+        AutoReconnect = () => false
+    };
+
     /// <summary>Opens the stored session of a role; the caller disposes both.</summary>
     internal static Task<(KolibriClient Client, KolibriSession Session)> OpenAsync(AccountRole role, CancellationToken cancellationToken = default)
-        => OpenAsync(role, extraGuard: null, cancellationToken);
+        => OpenAsync(role, extraGuard: null, allowAutoReconnect: true, cancellationToken);
+
+    /// <summary>Opens the stored session of a role without auto-reconnect (for strictly read-only previews that must never POST login).</summary>
+    internal static Task<(KolibriClient Client, KolibriSession Session)> OpenReadOnlyNoReconnectAsync(AccountRole role, CancellationToken cancellationToken = default)
+        => OpenAsync(role, extraGuard: null, allowAutoReconnect: false, cancellationToken);
 
     /// <summary>Opens the stored session of a role with an optional extra <see cref="IActionGuard"/>; the caller disposes both.</summary>
-    internal static async Task<(KolibriClient Client, KolibriSession Session)> OpenAsync(AccountRole role, IActionGuard? extraGuard, CancellationToken cancellationToken = default)
+    internal static Task<(KolibriClient Client, KolibriSession Session)> OpenAsync(AccountRole role, IActionGuard? extraGuard, CancellationToken cancellationToken = default)
+        => OpenAsync(role, extraGuard, allowAutoReconnect: true, cancellationToken);
+
+    private static async Task<(KolibriClient Client, KolibriSession Session)> OpenAsync(
+        AccountRole role, IActionGuard? extraGuard, bool allowAutoReconnect, CancellationToken cancellationToken)
     {
-        var client = CreateClient(extraGuard);
+        var client = CreateClient(extraGuard, allowAutoReconnect: allowAutoReconnect);
         try
         {
             var session = await client.OpenAsync(AccountIdOf(role), cancellationToken).ConfigureAwait(false);

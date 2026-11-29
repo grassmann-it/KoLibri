@@ -30,7 +30,7 @@ public sealed class InventoryViewModel : DesktopViewModel
     private readonly Dictionary<string, MafiaOrganRecord>? _organsById;
     private readonly Dictionary<string, MafiaOrganRecord>? _organsByName;
     private OrganState _organs = OrganState.Unknown;
-    private IReadOnlyCollection<string> _activeEffects = Array.Empty<string>();
+    private IReadOnlyCollection<string>? _activeEffects;
     private string _actionResult = string.Empty;
 
     public InventoryViewModel(
@@ -49,8 +49,9 @@ public sealed class InventoryViewModel : DesktopViewModel
             _organsByName = new Dictionary<string, MafiaOrganRecord>(StringComparer.OrdinalIgnoreCase);
             foreach (var organ in catalog.Organs)
             {
-                if (!string.IsNullOrWhiteSpace(organ.ItemId))
-                    _organsById.TryAdd(organ.ItemId.Trim(), organ);
+                var oid = !string.IsNullOrWhiteSpace(organ.ItemId) ? organ.ItemId.Trim() : ExtractBracketedItemId(organ.Name);
+                if (!string.IsNullOrWhiteSpace(oid))
+                    _organsById.TryAdd(oid, organ);
                 if (!string.IsNullOrWhiteSpace(organ.Name))
                     _organsByName.TryAdd(organ.Name.Trim(), organ);
             }
@@ -78,13 +79,14 @@ public sealed class InventoryViewModel : DesktopViewModel
 
     public string OrganSummary => _organs.Summary;
 
-    /// <summary>Currently active effect names from the live status; used to warn when Got Milk or Ode to Booze is missing.</summary>
-    public IReadOnlyCollection<string> ActiveEffects
+    /// <summary>Currently active effect names from the live status, or null when status has not been loaded / failed.
+    /// Used to warn when Got Milk or Ode to Booze is missing (only when status is loaded).</summary>
+    public IReadOnlyCollection<string>? ActiveEffects
     {
         get => _activeEffects;
         set
         {
-            _activeEffects = value ?? Array.Empty<string>();
+            _activeEffects = value;
             OnPropertyChanged(nameof(ActiveEffects));
             OnPropertyChanged(nameof(Detail));
         }
@@ -206,10 +208,13 @@ public sealed class InventoryViewModel : DesktopViewModel
             _ => "organ"
         };
         string? hint = null;
-        if (organ == ItemOrgan.Food && !_activeEffects.Any(e => string.Equals(e, "Got Milk", StringComparison.OrdinalIgnoreCase)))
-            hint = "Hint: Got Milk is not active. Use Milk of Magnesium before eating for bonus adventures.";
-        else if (organ == ItemOrgan.Drink && !_activeEffects.Any(e => string.Equals(e, "Ode to Booze", StringComparison.OrdinalIgnoreCase)))
-            hint = "Hint: Ode to Booze is not active. Cast The Ode to Booze before drinking (+1 adv/drunk).";
+        if (_activeEffects is not null)
+        {
+            if (organ == ItemOrgan.Food && !_activeEffects.Any(e => string.Equals(e, "Got Milk", StringComparison.OrdinalIgnoreCase)))
+                hint = "Hint: Got Milk is not active. Use Milk of Magnesium before eating for bonus adventures.";
+            else if (organ == ItemOrgan.Drink && !_activeEffects.Any(e => string.Equals(e, "Ode to Booze", StringComparison.OrdinalIgnoreCase)))
+                hint = "Hint: Ode to Booze is not active. Cast The Ode to Booze before drinking (+1 adv/drunk).";
+        }
 
         return new DesktopItemDetail
         {
@@ -347,6 +352,25 @@ public sealed class InventoryViewModel : DesktopViewModel
         };
     }
 
+    private static string? ExtractBracketedItemId(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        var trimmed = name.TrimStart();
+        if (trimmed.Length < 3 || trimmed[0] != '[') return null;
+        var close = trimmed.IndexOf(']');
+        if (close <= 1) return null;
+        var digits = trimmed.AsSpan(1, close - 1);
+        foreach (var ch in digits)
+            if (ch is < '0' or > '9') return null;
+        return digits.ToString();
+    }
+
+    private bool IsOrganConsumable(DesktopInventoryItem item)
+    {
+        if (Classify(item).Organ != ItemOrgan.None) return true;
+        return item.KindLabel is "Food" or "Booze" or "Spleen";
+    }
+
     private bool TryFindOrganRecord(DesktopInventoryItem item, out MafiaOrganRecord record)
     {
         if (_organsById is not null && !string.IsNullOrWhiteSpace(item.ItemId)
@@ -419,15 +443,20 @@ public sealed class InventoryViewModel : DesktopViewModel
                 ? filtered.OrderByDescending(i => i.KindLabel ?? string.Empty, StringComparer.OrdinalIgnoreCase)
                 : filtered.OrderBy(i => i.KindLabel ?? string.Empty, StringComparer.OrdinalIgnoreCase),
             InventorySortKey.AdventuresPerOrgan => SortDescending
-                ? filtered.OrderBy(i => i.AdventuresPerOrgan is null ? 1 : 0)
+                ? filtered.OrderBy(i => IsOrganConsumable(i) ? 0 : 1)
+                    .ThenBy(i => i.AdventuresPerOrgan is null ? 1 : 0)
                     .ThenByDescending(i => i.AdventuresPerOrgan ?? 0d)
                     .ThenByDescending(i => i.AverageAdventures ?? 0d)
-                : filtered.OrderBy(i => i.AdventuresPerOrgan is null ? 1 : 0)
+                : filtered.OrderBy(i => IsOrganConsumable(i) ? 0 : 1)
+                    .ThenBy(i => i.AdventuresPerOrgan is null ? 1 : 0)
                     .ThenBy(i => i.AdventuresPerOrgan ?? 0d)
                     .ThenBy(i => i.AverageAdventures ?? 0d),
             _ => SortDescending ? filtered.OrderByDescending(i => i.Name, StringComparer.OrdinalIgnoreCase) : filtered.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
         };
-        var rows = (SortKey == InventorySortKey.Name ? ordered : ordered.ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)).ToArray();
+        var rows = (SortKey == InventorySortKey.Name ? ordered : ordered.ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase))
+            .ThenBy(i => int.TryParse(i.ItemId, NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : int.MaxValue)
+            .ThenBy(i => i.ItemId, StringComparer.Ordinal)
+            .ToArray();
 
         var selectedId = SelectedItem?.ItemId;
         Items.Clear();

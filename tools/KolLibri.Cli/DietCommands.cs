@@ -1,14 +1,17 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using KoLibri;
+using KoLibri.Extras;
 
 internal static partial class KolibriCli
 {
     private const int MilkOfMagnesiumItemId = 1650;
+    private static readonly ConcurrentDictionary<string, ItemClassifier?> DietClassifiers = new(StringComparer.Ordinal);
 
     /// <summary>diet preview [--role main|mallbot] [--kind all|food|drink|spleen] [--top N] [--refresh]</summary>
     internal static async Task<int> DietCommandAsync(string[] args)
     {
-        if (args.Length == 0 || IsHelp(args[0]))
+        if (args.Length == 0 || IsHelp(args[0]) || args[0] == "-?")
         {
             PrintDietHelp(Console.Out);
             return 0;
@@ -27,7 +30,8 @@ internal static partial class KolibriCli
 
     internal static async Task<int> DietPreviewAsync(string[] args)
     {
-        if (args.Any(IsHelp))
+        if ((args.Length > 0 && IsHelp(args[0]))
+            || args.Any(a => a is "-h" or "--help" or "-?"))
         {
             PrintDietHelp(Console.Out);
             return 0;
@@ -40,16 +44,19 @@ internal static partial class KolibriCli
         var top = StrictOptions.Int(args, "--top", 50, 1, 1_000);
         var refresh = HasFlag(args, "--refresh");
 
-        var (client, session) = await OpenAsync(role);
+        var (client, session) = await OpenReadOnlyNoReconnectAsync(role);
         await using var _ = client;
         await using var __ = session;
 
         var status = await session.Character.GetStatusAsync(refresh);
         var inventory = await session.Inventory.GetAsync(refresh);
-        var result = BuildDietPreview(role, kind, top, status, inventory, client.Data);
+        var classifier = LoadDietClassifier(client.Options.DataDirectory);
+        var result = BuildDietPreview(role, kind, top, status, inventory, client.Data, classifier);
         WriteJson(result);
         return 0;
     }
+
+    private sealed record DietOrganCost(string Kind, int? Size);
 
     private sealed record DietCandidate(
         int ItemId,
@@ -57,6 +64,7 @@ internal static partial class KolibriCli
         string Kind,
         int Quantity,
         int OrganSize,
+        IReadOnlyList<DietOrganCost> OrganCosts,
         int LevelRequired,
         bool MeetsLevel,
         string? Quality,
@@ -76,14 +84,66 @@ internal static partial class KolibriCli
         double ProjectedAdventures,
         double AdventuresPerOrgan);
 
+    private static ItemClassifier? LoadDietClassifier(string? configuredDataDirectory)
+    {
+        var path = configuredDataDirectory ?? new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "external", "kolmafia-data"),
+            Path.Combine(AppContext.BaseDirectory, "kolmafia-data"),
+            Path.Combine(Directory.GetCurrentDirectory(), "external", "kolmafia-data"),
+        }.FirstOrDefault(Directory.Exists);
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+            return null;
+        var full = Path.GetFullPath(path);
+        return DietClassifiers.GetOrAdd(full, dir =>
+        {
+            var catalog = new MafiaDataLoader().Load(dir);
+            return new ItemClassifier(catalog);
+        });
+    }
+
+    private static IReadOnlyList<DietOrganCost> ResolveOrganCosts(
+        int itemId,
+        string primaryKind,
+        int primaryOrganSize,
+        ItemClassifier? classifier)
+    {
+        var costs = new List<DietOrganCost>();
+        if (classifier is not null)
+        {
+            var classified = classifier.Classify(itemId);
+            foreach (var c in classified.OrganCosts)
+            {
+                var organKind = c.Organ switch
+                {
+                    ItemOrgan.Food => "food",
+                    ItemOrgan.Drink => "drink",
+                    ItemOrgan.Spleen => "spleen",
+                    _ => null
+                };
+                if (organKind is null) continue;
+                costs.Add(new DietOrganCost(organKind, c.Size));
+            }
+        }
+
+        if (costs.Count == 0 && primaryOrganSize > 0)
+            costs.Add(new DietOrganCost(primaryKind, primaryOrganSize));
+        else if (primaryOrganSize > 0 && !costs.Any(c => c.Kind == primaryKind))
+            costs.Insert(0, new DietOrganCost(primaryKind, primaryOrganSize));
+
+        return costs;
+    }
+
     internal static object BuildDietPreview(
         AccountRole role,
         string kind,
         int top,
         Status status,
         Inventory inventory,
-        GameData data)
+        GameData data,
+        ItemClassifier? classifier = null)
     {
+        classifier ??= LoadDietClassifier(null);
         var candidates = new List<DietCandidate>();
         foreach (var invItem in inventory.Items)
         {
@@ -98,12 +158,14 @@ internal static partial class KolibriCli
                 _ => "spleen"
             };
             if (kind != "all" && itemKind != kind) continue;
+            var organCosts = ResolveOrganCosts(invItem.Item.Id, itemKind, info.OrganSize, classifier);
             candidates.Add(new DietCandidate(
                 ItemId: invItem.Item.Id,
                 Name: info.Name,
                 Kind: itemKind,
                 Quantity: invItem.Quantity,
                 OrganSize: info.OrganSize,
+                OrganCosts: organCosts,
                 LevelRequired: info.LevelRequired,
                 MeetsLevel: status.Level >= info.LevelRequired,
                 Quality: info.Quality,
@@ -117,34 +179,59 @@ internal static partial class KolibriCli
             .OrderByDescending(c => c.AdventuresPerOrgan)
             .ThenByDescending(c => c.AverageAdventures)
             .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(c => c.ItemId)
             .ToArray();
 
-        var remFood = RemainingCapacity(status.Fullness) ?? 0;
-        var remDrink = RemainingCapacity(status.Inebriety) ?? 0;
-        var remSpleen = RemainingCapacity(status.Spleen) ?? 0;
+        var remFood = RemainingCapacity(status.Fullness);
+        var remDrink = RemainingCapacity(status.Inebriety);
+        var remSpleen = RemainingCapacity(status.Spleen);
         var plan = new List<DietPlanStep>();
 
         foreach (var c in sorted)
         {
-            if (!c.MeetsLevel || c.OrganSize <= 0 || c.AverageAdventures <= 0) continue;
-            var remaining = c.Kind switch
-            {
-                "food" => remFood,
-                "drink" => remDrink,
-                _ => remSpleen
-            };
-            if (remaining < c.OrganSize) continue;
-            var take = Math.Min(c.Quantity, remaining / c.OrganSize);
-            if (take <= 0) continue;
+            if (!c.MeetsLevel || c.OrganSize <= 0 || c.AverageAdventures <= 0 || c.OrganCosts.Count == 0)
+                continue;
 
-            var cost = take * c.OrganSize;
-            switch (c.Kind)
+            var take = c.Quantity;
+            var hasPositiveCost = false;
+            foreach (var organCost in c.OrganCosts)
             {
-                case "food": remFood -= cost; break;
-                case "drink": remDrink -= cost; break;
-                default: remSpleen -= cost; break;
+                if (organCost.Size is not { } size)
+                {
+                    take = 0;
+                    break;
+                }
+                if (size <= 0) continue;
+                hasPositiveCost = true;
+                var remaining = organCost.Kind switch
+                {
+                    "food" => remFood,
+                    "drink" => remDrink,
+                    "spleen" => remSpleen,
+                    _ => null
+                };
+                if (remaining is not { } available || available < size)
+                {
+                    take = 0;
+                    break;
+                }
+                take = Math.Min(take, available / size);
+            }
+            if (!hasPositiveCost || take <= 0) continue;
+
+            foreach (var organCost in c.OrganCosts)
+            {
+                if (organCost.Size is not { } size || size <= 0) continue;
+                var organTotal = take * size;
+                switch (organCost.Kind)
+                {
+                    case "food": remFood = remFood!.Value - organTotal; break;
+                    case "drink": remDrink = remDrink!.Value - organTotal; break;
+                    case "spleen": remSpleen = remSpleen!.Value - organTotal; break;
+                }
             }
 
+            var cost = take * c.OrganSize;
             plan.Add(new DietPlanStep(
                 ItemId: c.ItemId,
                 Name: c.Name,
@@ -157,8 +244,8 @@ internal static partial class KolibriCli
                 AdventuresPerOrgan: Math.Round(c.AdventuresPerOrgan, 2)));
         }
 
-        var hasOde = status.Effects.Any(e => string.Equals(e.Name, "Ode to Booze", StringComparison.OrdinalIgnoreCase));
-        var hasGotMilk = status.Effects.Any(e => string.Equals(e.Name, "Got Milk", StringComparison.OrdinalIgnoreCase));
+        var hasOde = status.Effects.Any(e => e.Turns > 0 && string.Equals(e.Name, "Ode to Booze", StringComparison.OrdinalIgnoreCase));
+        var hasGotMilk = status.Effects.Any(e => e.Turns > 0 && string.Equals(e.Name, "Got Milk", StringComparison.OrdinalIgnoreCase));
         var milkCount = inventory.Count(MilkOfMagnesiumItemId);
 
         var warnings = new List<string>();

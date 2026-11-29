@@ -268,11 +268,14 @@ public sealed class MafiaDataLoader
         var name = GetString(row, "name");
         var size = GetInt(row, "size");
         if (kind is null || name is null || size is null) return null;
+        var itemId = GetString(row, "itemId");
+        if (string.IsNullOrWhiteSpace(itemId))
+            itemId = ExtractBracketedItemId(name);
         return new MafiaOrganRecord
         {
             Kind = kind,
             Name = name,
-            ItemId = GetString(row, "itemId"),
+            ItemId = itemId,
             Size = size.Value,
             LevelRequired = GetInt(row, "levelRequired"),
             Quality = GetString(row, "quality"),
@@ -285,6 +288,19 @@ public sealed class MafiaDataLoader
             Unspaded = GetBool(row, "unspaded"),
             Notes = GetString(row, "notes") ?? string.Empty
         };
+    }
+
+    private static string? ExtractBracketedItemId(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        var trimmed = name.TrimStart();
+        if (trimmed.Length < 3 || trimmed[0] != '[') return null;
+        var close = trimmed.IndexOf(']');
+        if (close <= 1) return null;
+        var digits = trimmed.AsSpan(1, close - 1);
+        foreach (var ch in digits)
+            if (ch is < '0' or > '9') return null;
+        return digits.ToString();
     }
 
     private static MafiaEquipmentRecord? MapEquipment(Dictionary<string, object?> row)

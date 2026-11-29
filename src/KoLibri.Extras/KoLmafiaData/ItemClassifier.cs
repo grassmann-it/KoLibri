@@ -92,7 +92,10 @@ public sealed class ItemClassifier
         ArgumentNullException.ThrowIfNull(catalog);
         var organsById = new Dictionary<string, MafiaOrganRecord>(StringComparer.Ordinal);
         foreach (var organ in catalog.Organs)
-            if (organ.ItemId is not null) organsById.TryAdd(organ.ItemId + "|" + organ.Kind, organ);
+        {
+            var oid = !string.IsNullOrWhiteSpace(organ.ItemId) ? organ.ItemId.Trim() : ExtractBracketedItemId(organ.Name);
+            if (!string.IsNullOrWhiteSpace(oid)) organsById.TryAdd(oid + "|" + organ.Kind, organ);
+        }
         var equipById = new Dictionary<string, MafiaEquipmentRecord>(StringComparer.Ordinal);
         foreach (var equip in catalog.Equipment)
             if (equip.ItemId is not null) equipById.TryAdd(equip.ItemId, equip);
@@ -120,6 +123,19 @@ public sealed class ItemClassifier
     public static bool IsUsableByUseTags(IReadOnlyList<string> primary, IReadOnlyList<string> secondary)
         => primary.Any(t => !NonUseTags.Contains(t))
         || secondary.Any(t => t is "usable" or "multiple" or "reusable");
+
+    private static string? ExtractBracketedItemId(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        var trimmed = name.TrimStart();
+        if (trimmed.Length < 3 || trimmed[0] != '[') return null;
+        var close = trimmed.IndexOf(']');
+        if (close <= 1) return null;
+        var digits = trimmed.AsSpan(1, close - 1);
+        foreach (var ch in digits)
+            if (ch is < '0' or > '9') return null;
+        return digits.ToString();
+    }
 
     private static ItemClassification Build(
         MafiaItemRecord item,

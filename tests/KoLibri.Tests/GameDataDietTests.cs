@@ -60,6 +60,21 @@ public sealed class GameDataDietTests
         Assert.NotNull(nonConsumable);
         Assert.Equal(0, nonConsumable!.OrganSize);
         Assert.Equal(0d, nonConsumable.AdventuresPerOrgan);
+
+        // Bracketed ID entries in spleenhit.jsonl: [5140]astral energy drink and [10883]astral energy drink.
+        var astralEnergy = client.Data.Item(5140);
+        Assert.NotNull(astralEnergy);
+        Assert.Equal(ItemUse.Spleen, astralEnergy!.Use);
+        Assert.Equal(8, astralEnergy.OrganSize);
+        Assert.Equal(29, astralEnergy.AdventuresMin);
+        Assert.Equal(35, astralEnergy.AdventuresMax);
+
+        var luckyAstralEnergy = client.Data.Item(10883);
+        Assert.NotNull(luckyAstralEnergy);
+        Assert.Equal(ItemUse.Spleen, luckyAstralEnergy!.Use);
+        Assert.Equal(5, luckyAstralEnergy.OrganSize);
+        Assert.Equal(0, luckyAstralEnergy.AdventuresMin);
+        Assert.Equal(0, luckyAstralEnergy.AdventuresMax);
     }
 
     [Fact]
@@ -76,5 +91,22 @@ public sealed class GameDataDietTests
         Assert.Equal(new StatValue(210, 150), status.Muscle);
         Assert.Equal(new StatValue(185, 160), status.Mysticality);
         Assert.Equal(new StatValue(140, 140), status.Moxie);
+    }
+
+    [Fact]
+    public async Task Status_hides_organ_limit_when_current_reading_is_missing_and_preserves_untimed_effects()
+    {
+        var kol = new FakeKol()
+            .On("GET api.php?what=status",
+                """{"name":"Tester","playerid":"1001","level":12,"meat":500,"adventures":30,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"fullnessmax":15,"drunk":2,"drunkmax":14,"spleenmax":15,"pwd":"0123456789abcdef","familiar":"0","equipment":{},"effects":["Ode to Booze"],"skills":[]}""");
+        await using var client = TestClient.Create(kol);
+        await using var session = await client.OpenAsync("main");
+
+        var status = await session.Character.GetStatusAsync(refresh: true);
+
+        Assert.Equal(new OrganState(0, null), status.Fullness);
+        Assert.Equal(new OrganState(2, 14), status.Inebriety);
+        Assert.Equal(new OrganState(0, null), status.Spleen);
+        Assert.Contains(status.Effects, e => e.Name == "Ode to Booze" && e.Turns > 0);
     }
 }

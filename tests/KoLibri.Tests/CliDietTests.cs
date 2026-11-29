@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using Xunit;
 
@@ -8,7 +9,7 @@ public sealed class CliDietTests : IDisposable
 {
     private readonly string _state = Directory.CreateTempSubdirectory("kolibri-cli-diet-").FullName;
     private readonly FakeKol _kol = new();
-    private readonly MemoryAccountStore _store = MemoryAccountStore.WithMain();
+    private MemoryAccountStore _store = MemoryAccountStore.WithMain();
 
     public CliDietTests()
     {
@@ -18,6 +19,7 @@ public sealed class CliDietTests : IDisposable
             HttpHandler = _kol,
             AccountStore = _store,
             StateDirectory = _state,
+            Limiter = new LimiterOptions { ReadInterval = TimeSpan.FromMilliseconds(200), MaxPerSecond = 5 },
             DisableLimiterForTests = true
         };
         AgentGuard.TokenRootOverride = Path.Combine(_state, "token");
@@ -135,5 +137,142 @@ public sealed class CliDietTests : IDisposable
         Assert.Equal(682, drinkItems[0].GetProperty("itemId").GetInt32());
         Assert.Equal("drink", drinkItems[0].GetProperty("kind").GetString());
         Assert.DoesNotContain(_kol.Requests, r => r.Method != "GET");
+    }
+
+    [Fact]
+    public async Task Diet_preview_never_posts_login_when_cookie_is_missing_even_with_saved_password()
+    {
+        _store = new MemoryAccountStore();
+        await _store.SaveAsync(new AccountRecord(
+            new Account(new AccountId("main"), "Tester", 1001, null, Array.Empty<string>()),
+            CookieHeader: null,
+            Password: "secret-password",
+            ExpiresAt: null), CancellationToken.None);
+
+        var (code, _, error) = await RunAsync("diet", "preview", "--role", "main");
+
+        Assert.NotEqual(0, code);
+        Assert.NotEmpty(error);
+        Assert.Equal(0, _kol.Requests.Count(r => r.Method == "POST"));
+        Assert.Empty(_kol.Requests);
+    }
+
+    [Fact]
+    public async Task Diet_preview_never_posts_login_when_cookie_is_rejected_with_401()
+    {
+        _store = MemoryAccountStore.WithMain(password: "secret-password");
+        _kol.On("GET api.php?what=status", (_, _) => new HttpResponseMessage(HttpStatusCode.Unauthorized));
+
+        var (code, _, error) = await RunAsync("diet", "preview", "--role", "main", "--refresh");
+
+        Assert.NotEqual(0, code);
+        Assert.NotEmpty(error);
+        Assert.Equal(0, _kol.Requests.Count(r => r.Method == "POST"));
+    }
+
+    [Fact]
+    public async Task Diet_preview_respects_all_organs_for_multi_organ_drunki_bear_and_never_overfills_liver()
+    {
+        // #5482 red drunki-bear costs 4 fullness AND 4 inebriety.
+        // At 0/15 fullness and 13/14 inebriety (1 drunk remaining), drunki-bear must NOT be planned.
+        _kol.On("GET api.php?what=status",
+            """{"name":"Tester","playerid":"1001","level":10,"meat":5000,"adventures":42,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"full":0,"fullnessmax":15,"drunk":13,"drunkmax":14,"spleen":0,"spleenmax":15,"pwd":"0123456789abcdef","familiar":"0","equipment":{},"effects":{},"skills":[]}""");
+        _kol.On("GET api.php?what=inventory",
+            """{"5482":2,"471":2}""");
+
+        var (code, json, error) = await RunAsync("diet", "preview", "--role", "main", "--refresh");
+
+        Assert.Equal(0, code);
+        Assert.Equal(string.Empty, error);
+        var plan = json.GetProperty("suggestedPlan").EnumerateArray().ToArray();
+        Assert.DoesNotContain(plan, p => p.GetProperty("itemId").GetInt32() == 5482);
+        Assert.Contains(plan, p => p.GetProperty("itemId").GetInt32() == 471);
+
+        // Now with 0/15 fullness and 8/14 inebriety (6 drunk remaining):
+        // At most 1 drunki-bear fits (takes 4 fullness and 4 inebriety, leaving 2 inebriety),
+        // so #682 (4 inebriety) must NOT be planned afterwards.
+        _kol.On("GET api.php?what=status",
+            """{"name":"Tester","playerid":"1001","level":10,"meat":5000,"adventures":42,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"full":0,"fullnessmax":15,"drunk":8,"drunkmax":14,"spleen":0,"spleenmax":15,"pwd":"0123456789abcdef","familiar":"0","equipment":{},"effects":{},"skills":[]}""");
+        _kol.On("GET api.php?what=inventory",
+            """{"5482":3,"682":2}""");
+
+        var (code2, json2, _) = await RunAsync("diet", "preview", "--role", "main", "--refresh");
+        Assert.Equal(0, code2);
+        var plan2 = json2.GetProperty("suggestedPlan").EnumerateArray().ToArray();
+        var bearStep = Assert.Single(plan2);
+        Assert.Equal(5482, bearStep.GetProperty("itemId").GetInt32());
+        Assert.Equal(1, bearStep.GetProperty("quantity").GetInt32());
+
+        // When liver limit is unknown, drunki-bear must NOT be blindly planned even if fullness is 0/15.
+        _kol.On("GET api.php?what=status",
+            """{"name":"Tester","playerid":"1001","level":10,"meat":5000,"adventures":42,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"full":0,"fullnessmax":15,"drunk":0,"spleen":0,"spleenmax":15,"pwd":"0123456789abcdef","familiar":"0","equipment":{},"effects":{},"skills":[]}""");
+        _kol.On("GET api.php?what=inventory",
+            """{"5482":1}""");
+
+        var (code3, json3, _) = await RunAsync("diet", "preview", "--role", "main", "--refresh");
+        Assert.Equal(0, code3);
+        Assert.Empty(json3.GetProperty("suggestedPlan").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task Diet_preview_does_not_plan_food_when_current_fullness_is_missing_or_limit_unknown_or_exceeded()
+    {
+        // Missing "full" despite "fullnessmax": 15 -> remaining must be null and no food planned.
+        // Exceeded drunk (16 / 14) -> remaining 0, no drink planned.
+        // Missing spleenmax -> remaining null, no spleen planned.
+        _kol.On("GET api.php?what=status",
+            """{"name":"Tester","playerid":"1001","level":15,"meat":5000,"adventures":42,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"fullnessmax":15,"drunk":16,"drunkmax":14,"spleen":0,"pwd":"0123456789abcdef","familiar":"0","equipment":{},"effects":{},"skills":[]}""");
+        _kol.On("GET api.php?what=inventory",
+            """{"10862":3,"682":2,"1154":2}""");
+
+        var (code, json, error) = await RunAsync("diet", "preview", "--role", "main", "--refresh");
+
+        Assert.Equal(0, code);
+        Assert.Equal(string.Empty, error);
+        var organs = json.GetProperty("organs");
+        Assert.Equal(JsonValueKind.Null, organs.GetProperty("fullness").GetProperty("limit").ValueKind);
+        Assert.Equal(JsonValueKind.Null, organs.GetProperty("fullness").GetProperty("remaining").ValueKind);
+        Assert.Equal(0, organs.GetProperty("inebriety").GetProperty("remaining").GetInt32());
+        Assert.Equal(JsonValueKind.Null, organs.GetProperty("spleen").GetProperty("remaining").ValueKind);
+        Assert.Empty(json.GetProperty("suggestedPlan").EnumerateArray());
+    }
+
+    [Theory]
+    [InlineData("--kind", "help")]
+    [InlineData("--top", "help")]
+    public async Task Diet_preview_rejects_help_as_option_value_with_exit_2(string option, string value)
+    {
+        var (code, _, error) = await RunAsync("diet", "preview", option, value);
+
+        Assert.Equal(2, code);
+        Assert.NotEmpty(error);
+        Assert.Empty(_kol.Requests);
+    }
+
+    [Fact]
+    public async Task Diet_preview_does_not_suppress_warnings_for_expired_zero_turn_effects_but_recognizes_untimed_effects()
+    {
+        _kol.On("GET api.php?what=status",
+            """{"name":"Tester","playerid":"1001","level":15,"meat":5000,"adventures":42,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"full":0,"fullnessmax":15,"drunk":0,"drunkmax":14,"spleen":0,"spleenmax":15,"pwd":"0123456789abcdef","familiar":"0","equipment":{},"effects":{"1":["Ode to Booze","0"],"2":["Got Milk","0"]},"skills":[]}""");
+        _kol.On("GET api.php?what=inventory",
+            """{"10862":1,"682":1}""");
+
+        var (codeExpired, jsonExpired, _) = await RunAsync("diet", "preview", "--role", "main", "--refresh");
+        Assert.Equal(0, codeExpired);
+        Assert.False(jsonExpired.GetProperty("activeEffects").GetProperty("odeToBooze").GetBoolean());
+        Assert.False(jsonExpired.GetProperty("activeEffects").GetProperty("gotMilk").GetBoolean());
+        var expiredWarnings = jsonExpired.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()!).ToArray();
+        Assert.Contains(expiredWarnings, w => w.Contains("Ode to Booze", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(expiredWarnings, w => w.Contains("Got Milk", StringComparison.OrdinalIgnoreCase));
+
+        // Untimed active effects array is preserved and suppresses warnings.
+        _kol.On("GET api.php?what=status",
+            """{"name":"Tester","playerid":"1001","level":15,"meat":5000,"adventures":42,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"full":0,"fullnessmax":15,"drunk":0,"drunkmax":14,"spleen":0,"spleenmax":15,"pwd":"0123456789abcdef","familiar":"0","equipment":{},"effects":["Ode to Booze","Got Milk"],"skills":[]}""");
+
+        var (codeUntimed, jsonUntimed, _) = await RunAsync("diet", "preview", "--role", "main", "--refresh");
+        Assert.Equal(0, codeUntimed);
+        Assert.True(jsonUntimed.GetProperty("activeEffects").GetProperty("odeToBooze").GetBoolean());
+        Assert.True(jsonUntimed.GetProperty("activeEffects").GetProperty("gotMilk").GetBoolean());
+        Assert.Empty(jsonUntimed.GetProperty("warnings").EnumerateArray());
     }
 }
