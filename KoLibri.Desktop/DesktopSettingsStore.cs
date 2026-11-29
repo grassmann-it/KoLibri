@@ -100,10 +100,33 @@ public sealed class DesktopSettings
     /// <summary>Opt-in: the daily run plays the fancy chess set (a lost game costs 10 adventures).</summary>
     public bool DailyPlayChess { get; set; }
 
-    /// <summary>Starred locations of the Adventure tab's location picker (KoLmafia location ids, e.g. "adventure=439:The Skeleton Store").</summary>
+    /// <summary>Legacy starred locations (migrated into <see cref="FavoriteLocationsByAccount"/> when per-account lists are absent).</summary>
     public List<string> FavoriteLocations { get; set; } = new();
-    /// <summary>Last used locations of the location picker, newest first (at most <see cref="LocationPickerViewModel.RecentLimit"/>).</summary>
+    /// <summary>Legacy recently used locations (migrated into <see cref="RecentLocationsByAccount"/> when per-account lists are absent).</summary>
     public List<string> RecentLocations { get; set; } = new();
+    /// <summary>Per-account starred locations of the Adventure tab's location picker, keyed by <see cref="AccountRole"/> name.</summary>
+    public Dictionary<string, List<string>> FavoriteLocationsByAccount { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Per-account recently used locations, newest first (at most <see cref="LocationPickerViewModel.RecentLimit"/>).</summary>
+    public Dictionary<string, List<string>> RecentLocationsByAccount { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlyList<string> GetFavoriteLocations(AccountRole role)
+        => FavoriteLocationsByAccount.TryGetValue(role.ToString(), out var list) ? list : Array.Empty<string>();
+
+    public void SetFavoriteLocations(AccountRole role, IEnumerable<string> ids)
+        => FavoriteLocationsByAccount[role.ToString()] = NormalizeLocationIds(ids, LocationPickerViewModel.FavoriteLimit);
+
+    public IReadOnlyList<string> GetRecentLocations(AccountRole role)
+        => RecentLocationsByAccount.TryGetValue(role.ToString(), out var list) ? list : Array.Empty<string>();
+
+    public void SetRecentLocations(AccountRole role, IEnumerable<string> ids)
+        => RecentLocationsByAccount[role.ToString()] = NormalizeLocationIds(ids, LocationPickerViewModel.RecentLimit);
+
+    internal static List<string> NormalizeLocationIds(IEnumerable<string>? ids, int limit)
+        => (ids ?? Array.Empty<string>())
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(limit)
+            .ToList();
 
     public static string SkipKey(string role, string step) => $"{role}|{step}";
 
@@ -293,6 +316,19 @@ public sealed class DesktopSettingsStore
             }
             settings.FavoriteLocations = Strings(root, "favoriteLocations", LocationPickerViewModel.FavoriteLimit);
             settings.RecentLocations = Strings(root, "recentLocations", LocationPickerViewModel.RecentLimit);
+            var migrationRole = Enum.TryParse<AccountRole>(settings.DefaultAccount, ignoreCase: true, out var defaultRole)
+                && Enum.IsDefined(typeof(AccountRole), defaultRole)
+                ? defaultRole.ToString()
+                : AccountRole.Main.ToString();
+            if (root["favoriteLocationsByAccount"] is JsonObject favByAccount)
+                settings.FavoriteLocationsByAccount = StringsByAccount(favByAccount, LocationPickerViewModel.FavoriteLimit);
+            else if (settings.FavoriteLocations.Count > 0)
+                settings.FavoriteLocationsByAccount[migrationRole] = new List<string>(settings.FavoriteLocations);
+
+            if (root["recentLocationsByAccount"] is JsonObject recentByAccount)
+                settings.RecentLocationsByAccount = StringsByAccount(recentByAccount, LocationPickerViewModel.RecentLimit);
+            else if (settings.RecentLocations.Count > 0)
+                settings.RecentLocationsByAccount[migrationRole] = new List<string>(settings.RecentLocations);
         }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException)
         {
@@ -305,6 +341,8 @@ public sealed class DesktopSettingsStore
     {
         var numbers = new Dictionary<string, double>();
         foreach (var d in DesktopSettings.Definitions) numbers[d.Key] = settings.Get(d.Key);
+        var favoriteLocationsByAccount = NormalizeAccountMap(settings.FavoriteLocationsByAccount, LocationPickerViewModel.FavoriteLimit);
+        var recentLocationsByAccount = NormalizeAccountMap(settings.RecentLocationsByAccount, LocationPickerViewModel.RecentLimit);
         var json = JsonSerializer.Serialize(new
         {
             version = DesktopSettings.CurrentVersion,
@@ -323,8 +361,10 @@ public sealed class DesktopSettingsStore
             dailyCargoMode = settings.DailyCargoMode,
             numbers,
             combat = settings.Combat,
-            favoriteLocations = settings.FavoriteLocations,
-            recentLocations = settings.RecentLocations,
+            favoriteLocations = DesktopSettings.NormalizeLocationIds(settings.FavoriteLocations, LocationPickerViewModel.FavoriteLimit),
+            recentLocations = DesktopSettings.NormalizeLocationIds(settings.RecentLocations, LocationPickerViewModel.RecentLimit),
+            favoriteLocationsByAccount,
+            recentLocationsByAccount,
         }, Write);
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(Path))!);
         var tmp = Path + ".tmp";
@@ -348,10 +388,34 @@ public sealed class DesktopSettingsStore
     }
 
     private static List<string> Strings(JsonObject o, string key, int limit)
-        => o[key] is JsonArray array
-            ? array.OfType<JsonValue>().Select(v => v.TryGetValue<string>(out var s) ? s : null)
-                .Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s!).Distinct(StringComparer.OrdinalIgnoreCase).Take(limit).ToList()
-            : new List<string>();
+        => o[key] is JsonArray array ? CleanStrings(array, limit) : new List<string>();
+
+    private static List<string> CleanStrings(JsonArray array, int limit)
+        => array.OfType<JsonValue>().Select(v => v.TryGetValue<string>(out var s) ? s : null)
+            .Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s!).Distinct(StringComparer.OrdinalIgnoreCase).Take(limit).ToList();
+
+    private static Dictionary<string, List<string>> StringsByAccount(JsonObject map, int limit)
+    {
+        var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, node) in map)
+        {
+            if (string.IsNullOrWhiteSpace(key) || node is not JsonArray array) continue;
+            result[key] = CleanStrings(array, limit);
+        }
+        return result;
+    }
+
+    private static Dictionary<string, List<string>> NormalizeAccountMap(Dictionary<string, List<string>>? source, int limit)
+    {
+        var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (source is null) return result;
+        foreach (var (key, list) in source)
+        {
+            if (string.IsNullOrWhiteSpace(key)) continue;
+            result[key] = DesktopSettings.NormalizeLocationIds(list, limit);
+        }
+        return result;
+    }
 
     private static string? Str(JsonObject o, string k) => o[k] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s : null;
     private static bool Bool(JsonObject o, string k, bool d) => o[k] is JsonValue v && v.TryGetValue<bool>(out var b) ? b : d;

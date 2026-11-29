@@ -66,10 +66,12 @@ public sealed class EncounterBrowserPane : IDisposable
 
     public EncounterBrowserViewModel? Browser { get; private set; }
     public EncounterBrowserSessionViewModel? Session { get; private set; }
+    public KoLmafiaCatalog? Catalog { get; private set; }
 
     public void Initialise(string catalogDirectory, string? tokenDirectory = null)
     {
         var catalog = new MafiaDataLoader().Load(catalogDirectory);
+        Catalog = catalog;
         Browser = new EncounterBrowserViewModel(catalog);
         _tokenStore = new ApprovalTokenStore(tokenDirectory ?? catalogDirectory, "manual-approval-token.json");
     }

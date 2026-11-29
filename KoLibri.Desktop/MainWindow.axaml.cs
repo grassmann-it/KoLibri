@@ -656,9 +656,11 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
 
         // The charpane reads the same cached status through the provider: one fetch, not two.
         var status = await _live.LoadStatusAsync(role, forceRefresh, cancellationToken);
-        var inventory = await _live.LoadInventoryAsync(role, forceRefresh, null, cancellationToken);
+        var inventory = await _live.LoadInventoryAsync(role, forceRefresh, _catalog, cancellationToken);
         if (status is null) return;
         if (role != _selectedRole) return;
+        ApplyCharacterMainStat(role, status);
+        if (inventory.HasSession && !inventory.IsStale) SyncLocationPickerInventory(role, inventory.Items);
         if (_encounterBrowser?.ObserveAscension(role, session.Account.Id.Value, status.Ascensions) == true)
         {
             _locationPicker?.ClearAccess();
@@ -901,7 +903,13 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         if (_skillsEffectsModel is not null) _skillsEffectsModel.Role = _selectedRole.ToString();
         InvalidateAdventureLogin();
         _encounterBrowser?.SelectAccount(_selectedRole);
+        _locationPicker?.SetAccountLists(
+            _settings.GetFavoriteLocations(_selectedRole),
+            _settings.GetRecentLocations(_selectedRole));
         _locationPicker?.ClearAccess();
+        _locationPicker?.SetOwnedInventoryItems(null);
+        _mainStatObservedAt = null;
+        _locationPicker?.SetCharacterMainStat(null);
         _chatCursor = 0;
         _chatMessages.Clear();
         if (this.FindControl<ComboBox>("KoLChatContacts") is { } chatContacts) chatContacts.ItemsSource = null;
@@ -1014,6 +1022,12 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
                 _inventoryCategoryStrip.Children.Add(button);
             }
         }
+        var boundInventory = _inventory;
+        boundInventory.SnapshotApplied += (_, _) =>
+        {
+            if (!ReferenceEquals(boundInventory, _inventory) || boundInventory.Role != _selectedRole || boundInventory.IsStale) return;
+            SyncLocationPickerInventory(boundInventory.Role, boundInventory.AllItems);
+        };
         _inventory.PropertyChanged += (_, args) =>
         {
             switch (args.PropertyName)

@@ -1,7 +1,7 @@
 namespace KoLibri.Desktop.ContextMenus;
 
 public sealed record LocationMenuTarget(string LocationId, string Name, string? Zone = null, int RunTurns = AdventureJob.DefaultTurns,
-    string? StopItemId = null);
+    string? StopItemId = null, bool IsBatchRun = false);
 
 /// <summary>
 /// Adventure location rows: adventure here (once or N turns), copy name/id and the wiki page.
@@ -17,7 +17,7 @@ public sealed class LocationContextMenu(IShellHost host, Action<LocationMenuTarg
         ContextMenuItem.Action(
             (canRunBatch ? $"Run {location.RunTurns} turns" : "Run turns")
             + (location.StopItemId is null ? "" : $" (until item {location.StopItemId})"),
-            () => Run(location, location.RunTurns)).When(canRunBatch, "Check the turn budget and optional stop item."),
+            () => Run(location with { IsBatchRun = true }, location.RunTurns)).When(canRunBatch, "Check the turn budget and optional stop item."),
         .. (toggleFavorite is null ? Array.Empty<ContextMenuItem>() :
             [ContextMenuItem.Action(isFavorite ? "Remove from favorites" : "Add to favorites", toggleFavorite)]),
         ContextMenuItem.Separator,

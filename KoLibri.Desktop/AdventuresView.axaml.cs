@@ -11,6 +11,8 @@ public partial class AdventuresView : UserControl
 {
     private IShellHost? _host;
     private IAdventuresViewHandlers? _handlers;
+    private bool _stopItemCatalogWired;
+    private KoLmafiaCatalog? _stopItemCatalog;
 
     public AdventuresView() => InitializeComponent();
 
@@ -156,6 +158,142 @@ public partial class AdventuresView : UserControl
                 case Key.Escape when !string.IsNullOrEmpty(search.Text): search.Text = string.Empty; e.Handled = true; break;
             }
         }
+    }
+
+    /// <summary>
+    /// Attaches catalog-backed autocomplete suggestions ("Name (#ID)") to <c>EncounterBatchItem</c>.
+    /// Keeps <c>EncounterBatchItem</c> as a plain <see cref="TextBox"/> and manages the compact
+    /// <c>EncounterBatchItemSuggestions</c> list below it.
+    /// </summary>
+    public void AttachStopItemCatalog(KoLmafiaCatalog? catalog)
+    {
+        _stopItemCatalog = catalog;
+        if (_stopItemCatalogWired) return;
+        var box = this.FindControl<TextBox>("EncounterBatchItem");
+        var list = this.FindControl<ListBox>("EncounterBatchItemSuggestions");
+        if (box is null || list is null) return;
+        _stopItemCatalogWired = true;
+        var applyingSuggestion = false;
+        IReadOnlyList<string> currentSuggestions = Array.Empty<string>();
+
+        void HideSuggestions()
+        {
+            currentSuggestions = Array.Empty<string>();
+            list.ItemsSource = null;
+            list.SelectedIndex = -1;
+            list.IsVisible = false;
+        }
+
+        void ApplySuggestion(string suggestion)
+        {
+            applyingSuggestion = true;
+            try
+            {
+                box.Text = suggestion;
+                box.CaretIndex = suggestion.Length;
+            }
+            finally
+            {
+                applyingSuggestion = false;
+            }
+            HideSuggestions();
+            box.Focus();
+        }
+
+        box.TextChanged += (_, _) =>
+        {
+            if (applyingSuggestion) return;
+            var suggestions = AdventureJob.SuggestItems(box.Text, _stopItemCatalog);
+            if (suggestions.Count == 0)
+            {
+                HideSuggestions();
+                return;
+            }
+            currentSuggestions = suggestions;
+            list.ItemsSource = suggestions;
+            list.SelectedIndex = -1;
+            list.IsVisible = true;
+        };
+
+        box.AddHandler(KeyDownEvent, (_, e) =>
+        {
+            if (!list.IsVisible || currentSuggestions.Count == 0) return;
+            switch (e.Key)
+            {
+                case Key.Down:
+                    list.SelectedIndex = list.SelectedIndex < 0
+                        ? 0
+                        : Math.Min(list.SelectedIndex + 1, currentSuggestions.Count - 1);
+                    if (list.SelectedItem is not null) list.ScrollIntoView(list.SelectedItem);
+                    e.Handled = true;
+                    break;
+                case Key.Up:
+                    list.SelectedIndex = list.SelectedIndex <= 0 ? 0 : list.SelectedIndex - 1;
+                    if (list.SelectedItem is not null) list.ScrollIntoView(list.SelectedItem);
+                    e.Handled = true;
+                    break;
+                case Key.Enter:
+                    // Only an explicitly marked row is taken; with no marked row Enter keeps its normal meaning.
+                    if (list.SelectedIndex >= 0 && list.SelectedItem is string chosen)
+                    {
+                        ApplySuggestion(chosen);
+                        e.Handled = true;
+                    }
+                    break;
+                case Key.Escape:
+                    HideSuggestions();
+                    e.Handled = true;
+                    break;
+            }
+        }, RoutingStrategies.Tunnel);
+
+        // A press inside the list may move focus away from the field before the tap arrives; never hide then.
+        var pointerInList = false;
+        list.AddHandler(InputElement.PointerPressedEvent, (_, _) => pointerInList = true,
+            RoutingStrategies.Tunnel, handledEventsToo: true);
+        list.AddHandler(InputElement.PointerReleasedEvent,
+            (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(() => pointerInList = false,
+                Avalonia.Threading.DispatcherPriority.Background),
+            RoutingStrategies.Bubble, handledEventsToo: true);
+
+        bool IsInsideSuggestions(object? focused)
+            => focused is Control c && (ReferenceEquals(c, list) || ReferenceEquals(c, box)
+                                        || c.FindAncestorOfType<ListBox>(includeSelf: true) == list);
+
+        // Focus left the field or the suggestions list: close unless focus stays inside the pair.
+        void ScheduleHideIfFocusLeft() => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            if (!list.IsVisible || pointerInList) return;
+            if (IsInsideSuggestions(TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement())) return;
+            HideSuggestions();
+        }, Avalonia.Threading.DispatcherPriority.Input);
+
+        box.LostFocus += (_, _) => ScheduleHideIfFocusLeft();
+        list.LostFocus += (_, _) => ScheduleHideIfFocusLeft();
+
+        list.AddHandler(Gestures.TappedEvent, (_, e) =>
+        {
+            if ((e.Source as Control)?.FindAncestorOfType<ListBoxItem>(includeSelf: true)?.DataContext is string chosen)
+            {
+                ApplySuggestion(chosen);
+                e.Handled = true;
+            }
+        }, RoutingStrategies.Bubble, handledEventsToo: true);
+
+        list.AddHandler(KeyDownEvent, (_, e) =>
+        {
+            if (e.Key == Key.Enter && list.SelectedItem is string chosen)
+            {
+                ApplySuggestion(chosen);
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Escape)
+            {
+                HideSuggestions();
+                box.Focus();
+                e.Handled = true;
+            }
+        }, RoutingStrategies.Tunnel);
     }
 
     private void InitializeComponent() => Avalonia.Markup.Xaml.AvaloniaXamlLoader.Load(this);

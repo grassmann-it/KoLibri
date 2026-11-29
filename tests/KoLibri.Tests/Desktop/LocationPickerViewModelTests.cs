@@ -116,13 +116,13 @@ public sealed class LocationPickerViewModelTests
     }
 
     [Fact]
-    public void RecentKeepsTheLastFiveNewestFirstWithoutDuplicates()
+    public void RecentKeepsTheLastTenNewestFirstWithoutDuplicates()
     {
-        var rows = Enumerable.Range(1, 8).Select(i => Row($"adventure={i}:Zone {i}", $"Zone {i}", "Test", i)).ToArray();
+        var rows = Enumerable.Range(1, 13).Select(i => Row($"adventure={i}:Zone {i}", $"Zone {i}", "Test", i)).ToArray();
         var p = new LocationPickerViewModel(rows);
         foreach (var r in rows) p.MarkUsed(r.LocationId);
-        p.MarkUsed(rows[5].LocationId);
-        Assert.Equal(new[] { 6, 8, 7, 5, 4 }.Select(i => $"adventure={i}:Zone {i}"), p.Recent);
+        p.MarkUsed(rows[10].LocationId);
+        Assert.Equal(new[] { 11, 13, 12, 10, 9, 8, 7, 6, 5, 4 }.Select(i => $"adventure={i}:Zone {i}"), p.Recent);
         Assert.Equal(LocationPickerViewModel.RecentLimit, p.Recent.Count);
     }
 
@@ -229,7 +229,7 @@ public sealed class LocationPickerViewModelTests
             Assert.Equal(new[] { Skeleton.LocationId }, back.FavoriteLocations);
             Assert.Equal(new[] { Nook.LocationId, Skeleton.LocationId }, back.RecentLocations);
 
-            File.WriteAllText(store.Path, "{\"favoriteLocations\":[\"a\",\"a\",3,\"\"],\"recentLocations\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\"]}");
+            File.WriteAllText(store.Path, "{\"favoriteLocations\":[\"a\",\"a\",3,\"\"],\"recentLocations\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"10\",\"11\",\"12\"]}");
             back = store.Load();
             Assert.Equal(new[] { "a" }, back.FavoriteLocations);
             Assert.Equal(LocationPickerViewModel.RecentLimit, back.RecentLocations.Count);
@@ -250,7 +250,7 @@ public sealed class LocationPickerViewModelTests
     }
 
     [Fact]
-    public void DefaultHidesArchiveAndSpecialRoutesAndGroupsItemGatedLocationsUnderRoots()
+    public void DefaultHidesArchiveAndSpecialRoutesAndGroupsItemGatedLocationsUnderRequiresAccess()
     {
         var all = AdventureKit.Browser().Locations;
         var archived = all.First(r => r.IsArchived);
@@ -259,14 +259,15 @@ public sealed class LocationPickerViewModelTests
         var headers = p.Entries.ToArray();
         Assert.DoesNotContain(headers, e => e.Section == LocationPickerViewModel.ArchiveSection);
         Assert.Equal(new[] { "Seaside Town", "Nearby Plains" }, headers.Take(2).Select(e => e.Section));
+        Assert.Equal(LocationPickerViewModel.RequiresAccessSection, headers[^1].Section);
         Assert.DoesNotContain(headers, e => e.Section == "Speakeasy");
         foreach (var header in headers) Assert.True(p.ToggleZone(header.Section));
 
         Assert.All(Locations(p), r => { Assert.False(r.IsArchived); Assert.True(r.Snarfblat > 0); });
         Assert.Equal(all.Count(r => !r.IsArchived && r.Snarfblat > 0), Locations(p).Count());
         var bar = Assert.Single(p.Entries, e => e.Location?.Zone == "Speakeasy");
-        Assert.Equal("Seaside Town", bar.Section);
-        Assert.Contains("Speakeasy · Requires deed to Oliver's Place", bar.Detail);
+        Assert.Equal(LocationPickerViewModel.RequiresAccessSection, bar.Section);
+        Assert.Contains("Speakeasy · Access: deed to Oliver's Place", bar.Detail); // inventory not loaded yet
         var desert = Assert.Single(Locations(p), r => r.Snarfblat == 373);
         Assert.Equal("Grimstone", desert.ParentZoneId);
         Assert.Equal("grimstone mask", desert.AccessItem);

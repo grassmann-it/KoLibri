@@ -140,6 +140,8 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
             Settings.DailyPlayChess = fresh.DailyPlayChess;
             Settings.FavoriteLocations = fresh.FavoriteLocations;
             Settings.RecentLocations = fresh.RecentLocations;
+            Settings.FavoriteLocationsByAccount = fresh.FavoriteLocationsByAccount;
+            Settings.RecentLocationsByAccount = fresh.RecentLocationsByAccount;
             Settings.Combat = ReadCombatSettings?.Invoke(fresh.Combat) ?? fresh.Combat;
             _store.Save(Settings);
             Status = "Saved. Request intervals apply after a restart.";

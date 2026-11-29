@@ -73,7 +73,7 @@ async Task RunAsync()
 
             SeedFixtures(window);
             if (set("settings-signin")) Shot(window, P("settings-signin"));
-            var pickerScenarios = new[] { "picker-empty", "picker-skel", "picker-christmas", "picker-show-all", "picker-access", "picker-favorites" };
+            var pickerScenarios = new[] { "picker-empty", "picker-skel", "picker-christmas", "picker-show-all", "picker-access", "picker-favorites", "picker-stage-b" };
             if (set("adventures") || set("adventures-choice") || pickerScenarios.Any(set))
                 await Section(window, "NavAdventure");
             Shot(window, P("adventures"));
@@ -84,6 +84,10 @@ async Task RunAsync()
                 var search = window.FindControl<TextBox>("EncounterFilterBox")!;
                 var showAll = window.FindControl<CheckBox>("LocationPickerShowAll")!;
                 var list = window.FindControl<ListBox>("EncounterLocationsGrid")!;
+                var stopItemBox = window.FindControl<TextBox>("EncounterBatchItem")!;
+                var stopSuggestions = window.FindControl<ListBox>("EncounterBatchItemSuggestions")!;
+                var startOnce = window.FindControl<Button>("EncounterStartButton")!;
+                var startBatch = window.FindControl<Button>("EncounterBatchStart")!;
                 Shot(window, P("picker-empty"));
                 search.Text = "skel"; await Pump(400); Shot(window, P("picker-skel"));
                 search.Text = "Christmas";
@@ -98,6 +102,8 @@ async Task RunAsync()
                 picker.Move(-1);
                 await Pump(400); Shot(window, P("picker-show-all"));
                 showAll.IsChecked = false;
+                picker.SetOwnedInventoryItems(["deed to Oliver's Place"]);
+                picker.SetCharacterMainStat(120);
                 search.Text = "speakeasy"; await Pump(400); Shot(window, P("picker-access"));
                 search.Text = "";
                 foreach (var id in new[] { "adventure=439:The Skeleton Store", "adventure=264:The Defiled Nook" })
@@ -109,6 +115,27 @@ async Task RunAsync()
                 await Pump(400);
                 list.ScrollIntoView(0);
                 await Pump(400); Shot(window, P("picker-favorites"));
+
+                // Stage B + #9/#2 visual check: Requires access item (owned sorted first), stat warning, stop-item suggestions, special-route tooltip.
+                picker.Select("clan_gym=MUSCLE:Pump Up Muscle");
+                await Pump(200);
+                if (ToolTip.GetTip(startOnce)?.ToString() != "This location cannot be started directly (special route)."
+                    || ToolTip.GetTip(startBatch)?.ToString() != "This location cannot be started directly (special route).")
+                    throw new InvalidOperationException("Special route must set the special-route tooltip on both start buttons.");
+                showAll.IsChecked = false;
+                picker.ToggleFavorite("adventure=166:A Maze of Sewer Tunnels");
+                picker.ToggleZone(LocationPickerViewModel.RequiresAccessSection, expand: true);
+                search.Text = "";
+                stopItemBox.Text = "hot wing";
+                await Pump(400);
+                if (!stopSuggestions.IsVisible || stopSuggestions.ItemCount == 0)
+                    throw new InvalidOperationException("Stop-item suggestions did not appear for 'hot wing'.");
+                var reqHeader = picker.Entries.First(e => e.IsHeader && e.Section == LocationPickerViewModel.RequiresAccessSection);
+                list.ScrollIntoView(reqHeader);
+                await Pump(400);
+                Shot(window, P("picker-stage-b"));
+                stopItemBox.Text = "";
+                await Pump(100);
             }
             if (w == 1280 && !dark && set("adventures-choice"))
             {

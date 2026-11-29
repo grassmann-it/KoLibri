@@ -25,6 +25,7 @@ public sealed partial class MainWindow
         _skillsEffectsModel?.ApplyStatus(status);
         if (_inventory is not null)
             _inventory.ActiveEffects = status?.Effects.Where(e => e.Turns > 0).Select(e => e.Name).ToArray();
+        ApplyCharacterMainStat(_selectedRole, status);
     }
 
     /// <summary>Reloads the pane for the selected account; never throws.</summary>
@@ -106,6 +107,7 @@ public sealed partial class MainWindow
         _skillsEffectsModel?.ApplyStatus(null);
         if (_inventory is not null)
             _inventory.ActiveEffects = null;
+        ApplyCharacterMainStat(_selectedRole, null);
         UpdateEncounterActions();
     }
 
@@ -143,6 +145,7 @@ public sealed partial class MainWindow
         _skillsEffectsModel?.ApplyStatus(null);
         if (_inventory is not null)
             _inventory.ActiveEffects = null;
+        ApplyCharacterMainStat(_selectedRole, null);
         UpdateEncounterActions();
     }
 
