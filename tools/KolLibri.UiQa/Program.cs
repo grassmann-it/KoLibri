@@ -140,7 +140,7 @@ async Task RunAsync()
                 Click(window, "InvViewItems");
             }
             else SeedCharpane(window);
-            if (set("mall-empty") || set("mall-results") || set("mall-clover") || set("mall-queued-buys"))
+            if (set("mall-empty") || set("mall-results") || set("mall-clover") || set("mall-queued-buys") || set("mall-own-shop"))
             {
                 await Section(window, "NavMall"); Shot(window, P("mall-empty"));
                 if (set("mall-results")) { await SeedMallResults(window); await Pump(500); Shot(window, P("mall-results")); }
@@ -151,6 +151,24 @@ async Task RunAsync()
                     var mall = window.FindControl<MallSearchView>("MallSearch")!;
                     CheckTextFits(mall.FindControl<TextBlock>("UnclearPurchasesText")!, mustWrap: w == 820);
                     Shot(window, P("mall-queued-buys"));
+                }
+                if (set("mall-own-shop"))
+                {
+                    await SeedOwnShop(window);
+                    await Pump(500);
+                    var mall = window.FindControl<MallSearchView>("MallSearch")!;
+                    var filterBox = mall.FindControl<TextBox>("OwnShopFilterBox")!;
+                    var saveBtn = mall.FindControl<Button>("OwnShopSaveButton")!;
+                    var checkBtn = mall.FindControl<Button>("OwnShopCheckPricesButton")!;
+                    var applyBtn = mall.FindControl<Button>("OwnShopApplySuggestionsButton")!;
+                    var addBtn = mall.FindControl<Button>("OwnShopAddInventoryButton")!;
+                    var rowsList = mall.FindControl<ListBox>("OwnShopRows")!;
+                    if (!filterBox.IsEffectivelyVisible || !saveBtn.IsEffectivelyVisible || !checkBtn.IsEffectivelyVisible
+                        || !applyBtn.IsEffectivelyVisible || !addBtn.IsEffectivelyVisible || rowsList.Items.Count != 3)
+                        throw new InvalidOperationException("Own shop store manager controls or seeded rows are not visible.");
+                    CheckTextFits(mall.FindControl<TextBlock>("OwnShopSummary")!, mustWrap: false);
+                    CheckTextFits(mall.FindControl<TextBlock>("OwnShopFilterSummary")!, mustWrap: false);
+                    Shot(window, P("mall-own-shop"));
                 }
             }
             if (set("daily") || set("daily-stale") || set("daily-invalid-cargo"))
@@ -503,6 +521,61 @@ async Task SeedMallResults(MainWindow w)
     search.Attach(model, Priv<LiveMallViewModel>(w, "_mall"));
     model.SearchText = "Hot wing";
     await model.SearchAsync();
+}
+
+async Task SeedOwnShop(MainWindow w)
+{
+    var search = w.FindControl<MallSearchView>("MallSearch")!;
+    var own = Priv<LiveMallViewModel>(w, "_mall");
+    var clover = new MallStoreRow
+    {
+        ItemId = "10881",
+        ItemName = "11-leaf clover",
+        Price = 28_500,
+        Quantity = 12,
+        PurchaseLimit = null,
+        PriceText = "28,500 Meat",
+        QuantityText = "12 pcs",
+        LimitText = "—"
+    };
+    clover.ApplySuggestion(new RepriceSuggestion(
+        10881, "11-leaf clover", 28_500, 12, 26_000, 56226, 8, 1, 26_500, 25_870, RepriceDirection.Down,
+        "über dem Konkurrenz-Floor 26000: auf 25870 senken"));
+
+    var limited = new MallStoreRow
+    {
+        ItemId = "989",
+        ItemName = "tiny plastic bitchin' meatcar",
+        Price = 17_999,
+        Quantity = 73,
+        PurchaseLimit = 1,
+        PriceText = "17,999 Meat",
+        QuantityText = "73 pcs",
+        LimitText = "1 / day"
+    };
+    limited.DraftPriceText = "17500";
+
+    var hoarding = new MallStoreRow
+    {
+        ItemId = "194",
+        ItemName = "Mr. Accessory",
+        Price = 999_999_999,
+        Quantity = 2,
+        PurchaseLimit = null,
+        PriceText = "999,999,999 Meat",
+        QuantityText = "2 pcs",
+        LimitText = "—"
+    };
+    hoarding.ApplySuggestion(new RepriceSuggestion(
+        194, "Mr. Accessory", 999_999_999, 2, 75_000_000, 56226, 4, 1, 76_000_000, null, RepriceDirection.Keep,
+        "Hoarding-Schutz (>= 100,000,000 Meat): Preis 999,999,999 wird nicht automatisch gesenkt"));
+
+    own.SeedRowsForQa([clover, limited, hoarding]);
+    var expander = search.FindControl<Expander>("OwnShopExpander")!;
+    expander.IsExpanded = true;
+    await Pump(300);
+    if (expander.FindAncestorOfType<ScrollViewer>() is { } scroll && expander.TranslatePoint(new Point(0, 0), (Visual)scroll.Content!) is { } at)
+        scroll.Offset = new Vector(0, Math.Max(0, at.Y - 8));
 }
 
 /// <summary>Several buys in different states: refused, settled, unclear, sending and two still queued.</summary>

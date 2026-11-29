@@ -95,4 +95,27 @@ public sealed class ShopRepricerTests
         var s = ShopRepricer.Suggest(Mine(3000), Offers(L(Other, 500, qty: 0), L(Other2, 2000)), Own, null);
         Assert.Equal(2000, s.CompetitorFloor);
     }
+
+    [Theory]
+    [InlineData(100_000_000L)]
+    [InlineData(999_999_999L)]
+    public void Hoarding_items_at_or_above_threshold_are_never_lowered(long hoardingPrice)
+    {
+        var s = ShopRepricer.Suggest(Mine(hoardingPrice), Offers(L(Other, 2_000), L(Other2, 5_000)), Own, Hist(2_100, 2_200, 2_300, 2_200, 2_200));
+        Assert.True(s.IsHoardingProtected);
+        Assert.Equal(RepriceDirection.Keep, s.Direction);
+        Assert.Null(s.SuggestedPrice);
+        Assert.Equal(2_000, s.CompetitorFloor);
+        Assert.Equal(2_200, s.PricegunMedian);
+        Assert.Contains("Hoarding-Schutz", s.Advice, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Item_just_below_hoarding_threshold_is_repriced_normally()
+    {
+        var s = ShopRepricer.Suggest(Mine(99_999_999L), Offers(L(Other, 20_000)), Own, null);
+        Assert.False(s.IsHoardingProtected);
+        Assert.Equal(RepriceDirection.Down, s.Direction);
+        Assert.Equal(19_900, s.SuggestedPrice);
+    }
 }

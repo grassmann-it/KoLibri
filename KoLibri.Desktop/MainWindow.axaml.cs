@@ -942,7 +942,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _inventory.SearchText = _inventorySearchBox?.Text ?? string.Empty;
         _arbitrage = new LiveArbitrageViewModel(_selectedRole, _live, catalog: _catalog);
         _arbitrage.LoadRules();
-        _mall = new LiveMallViewModel(_selectedRole, _live);
+        _mall = new LiveMallViewModel(_selectedRole, _live, _log, _catalog);
         _mallSearchModel?.DetachQueue();
         _mallSearchModel = new MallSearchViewModel(
             new LiveMallSearchBackend(_live, _selectedRole), LookupCatalogItems);

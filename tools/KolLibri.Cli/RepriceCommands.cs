@@ -88,6 +88,7 @@ internal static partial class KolibriCli
                 ["delta"] = s.SuggestedPrice is { } p ? p - s.CurrentPrice : (long?)null,
                 ["direction"] = s.Direction.ToString(),
                 ["advice"] = s.Advice,
+                ["isHoardingProtected"] = s.IsHoardingProtected,
             };
             if (compareMode) // 0.4 field names for scripts
             {

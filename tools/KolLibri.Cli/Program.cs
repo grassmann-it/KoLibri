@@ -261,7 +261,7 @@ internal static partial class KolibriCli
         w.WriteLine("  token show                                      shows the current token");
         w.WriteLine("  status --role main|mallbot [--refresh]");
         w.WriteLine("  inventory --role main|mallbot [--refresh]");
-        w.WriteLine("  shop --role mallbot [--refresh]");
+        w.WriteLine("  shop --role mallbot [--search TERM] [--hoarding-only] [--refresh]");
         PrintKeysHelp(w);
         w.WriteLine("  consume --role R --kind food|drink|spleen --item ID [--qty N] [--execute]   eat/drink/spleen (preview without --execute)");
         w.WriteLine("  rest --role R [--times N] [--execute]            rest at the campground (free rests are free; other rests can cost adventures)");
@@ -279,7 +279,7 @@ internal static partial class KolibriCli
             w.WriteLine("  crm-block --key BUYER_KEY [--blocked true|false] [--note TEXT]");
             w.WriteLine("  pricegun --item ITEM_ID [--refresh]");
             w.WriteLine("  reprice --role mallbot [--item ID ...]   price report; compare = reprice for given items");
-            w.WriteLine("  apply-prices --role mallbot --set ITEM_ID:EXPECTED:NEW [--set ...] [--commit]");
+            w.WriteLine("  apply-prices --role mallbot --set ITEM_ID:EXPECTED:NEW[:LIMIT] [--set ...] [--allow-hoarding-reprice] [--commit]");
             PrintArbitrageHelp(w);
             w.WriteLine("  apply-prices is preview-only by default; only --commit sends the price change.");
         }

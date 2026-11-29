@@ -8,23 +8,42 @@ internal static partial class KolibriCli
     {
         if (args.Length > 0 && args[0].Equals("add", StringComparison.OrdinalIgnoreCase))
             return await ShopAddAsync(args[1..]);
-        var (client, session) = await OpenAsync(ParseRole(GetOption(args, "--role") ?? "mallbot"));
+        if (args.Length > 0 && args[0].Equals("take-back", StringComparison.OrdinalIgnoreCase))
+            return await ShopTakeBackAsync(args[1..]);
+        StrictOptions.Only(args, new[] { "--role", "--search" }, new[] { "--refresh", "--hoarding-only" });
+        var role = ParseRole(StrictOptions.Value(args, "--role") ?? "mallbot");
+        var search = StrictOptions.Value(args, "--search")?.Trim();
+        var hoardingOnly = HasFlag(args, "--hoarding-only");
+        var (client, session) = await OpenAsync(role);
         await using var _ = client;
         await using var __ = session;
         var shop = await session.Shop.GetListingsAsync(refresh: HasFlag(args, "--refresh"));
+        IEnumerable<ShopListing> filtered = shop;
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            filtered = filtered.Where(l =>
+                l.Name.Contains(search, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(l.Item.Id.ToString(CultureInfo.InvariantCulture), search, StringComparison.Ordinal));
+        }
+        if (hoardingOnly)
+        {
+            filtered = filtered.Where(l => l.Price >= ShopRepricer.HoardingPriceThreshold);
+        }
+        var selected = filtered.ToArray();
         var now = DateTimeOffset.UtcNow;
         WriteJson(new
         {
             fetchedAt = now,
-            count = shop.Count,
-            listings = shop.Select(l => new
+            count = selected.Length,
+            listings = selected.Select(l => new
             {
                 itemId = l.Item.Id.ToString(CultureInfo.InvariantCulture),
                 price = l.Price,
                 quantity = l.Quantity,
                 purchaseLimit = l.LimitPerDay > 0 ? l.LimitPerDay : (int?)null,
                 observedAt = now,
-                displayName = l.Name
+                displayName = l.Name,
+                isHoarding = l.Price >= ShopRepricer.HoardingPriceThreshold
             }).ToArray()
         });
         return 0;
@@ -159,26 +178,42 @@ internal static partial class KolibriCli
         return 0;
     }
 
-    internal sealed record PriceUpdate(string ItemId, long ExpectedCurrentPrice, long NewPrice);
+    internal sealed record PriceUpdate(string ItemId, long ExpectedCurrentPrice, long NewPrice, int? NewLimit = null);
 
     internal sealed record PriceUpdateResult(
         string ItemId, long ExpectedCurrentPrice, long? ObservedCurrentPrice, long NewPrice,
-        int? ExpectedPurchaseLimit, int? ObservedPurchaseLimit, string Status, string? Message = null);
+        int? ExpectedPurchaseLimit, int? ObservedPurchaseLimit, string Status, string? Message = null,
+        int? NewPurchaseLimit = null);
 
-    /// <summary>The 0.4 preview rules: Missing, Conflict (price moved), Hold (already there), Ready.</summary>
-    internal static IReadOnlyList<PriceUpdateResult> PlanPriceUpdates(IReadOnlyList<PriceUpdate> updates, IReadOnlyList<ShopListing> listings)
+    /// <summary>The 0.4 preview rules: Missing, Conflict (price moved), HoardingProtected, Hold (already there), Ready.</summary>
+    internal static IReadOnlyList<PriceUpdateResult> PlanPriceUpdates(
+        IReadOnlyList<PriceUpdate> updates, IReadOnlyList<ShopListing> listings, bool allowHoardingReprice = false)
         => updates.Select(update =>
         {
             var current = listings.FirstOrDefault(l => l.Item.Id.ToString(CultureInfo.InvariantCulture) == update.ItemId);
             int? limit = current is null ? null : current.LimitPerDay;
             if (current is null)
-                return new PriceUpdateResult(update.ItemId, update.ExpectedCurrentPrice, null, update.NewPrice, null, null, "Missing", "Item is not in the own shop.");
+                return new PriceUpdateResult(update.ItemId, update.ExpectedCurrentPrice, null, update.NewPrice, null, null, "Missing",
+                    "Item is not in the own shop.", update.NewLimit);
+            if (!allowHoardingReprice
+                && (current.Price >= ShopRepricer.HoardingPriceThreshold || update.ExpectedCurrentPrice >= ShopRepricer.HoardingPriceThreshold)
+                && update.NewPrice < current.Price)
+            {
+                return new PriceUpdateResult(update.ItemId, update.ExpectedCurrentPrice, current.Price, update.NewPrice, null, limit,
+                    "HoardingProtected",
+                    string.Create(CultureInfo.InvariantCulture,
+                        $"Hoarding protection (>= {ShopRepricer.HoardingPriceThreshold:N0} Meat): refusing to lower price from {current.Price:N0} to {update.NewPrice:N0}. Pass --allow-hoarding-reprice to override."),
+                    update.NewLimit);
+            }
             if (current.Price != update.ExpectedCurrentPrice)
                 return new PriceUpdateResult(update.ItemId, update.ExpectedCurrentPrice, current.Price, update.NewPrice, null, limit, "Conflict",
-                    "Own-shop price or limit changed since the plan was created.");
-            if (current.Price == update.NewPrice)
-                return new PriceUpdateResult(update.ItemId, update.ExpectedCurrentPrice, current.Price, update.NewPrice, null, limit, "Hold", "Already at requested price.");
-            return new PriceUpdateResult(update.ItemId, update.ExpectedCurrentPrice, current.Price, update.NewPrice, null, limit, "Ready");
+                    "Own-shop price or limit changed since the plan was created.", update.NewLimit);
+            var targetLimit = update.NewLimit ?? current.LimitPerDay;
+            if (current.Price == update.NewPrice && current.LimitPerDay == targetLimit)
+                return new PriceUpdateResult(update.ItemId, update.ExpectedCurrentPrice, current.Price, update.NewPrice, null, limit, "Hold",
+                    "Already at requested price.", update.NewLimit);
+            return new PriceUpdateResult(update.ItemId, update.ExpectedCurrentPrice, current.Price, update.NewPrice, null, limit, "Ready",
+                null, update.NewLimit);
         }).ToArray();
 
     private static async Task<int> ApplyPricesAsync(string[] args)
@@ -186,7 +221,8 @@ internal static partial class KolibriCli
         var role = ParseRole(GetOption(args, "--role") ?? "mallbot");
         var specifications = GetOptions(args, "--set");
         if (specifications.Count == 0)
-            throw new ArgumentException("At least one --set ITEM_ID:EXPECTED:NEW is required.");
+            throw new ArgumentException("At least one --set ITEM_ID:EXPECTED:NEW[:LIMIT] is required.");
+        var allowHoardingReprice = HasFlag(args, "--allow-hoarding-reprice");
 
         var updates = specifications.Select(ParsePriceUpdate).ToArray();
         if (updates.GroupBy(u => u.ItemId, StringComparer.Ordinal).Any(g => g.Count() > 1))
@@ -194,16 +230,18 @@ internal static partial class KolibriCli
         var (client, session) = await OpenAsync(role);
         await using var _ = client;
         await using var __ = session;
-        var results = PlanPriceUpdates(updates, await session.Shop.GetListingsAsync(refresh: true));
+        var results = PlanPriceUpdates(updates, await session.Shop.GetListingsAsync(refresh: true), allowHoardingReprice);
         var ready = results.Where(r => r.Status == "Ready").ToArray();
         var committed = false;
-        if (HasFlag(args, "--commit") && ready.Length > 0 && !results.Any(r => r.Status is "Missing" or "Conflict"))
+        if (HasFlag(args, "--commit") && ready.Length > 0
+            && !results.Any(r => r.Status is "Missing" or "Conflict" or "HoardingProtected"))
         {
-            var outcome = await session.Shop.RepriceAsync(ready.Select(r => new ShopPriceChange(int.Parse(r.ItemId, CultureInfo.InvariantCulture), r.NewPrice)
-            {
-                // The user's EXPECTED, not a second read: a price that moved since then is a conflict, not overwritten.
-                ExpectedPrice = r.ExpectedCurrentPrice
-            }).ToArray());
+            var outcome = await session.Shop.RepriceAsync(ready.Select(r =>
+                new ShopPriceChange(int.Parse(r.ItemId, CultureInfo.InvariantCulture), r.NewPrice, r.NewPurchaseLimit)
+                {
+                    // The user's EXPECTED, not a second read: a price that moved since then is a conflict, not overwritten.
+                    ExpectedPrice = r.ExpectedCurrentPrice
+                }).ToArray());
             committed = outcome.Status != ActionStatus.Rejected;
             var after = await session.Shop.GetListingsAsync(refresh: true);
             results = results.Select(r =>
@@ -217,12 +255,19 @@ internal static partial class KolibriCli
                         ObservedCurrentPrice = now.Price, ObservedPurchaseLimit = now.LimitPerDay, Status = "Conflict",
                         Message = $"The shop price is {now.Price}, not the expected {r.ExpectedCurrentPrice}; nothing was changed for this item."
                     };
+                var priceOk = now.Price == r.NewPrice;
+                var limitOk = r.NewPurchaseLimit is null || now.LimitPerDay == r.NewPurchaseLimit.Value;
+                var ok = priceOk && limitOk;
                 return r with
                 {
                     ObservedCurrentPrice = now.Price,
                     ObservedPurchaseLimit = now.LimitPerDay,
-                    Status = now.Price == r.NewPrice ? "Updated" : "VerificationFailed",
-                    Message = now.Price == r.NewPrice ? null : outcome.Rejection ?? "Fresh shop read did not show the requested price."
+                    Status = ok ? "Updated" : "VerificationFailed",
+                    Message = ok
+                        ? null
+                        : !priceOk
+                            ? outcome.Rejection ?? "Fresh shop read did not show the requested price."
+                            : outcome.Rejection ?? "Fresh shop read did not show the requested daily limit."
                 };
             }).ToArray();
         }
@@ -243,15 +288,23 @@ internal static partial class KolibriCli
     private static PriceUpdate ParsePriceUpdate(string specification)
     {
         var fields = specification.Split(':', StringSplitOptions.TrimEntries);
-        if (fields.Length != 3
+        if (fields.Length is not (3 or 4)
             || !long.TryParse(fields[0], out _)
             || !long.TryParse(fields[1], out var expected)
             || !long.TryParse(fields[2], out var proposed))
             throw new ArgumentException(
-                $"Invalid --set '{specification}'. Expected ITEM_ID:EXPECTED_PRICE:NEW_PRICE.");
+                $"Invalid --set '{specification}'. Expected ITEM_ID:EXPECTED_PRICE:NEW_PRICE[:NEW_LIMIT].");
         if (!fields[0].All(char.IsDigit)) throw new ArgumentException("ItemId must be a numeric KoL item id.");
         if (expected < 0) throw new ArgumentOutOfRangeException(nameof(specification), "The expected price must not be negative.");
         if (proposed < 100) throw new ArgumentOutOfRangeException(nameof(specification), "KoL mall prices must be at least 100 Meat.");
-        return new PriceUpdate(fields[0], expected, proposed);
+        int? newLimit = null;
+        if (fields.Length == 4)
+        {
+            if (string.IsNullOrEmpty(fields[3]) || !int.TryParse(fields[3], NumberStyles.None, CultureInfo.InvariantCulture, out var parsedLimit) || parsedLimit < 0)
+                throw new ArgumentException(
+                    $"Invalid --set '{specification}'. Daily limit must be a non-negative whole number (0 = unlimited).");
+            newLimit = parsedLimit;
+        }
+        return new PriceUpdate(fields[0], expected, proposed, newLimit);
     }
 }

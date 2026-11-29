@@ -15,6 +15,9 @@ public sealed record ShopPriceUpdate(
     long NewPrice,
     int? ExpectedPurchaseLimit = null)
 {
+    /// <summary>Optional new per-day purchase limit (0 = unlimited, null = keep existing limit).</summary>
+    public int? NewPurchaseLimit { get; init; }
+
     public void Validate()
     {
         if (string.IsNullOrWhiteSpace(ItemId) || !ItemId.All(char.IsDigit))
@@ -25,6 +28,8 @@ public sealed record ShopPriceUpdate(
             throw new ArgumentOutOfRangeException(nameof(NewPrice), "KoL mall prices must be at least 100 Meat.");
         if (ExpectedPurchaseLimit is < 0)
             throw new ArgumentOutOfRangeException(nameof(ExpectedPurchaseLimit));
+        if (NewPurchaseLimit is < 0)
+            throw new ArgumentOutOfRangeException(nameof(NewPurchaseLimit));
     }
 }
 
@@ -124,7 +129,7 @@ public sealed class KoLShopMutationClient
             {
                 var update = requested.Single(x => x.ItemId == item.ItemId);
                 values[$"price[{update.ItemId}]"] = update.NewPrice.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                values[$"limit[{update.ItemId}]"] = (item.ObservedPurchaseLimit ?? update.ExpectedPurchaseLimit ?? 0)
+                values[$"limit[{update.ItemId}]"] = (update.NewPurchaseLimit ?? item.ObservedPurchaseLimit ?? update.ExpectedPurchaseLimit ?? 0)
                     .ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
 
@@ -140,6 +145,36 @@ public sealed class KoLShopMutationClient
                 Succeeded: verified.All(x => x.Status is ShopPriceUpdateStatus.Updated or ShopPriceUpdateStatus.Hold),
                 after.ObservedAt,
                 verified);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    internal async Task<(bool Sent, string? Error)> TakeBackAsync(
+        int itemId,
+        int quantity,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(itemId);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(quantity);
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var before = await GetStorePageAsync(cancellationToken).ConfigureAwait(false);
+            var values = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["ajax"] = "1",
+                ["action"] = "removeitem",
+                ["itemid"] = itemId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ["qty"] = quantity.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ["pwd"] = before.Pwd
+            };
+            await PostAsync(new Uri(_baseUri, KoLRoutes.Backoffice), values, cancellationToken)
+                .ConfigureAwait(false);
+            return (true, null);
         }
         finally
         {
@@ -165,7 +200,9 @@ public sealed class KoLShopMutationClient
                     update.ExpectedPurchaseLimit, current.Limit, ShopPriceUpdateStatus.Conflict,
                     "Own-shop price or limit changed since the plan was created.");
             }
-            if (current.Price == update.NewPrice)
+            var currentLimit = current.Limit ?? 0;
+            var targetLimit = update.NewPurchaseLimit ?? currentLimit;
+            if (current.Price == update.NewPrice && currentLimit == targetLimit)
             {
                 return new ShopPriceUpdateResult(update.ItemId, update.ExpectedCurrentPrice, current.Price, update.NewPrice,
                     update.ExpectedPurchaseLimit, current.Limit, ShopPriceUpdateStatus.Hold, "Already at requested price.");
@@ -193,12 +230,18 @@ public sealed class KoLShopMutationClient
                     Status = ShopPriceUpdateStatus.VerificationFailed,
                     Message = "Item disappeared after the update."
                 };
+            var limitMatches = update.NewPurchaseLimit is null || (current.Limit ?? 0) == update.NewPurchaseLimit.Value;
+            var ok = current.Price == update.NewPrice && limitMatches;
             return previous with
             {
                 ObservedCurrentPrice = current.Price,
                 ObservedPurchaseLimit = current.Limit,
-                Status = current.Price == update.NewPrice ? ShopPriceUpdateStatus.Updated : ShopPriceUpdateStatus.VerificationFailed,
-                Message = current.Price == update.NewPrice ? null : "Fresh shop read did not show the requested price."
+                Status = ok ? ShopPriceUpdateStatus.Updated : ShopPriceUpdateStatus.VerificationFailed,
+                Message = ok
+                    ? null
+                    : current.Price != update.NewPrice
+                        ? "Fresh shop read did not show the requested price."
+                        : "Fresh shop read did not show the requested daily limit."
             };
         }).ToArray();
     }

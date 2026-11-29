@@ -123,6 +123,20 @@ Example cron entry (set up by you with `crontab -e`; for the live `--auto-buy --
 
 `reprice` reports suggested prices against the mall floor. `compare` runs the report for specified items.
 
+### Store management (`shop` & `apply-prices`)
+
+```bash
+kolibri shop --role mallbot [--search TERM] [--hoarding-only] [--refresh]
+kolibri shop add --role mallbot --item ID --qty N --price P [--limit L] [--execute --approval-token TOKEN]
+kolibri shop take-back --role mallbot --item ID --qty N [--execute --approval-token TOKEN]
+kolibri --experimental apply-prices --role mallbot --set ITEM_ID:EXPECTED:NEW[:LIMIT] [--allow-hoarding-reprice] [--commit]
+```
+
+- `shop` supports `--search TERM` (case-insensitive item name substring or exact item ID) and `--hoarding-only` (listings priced at `>= 100,000,000` Meat), and reports `isHoarding` on every listing.
+- `shop add` and `shop take-back` preview by default without sending requests; live execution requires `--execute --approval-token TOKEN`.
+- `apply-prices` supports an optional fourth `:NEW_LIMIT` field (`0` = unlimited; omitted = keep existing limit).
+- **Hoarding protection (`>= 100,000,000` Meat):** `reprice` never suggests lowering hoarding items, and `apply-prices` blocks any price reduction on items priced at `>= 100,000,000` Meat with status `HoardingProtected` (exit `3`, nothing sent) unless `--allow-hoarding-reprice` is explicitly passed.
+
 ### Relay browser (debugging)
 
 ```bash
