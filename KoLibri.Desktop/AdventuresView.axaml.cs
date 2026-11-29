@@ -260,14 +260,16 @@ public partial class AdventuresView : UserControl
             => focused is Control c && (ReferenceEquals(c, list) || ReferenceEquals(c, box)
                                         || c.FindAncestorOfType<ListBox>(includeSelf: true) == list);
 
-        // Focus left the field: close the list unless the focus moved into the list itself (so a click on a
-        // suggestion still arrives). Tab / click on Turns or "Run turns" therefore no longer leaves it open.
-        box.LostFocus += (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        // Focus left the field or the suggestions list: close unless focus stays inside the pair.
+        void ScheduleHideIfFocusLeft() => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
         {
             if (!list.IsVisible || pointerInList) return;
             if (IsInsideSuggestions(TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement())) return;
             HideSuggestions();
         }, Avalonia.Threading.DispatcherPriority.Input);
+
+        box.LostFocus += (_, _) => ScheduleHideIfFocusLeft();
+        list.LostFocus += (_, _) => ScheduleHideIfFocusLeft();
 
         list.AddHandler(Gestures.TappedEvent, (_, e) =>
         {

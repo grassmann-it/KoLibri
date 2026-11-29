@@ -1025,7 +1025,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         var boundInventory = _inventory;
         boundInventory.SnapshotApplied += (_, _) =>
         {
-            if (!ReferenceEquals(boundInventory, _inventory) || boundInventory.Role != _selectedRole) return;
+            if (!ReferenceEquals(boundInventory, _inventory) || boundInventory.Role != _selectedRole || boundInventory.IsStale) return;
             SyncLocationPickerInventory(boundInventory.Role, boundInventory.AllItems);
         };
         _inventory.PropertyChanged += (_, args) =>

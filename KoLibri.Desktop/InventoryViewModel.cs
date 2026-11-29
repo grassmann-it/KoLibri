@@ -393,11 +393,11 @@ public sealed class InventoryViewModel : DesktopViewModel
     internal void ApplyLiveSnapshot(DesktopInventorySnapshot snapshot)
     {
         _signedOut = !snapshot.HasSession;
+        IsStale = snapshot.IsStale;
         ApplySnapshot(snapshot.Items, snapshot.HasSession ? snapshot.ObservedAt : null);
         LoadState = snapshot.Items.Count == 0
             ? DesktopLoadState.Empty
             : snapshot.IsStale ? DesktopLoadState.Stale : DesktopLoadState.Ready;
-        IsStale = snapshot.IsStale;
     }
 
     /// <summary>Loads the live inventory.</summary>
