@@ -78,5 +78,33 @@ public sealed class DesktopSettingsStoreTests : IDisposable
         Assert.Equal(1, s.ToLimiterOptions(k => k == "KOLIBRI_MAX_REQUESTS_PER_SECOND" ? "0" : null).MaxPerSecond);
     }
 
+    [Fact]
+    public void MoodCombatSettings_default_from_legacy_json_and_round_trip()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(Store.Path, """{"version":1,"combat":{"healBelowHpPercent":40,"healStepsText":"rest"}}""");
+        var legacy = Store.Load();
+        Assert.False(legacy.Combat.MaintainMood);
+        Assert.Equal("default", legacy.Combat.MoodProfile);
+
+        var updated = new DesktopSettings
+        {
+            Combat = legacy.Combat with { MaintainMood = true, MoodProfile = "meatfarm" }
+        };
+        Store.Save(updated);
+        var back = Store.Load();
+        Assert.True(back.Combat.MaintainMood);
+        Assert.Equal("meatfarm", back.Combat.MoodProfile);
+
+        var vm = new AutoCombatViewModel();
+        vm.RestoreFarmSettings(back.Combat);
+        Assert.True(vm.MaintainMood);
+        Assert.Equal("meatfarm", vm.MoodProfile);
+        vm.MoodProfile = "itemfarm";
+        var saved = vm.SaveSettings(back.Combat, catalogLoaded: false);
+        Assert.True(saved.MaintainMood);
+        Assert.Equal("itemfarm", saved.MoodProfile);
+    }
+
     public void Dispose() { try { Directory.Delete(_dir, true); } catch { } }
 }

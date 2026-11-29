@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace KoLibri.Core.Basis;
 
@@ -42,6 +43,22 @@ public sealed class RelayOptions
 public sealed class RelayServer : IDisposable
 {
     public const string EntryPath = "/__kolibri/enter";
+    public const string MainpaneParameter = "__kolibri_mainpane";
+
+    private static readonly Regex FrameTagRegex = new(
+        @"<frame\b[^>]*>",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+        TimeSpan.FromSeconds(1));
+
+    private static readonly Regex FrameNameMainpaneRegex = new(
+        @"(?<=\s)name\s*=\s*(?:""mainpane""|'mainpane'|mainpane)(?=[\s/>])",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+        TimeSpan.FromSeconds(1));
+
+    private static readonly Regex FrameSrcAttrRegex = new(
+        @"(?<=\s)src\s*=\s*(?:""[^""]*""|'[^']*'|[^\s/>]+)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+        TimeSpan.FromSeconds(1));
 
     private static readonly HashSet<string> SafeLoggedValues = new(StringComparer.OrdinalIgnoreCase)
         { "snarfblat", "action", "whichchoice", "option", "which", "whichitem", "ajax" };
@@ -230,6 +247,11 @@ public sealed class RelayServer : IDisposable
             {
                 outcome = "denied:path"; status = 400; await WriteTextAsync(res, 400, "Bad request."); return;
             }
+            TryParseMainpane(req.RawUrl, out var upstreamRawUrl, out var mainpaneTarget, out var mainpaneInvalid);
+            if (mainpaneInvalid)
+            {
+                outcome = "denied:mainpane"; status = 400; await WriteTextAsync(res, 400, "Bad request."); return;
+            }
             if (req.ContentLength64 > _o.MaxRequestBodyBytes)
             {
                 outcome = "denied:too-large"; status = 413; await WriteTextAsync(res, 413, "Request too large."); return;
@@ -252,7 +274,7 @@ public sealed class RelayServer : IDisposable
                 await WriteTextAsync(res, 503, "Relay busy."); return;
             }
 
-            var target = new Uri(_kol, req.RawUrl);
+            var target = new Uri(_kol, upstreamRawUrl);
             if (!string.Equals(target.Host, _kol.Host, StringComparison.OrdinalIgnoreCase))
             {
                 outcome = "denied:path"; status = 400; await WriteTextAsync(res, 400, "Bad request."); return;
@@ -325,7 +347,7 @@ public sealed class RelayServer : IDisposable
                 await using var src = await response.Content.ReadAsStreamAsync(bodyStop).ConfigureAwait(false);
                 if (isHead) { res.ContentLength64 = 0; }
                 else if (RewritableTypes.Contains(type))
-                    bytes = await RewriteAndWriteAsync(res, src, ctype, bodyStop).ConfigureAwait(false);
+                    bytes = await RewriteAndWriteAsync(res, src, ctype, status, mainpaneTarget, bodyStop).ConfigureAwait(false);
                 else
                 {
                     var len = response.Content.Headers.ContentLength;
@@ -370,6 +392,92 @@ public sealed class RelayServer : IDisposable
         return 302;
     }
 
+    // ---------------------------------------------------------------- mainpane frameset
+
+    internal static bool IsValidMainpaneTarget(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length > 512) return false;
+        if (value[0] != '/' || value.StartsWith("//", StringComparison.Ordinal)) return false;
+        foreach (var ch in value)
+        {
+            if (ch is < (char)0x21 or > (char)0x7E) return false;
+            if (ch is '\\' or '"' or '\'' or '<' or '>' or '`') return false;
+        }
+        if (value.Contains("://", StringComparison.Ordinal)) return false;
+        if (value.StartsWith("/__kolibri/", StringComparison.OrdinalIgnoreCase)) return false;
+        var sep = value.IndexOfAny(['?', '#']);
+        var pathPart = sep >= 0 ? value[..sep] : value;
+        if (pathPart.Equals("/game.php", StringComparison.OrdinalIgnoreCase)) return false;
+        string decoded;
+        try { decoded = Uri.UnescapeDataString(value); }
+        catch (UriFormatException) { return false; }
+        foreach (var ch in decoded)
+            if (ch < 0x20 || ch == 0x7F) return false;
+        return true;
+    }
+
+    internal static bool TryParseMainpane(string rawUrl, out string upstreamRawUrl, out string? target, out bool invalid)
+    {
+        upstreamRawUrl = rawUrl;
+        target = null;
+        invalid = false;
+        if (string.IsNullOrEmpty(rawUrl)) return false;
+        var q = rawUrl.IndexOf('?');
+        var pathPart = q >= 0 ? rawUrl[..q] : rawUrl;
+        if (!pathPart.Equals("/game.php", StringComparison.OrdinalIgnoreCase) || q < 0)
+            return false;
+
+        var query = rawUrl[(q + 1)..];
+        var remaining = new List<string>();
+        string? found = null;
+        var count = 0;
+        foreach (var part in query.Split('&'))
+        {
+            if (part.Length == 0) continue;
+            var eq = part.IndexOf('=');
+            var rawKey = eq >= 0 ? part[..eq] : part;
+            string key;
+            try { key = Uri.UnescapeDataString(rawKey); }
+            catch (UriFormatException) { remaining.Add(part); continue; }
+            if (key.Equals(MainpaneParameter, StringComparison.OrdinalIgnoreCase))
+            {
+                count++;
+                if (eq < 0) { found = string.Empty; continue; }
+                try { found = Uri.UnescapeDataString(part[(eq + 1)..]); }
+                catch (UriFormatException) { invalid = true; return false; }
+            }
+            else
+            {
+                remaining.Add(part);
+            }
+        }
+        if (count == 0) return false;
+        if (count > 1 || !IsValidMainpaneTarget(found))
+        {
+            invalid = true;
+            return false;
+        }
+        target = found;
+        upstreamRawUrl = remaining.Count == 0 ? pathPart : pathPart + "?" + string.Join("&", remaining);
+        return true;
+    }
+
+    internal static string RewriteMainpaneFrame(string html, string target)
+    {
+        var encoded = WebUtility.HtmlEncode(target);
+        var replacement = $"src=\"{encoded}\"";
+        return FrameTagRegex.Replace(html, match =>
+        {
+            var tag = match.Value;
+            if (!FrameNameMainpaneRegex.IsMatch(tag)) return tag;
+            if (FrameSrcAttrRegex.IsMatch(tag))
+                return FrameSrcAttrRegex.Replace(tag, _ => replacement, count: 1);
+            return tag.EndsWith("/>", StringComparison.Ordinal)
+                ? tag[..^2] + " " + replacement + "/>"
+                : tag[..^1] + " " + replacement + ">";
+        });
+    }
+
     private string RewriteOrigins(string text)
     {
         // Authority = host plus a non-default port, so a KolOrigin with a port (tests, a local fake) rewrites cleanly.
@@ -380,7 +488,8 @@ public sealed class RelayServer : IDisposable
             .Replace("//" + host, "//127.0.0.1:" + _o.Port, StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task<long> RewriteAndWriteAsync(HttpListenerResponse res, Stream src, System.Net.Http.Headers.MediaTypeHeaderValue? ctype, CancellationToken ct)
+    private async Task<long> RewriteAndWriteAsync(HttpListenerResponse res, Stream src,
+        System.Net.Http.Headers.MediaTypeHeaderValue? ctype, int statusCode, string? mainpaneTarget, CancellationToken ct)
     {
         // Bounded: read at most MaxRewriteBytes+1; anything bigger is streamed unmodified.
         using var buffer = new MemoryStream();
@@ -397,6 +506,12 @@ public sealed class RelayServer : IDisposable
         if (!overflow && enc is not null)
         {
             var text = RewriteOrigins(enc.GetString(buffer.GetBuffer(), 0, (int)buffer.Length));
+            if (mainpaneTarget is not null && statusCode == 200
+                && string.Equals(ctype?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+            {
+                text = RewriteMainpaneFrame(text, mainpaneTarget);
+                res.Headers["Cache-Control"] = "no-store";
+            }
             var data = enc.GetBytes(text);
             res.ContentLength64 = data.Length;
             await WriteAsync(res.OutputStream, data, ct).ConfigureAwait(false);

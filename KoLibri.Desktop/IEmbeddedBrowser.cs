@@ -21,4 +21,6 @@ public interface IEmbeddedBrowser
     void GoBack();
     void GoForward();
     void Reload();
+    /// <summary>Runs JavaScript in the top document when the backend supports it; false triggers a C# fallback navigation.</summary>
+    Task<bool> TryExecuteScriptAsync(string script);
 }

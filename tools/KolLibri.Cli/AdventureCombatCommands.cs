@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using KoLibri;
+using KoLibri.Extras;
 
 // `kolibri adventure run`: the live adventure loop, on KoLibri's Adventurer (RunAsync / FightToEndAsync / ChooseAsync).
 // The other adventure subcommands of 0.4 were previews on the core kernel; they come back in a follow-up PR.
@@ -299,15 +300,54 @@ internal static partial class KolibriCli
         return result;
     }
 
+    /// <summary>
+    /// Normalizes <c>--mood NAME</c> to <c>--mood-profile NAME</c> only when NAME does not start with '-' and the
+    /// location is given via <c>--location</c> or <c>--adventure</c>; otherwise throws <see cref="ArgumentException"/>
+    /// on ambiguous positional arguments before any network call.
+    /// </summary>
+    internal static string[] NormalizeMoodArgs(string[] args)
+    {
+        var hasExplicitLocation = args.Any(a =>
+            string.Equals(a, "--location", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(a, "--adventure", StringComparison.OrdinalIgnoreCase));
+        var result = new List<string>(args.Length);
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (string.Equals(args[i], "--mood", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 < args.Length && !args[i + 1].StartsWith('-'))
+                {
+                    if (!hasExplicitLocation)
+                        throw new ArgumentException(
+                            $"Ambiguous '--mood {args[i + 1]}': pass --location LOCATION or use --mood-profile NAME instead. Nothing was sent.");
+                    result.Add("--mood-profile");
+                    result.Add(args[++i]);
+                    continue;
+                }
+            }
+            result.Add(args[i]);
+        }
+        return result.ToArray();
+    }
+
     private static async Task<int> AdventureRunAsync(string[] args, Func<string, string?> env, bool previewAlias, Func<int?>? checkAgent)
     {
+        args = NormalizeMoodArgs(args);
         var execute = HasFlag(args, "--execute");
         if (previewAlias && execute)
             throw new ArgumentException("Adventure preview aliases do not accept --execute. Use 'adventure run' to execute.");
         var positional = StrictOptions.Only(args,
             [.. ContinueValueOptions, "--location", "--adventure", "--snarfblat", "--role", "--run-id",
                 "--approval-token", "--fight-action", "--choice-action", "--upkeep", "--stop-item", "--stop-monster", "--stop-title"],
-            ["--execute", "--no-auto-fight", "--stop-on-turtle", "--no-choice-defaults"], allowPositional: true);
+            ["--execute", "--no-auto-fight", "--stop-on-turtle", "--no-choice-defaults", "--mood"], allowPositional: true);
+        var hasMoodFlag = HasFlag(args, "--mood");
+        var moodProfileOption = StrictOptions.Value(args, "--mood-profile");
+        if (hasMoodFlag && moodProfileOption is not null)
+            throw new ArgumentException("Pass either --mood or --mood-profile, not both. Nothing was sent.");
+        var moodProfileName = moodProfileOption ?? (hasMoodFlag ? MoodStore.DefaultProfileName : null);
+        if (moodProfileName is not null)
+            MoodStore.ValidateIdentifier(moodProfileName, "--mood-profile");
+
         var locationArg = StrictOptions.Value(args, "--location");
         var adventureArg = StrictOptions.Value(args, "--adventure");
         if (new[] { locationArg, adventureArg, positional }.Count(value => value is not null) > 1)
@@ -336,6 +376,22 @@ internal static partial class KolibriCli
         var data = client.Data;
         var stopWhen = ReadStopConditions(conditions).Concat(BuildFarmStops(args, data)).ToArray();
         var recovery = BuildRecovery(args, data);
+        MoodProfile? moodProfile = null;
+        var maxRecoveryStepsPerTurn = 5;
+        if (moodProfileName is not null)
+        {
+            var moodStore = MoodStore.ForAccount(client.Options.StateDirectory ?? MoodStore.DefaultRoot(), AccountIdOf(role));
+            moodProfile = moodStore.GetProfile(moodProfileName);
+            var moodPolicy = MoodCompiler.ToRecoveryPolicy(moodProfile, data);
+            if (!ReferenceEquals(moodPolicy, RecoveryPolicies.None))
+                recovery = ReferenceEquals(recovery, RecoveryPolicies.None)
+                    ? moodPolicy
+                    : RecoveryPolicies.Combine(recovery, moodPolicy);
+            maxRecoveryStepsPerTurn = Math.Max(5, MoodCompiler.StepsPerTurn(moodProfile));
+        }
+        var moodDocument = moodProfile is null
+            ? null
+            : new { profile = moodProfile.Name, entries = MoodEntriesDocument(moodProfile.Entries) };
         var rules = BuildRulesStrategy(args, data);
         var stopOnTurtle = HasFlag(args, "--stop-on-turtle");
         var useChoiceDefaults = !HasFlag(args, "--no-choice-defaults");
@@ -364,6 +420,7 @@ internal static partial class KolibriCli
                 location,
                 snarfblat,
                 role = role.ToString(),
+                mood = moodDocument,
                 conditions,
                 note = "Preview only. Add --execute and --approval-token to submit allowlisted requests."
             });
@@ -425,6 +482,7 @@ internal static partial class KolibriCli
                 StopWhen = turn == 1 ? stopWhen : runStops,
                 MaxRoundsPerFight = maxFightRounds,
                 Recovery = recovery,
+                MaxRecoveryStepsPerTurn = maxRecoveryStepsPerTurn,
                 MaxRecoveryAdventures = Math.Max(0, maxRecoveryAdventures - recoveryAdventures)
             });
             recoverySteps.AddRange(result.RecoverySteps);
@@ -500,6 +558,7 @@ internal static partial class KolibriCli
             autoChoices = resolver.Log,
             conditions = ConditionsDocument(stopWhen, data),
             recoveryPolicy = RecoveryPolicyDocument(args, data),
+            mood = moodDocument,
             turns,
             steps = steps.ToArray(),
             detail = result?.Detail,
@@ -622,7 +681,7 @@ internal static partial class KolibriCli
     private static readonly string[] ContinueValueOptions =
     {
         "--combat-rules", "--combat-rules-file", "--recover-hp", "--recover-mp", "--max-fight-rounds", "--min-hp-percent", "--max-duration-seconds", "--max-turns", "--turns", "--conditions-file",
-        "--max-recovery-adventures"
+        "--max-recovery-adventures", "--mood-profile"
     };
 
     /// <summary>The command that continues this run later: same location, snarfblat, rules and limits.</summary>
@@ -637,7 +696,7 @@ internal static partial class KolibriCli
         foreach (var choice in GetOptions(args, "--choice-action")) parts.AddRange(new[] { "--choice-action", Quote(choice) });
         foreach (var name in new[] { "--upkeep", "--stop-item", "--stop-monster", "--stop-title" })
             foreach (var value in GetOptions(args, name)) parts.AddRange(new[] { name, Quote(value) });
-        foreach (var flag in new[] { "--no-auto-fight", "--stop-on-turtle", "--no-choice-defaults" })
+        foreach (var flag in new[] { "--no-auto-fight", "--stop-on-turtle", "--no-choice-defaults", "--mood" })
             if (HasFlag(args, flag)) parts.Add(flag);
         foreach (var name in ContinueValueOptions)
             if (GetOption(args, name) is { } value) parts.AddRange(new[] { name, Quote(value) });
@@ -707,6 +766,7 @@ internal static partial class KolibriCli
         Console.WriteLine("      choices: --choice-action CHOICE:OPTION plus the defaults of `choice policy`; an unknown choice stops with needsDecision (exit 4)");
         Console.WriteLine("      farm flags: --combat-rules \"TEXT\" | --combat-rules-file PATH (instead of --fight-action; --min-hp-percent still applies),");
         Console.WriteLine("      --recover-hp PCT:STEP[,STEP] --recover-mp PCT:STEP[,STEP] --upkeep EFFECT_ID:MINTURNS:STEP (repeatable); STEP = rest | item:ID|NAME | skill:ID|NAME,");
+        Console.WriteLine("      --mood [PROFILE] | --mood-profile PROFILE (maintain a saved multi-effect mood profile between turns; --mood alone uses 'default'),");
         Console.WriteLine("      --max-recovery-adventures N (0): paid-rest budget on top of --max-turns. With no budget left, only rests shown as free are sent.");
         Console.WriteLine("      --stop-item ID|NAME:N --stop-monster NAME --stop-title REGEX (repeatable), --stop-on-turtle (Turtle Tamer encounters are clicked through by default),");
         Console.WriteLine("      --no-choice-defaults (built-in farm choices such as 1060 -> 2 are on by default)");

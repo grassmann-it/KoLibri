@@ -27,6 +27,15 @@ public sealed class EmbeddedBrowserBackendTests
         => Assert.Equal(["libwebkit2gtk-4.1.so.0", "libwebkit2gtk-4.0.so.37"], KoLibri.Desktop.WebKit.Candidates);
 
     [Fact]
+    public void WebKitGtk_ChooseJsMode_prefers_evaluate_then_run_then_none()
+    {
+        Assert.Equal(WebKitJsMode.Evaluate, KoLibri.Desktop.WebKit.ChooseJsMode(hasEvaluate: true, hasRun: true));
+        Assert.Equal(WebKitJsMode.Evaluate, KoLibri.Desktop.WebKit.ChooseJsMode(hasEvaluate: true, hasRun: false));
+        Assert.Equal(WebKitJsMode.Run, KoLibri.Desktop.WebKit.ChooseJsMode(hasEvaluate: false, hasRun: true));
+        Assert.Equal(WebKitJsMode.None, KoLibri.Desktop.WebKit.ChooseJsMode(hasEvaluate: false, hasRun: false));
+    }
+
+    [Fact]
     public void Shutdown_guard_only_swallows_late_DBus_cancellation()
     {
         const string lateTrace = "   at Avalonia.Threading.Dispatcher.Send(...)\n   at Tmds.DBus.Protocol.DBusConnection.Observer.Emit(Exception exception)";

@@ -180,6 +180,38 @@
           </Grid>
         </StackPanel>
       </Border>
+      <Expander x:Name="MoodExpander" Header="Mood (buffs to keep up)">
+        <StackPanel Spacing="8">
+          <CheckBox x:Name="MaintainMoodCheck" Content="Maintain mood during adventure runs" />
+          <ItemsControl x:Name="MoodRowsControl">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="local:MoodRowViewModel">
+                <Grid ColumnDefinitions="*,56,*,Auto,Auto" ColumnSpacing="6" Margin="0,0,0,6">
+                  <TextBox Text="{Binding EffectText, Mode=TwoWay}" Watermark="Effect (name or ID)"
+                           MinWidth="100" AutomationProperties.Name="Mood effect" />
+                  <TextBox Grid.Column="1" Text="{Binding MinTurnsText, Mode=TwoWay}" Watermark="Turns"
+                           AutomationProperties.Name="Mood minimum turns" />
+                  <TextBox Grid.Column="2" Text="{Binding StepText, Mode=TwoWay}" Watermark="skill:... or item:..."
+                           MinWidth="120" AutomationProperties.Name="Mood step" />
+                  <TextBlock Grid.Column="3" Text="{Binding PreviewStatus}" Classes="muted" FontSize="11"
+                             VerticalAlignment="Center" MaxWidth="96" TextTrimming="CharacterEllipsis" />
+                  <Button Grid.Column="4" Content="✕" Classes="secondary" Padding="6,4" Tag="{Binding}"
+                          ToolTip.Tip="Remove mood effect" AutomationProperties.Name="Remove mood effect" />
+                </Grid>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+          <WrapPanel>
+            <Button x:Name="MoodAddButton" Content="Add effect" Classes="secondary" Margin="0,0,6,6" />
+            <Button x:Name="MoodSaveButton" Content="Save mood" Classes="secondary" Margin="0,0,6,6" />
+            <Button x:Name="MoodPreviewButton" Content="Preview" Classes="secondary" Margin="0,0,6,6" />
+            <Button x:Name="MoodApplyNowButton" Content="Apply mood now" Classes="primary" Margin="0,0,6,6"
+                    IsEnabled="False" ToolTip.ShowOnDisabled="True"
+                    ToolTip.Tip="Sign in and finish any open encounter to apply your mood now." />
+          </WrapPanel>
+          <TextBlock x:Name="MoodStatusText" Classes="muted" TextWrapping="Wrap" />
+        </StackPanel>
+      </Expander>
       <Expander x:Name="FarmFiguresExpander" Header="Farm figures and plan" IsVisible="False">
         <StackPanel Spacing="8">
           <Grid ColumnDefinitions="*,*,*" ColumnSpacing="12">

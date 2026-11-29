@@ -1,4 +1,6 @@
 
+using System.Text.Json;
+
 namespace KoLibri.Desktop;
 
 public enum BrowserNavigationDecision
@@ -59,6 +61,55 @@ public static class BrowserNavigationPolicy
 
     /// <summary>The relay path that carries the one-time token (see <see cref="RelayServer.EntryUri"/>).</summary>
     public const string EntryPath = "/__kolibri/enter";
+
+    /// <summary>Query parameter on /game.php that selects the initial target of the mainpane frame.</summary>
+    public const string MainpaneParameter = "__kolibri_mainpane";
+
+    public static bool IsValidMainpaneTarget(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length > 512) return false;
+        if (value[0] != '/' || value.StartsWith("//", StringComparison.Ordinal)) return false;
+        foreach (var ch in value)
+        {
+            if (ch is < (char)0x21 or > (char)0x7E) return false;
+            if (ch is '\\' or '"' or '\'' or '<' or '>' or '`') return false;
+        }
+        if (value.Contains("://", StringComparison.Ordinal)) return false;
+        if (value.StartsWith("/__kolibri/", StringComparison.OrdinalIgnoreCase)) return false;
+        var sep = value.IndexOfAny(['?', '#']);
+        var pathPart = sep >= 0 ? value[..sep] : value;
+        if (pathPart.Equals("/game.php", StringComparison.OrdinalIgnoreCase)) return false;
+        string decoded;
+        try { decoded = Uri.UnescapeDataString(value); }
+        catch (UriFormatException) { return false; }
+        foreach (var ch in decoded)
+            if (ch < 0x20 || ch == 0x7F) return false;
+        return true;
+    }
+
+    public static string FramesetPath(string targetPath)
+    {
+        if (string.Equals(targetPath, "/game.php", StringComparison.OrdinalIgnoreCase))
+            return "/game.php";
+        if (!IsValidMainpaneTarget(targetPath))
+            throw new ArgumentException($"Invalid mainpane target '{targetPath}'.", nameof(targetPath));
+        return "/game.php?" + MainpaneParameter + "=" + Uri.EscapeDataString(targetPath);
+    }
+
+    public static string MainpaneScript(string path)
+    {
+        if (!IsValidMainpaneTarget(path))
+            throw new ArgumentException($"Invalid mainpane target '{path}'.", nameof(path));
+        var p = JsonSerializer.Serialize(path);
+        return "(function(p){try{if(location.pathname==='/game.php'){var f=window.frames['mainpane'];"
+             + "if(f){f.location.href=p;return 'frame';}}}catch(e){}"
+             + "location.href='/game.php?" + MainpaneParameter + "='+encodeURIComponent(p);return 'top';})(" + p + ");";
+    }
+
+    public static bool IsGameFramesetUrl(string relayOrigin, string? url)
+        => IsSameOrigin(relayOrigin, url)
+           && Uri.TryCreate(url, UriKind.Absolute, out var u)
+           && u.AbsolutePath.Equals("/game.php", StringComparison.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> SafeLoggedValues = new(StringComparer.OrdinalIgnoreCase)
         { "snarfblat", "action", "whichchoice", "option", "which", "whichitem", "ajax" };

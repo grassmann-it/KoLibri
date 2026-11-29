@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Threading;
 using Avalonia.WebView.Desktop;
 
 namespace KoLibri.Desktop;
@@ -98,4 +99,20 @@ internal sealed class WebViewAvaloniaBrowser : IEmbeddedBrowser
     public void GoBack() => _web.GoBack();
     public void GoForward() => _web.GoForward();
     public void Reload() => _web.Reload();
+
+    public async Task<bool> TryExecuteScriptAsync(string script)
+    {
+        if (string.IsNullOrEmpty(script)) return false;
+        try
+        {
+            var result = Dispatcher.UIThread.CheckAccess()
+                ? await _web.ExecuteScriptAsync(script)
+                : await Dispatcher.UIThread.InvokeAsync(() => _web.ExecuteScriptAsync(script));
+            return result is not null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }

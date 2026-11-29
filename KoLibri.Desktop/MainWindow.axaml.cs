@@ -900,9 +900,11 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     /// </summary>
     private void ResetAccountViews()
     {
+        CancelMoodApply();
         if (_skillsEffectsModel is not null) _skillsEffectsModel.Role = _selectedRole.ToString();
         InvalidateAdventureLogin();
         _encounterBrowser?.SelectAccount(_selectedRole);
+        ReloadMoodForSelectedRole();
         _locationPicker?.SetAccountLists(
             _settings.GetFavoriteLocations(_selectedRole),
             _settings.GetRecentLocations(_selectedRole));

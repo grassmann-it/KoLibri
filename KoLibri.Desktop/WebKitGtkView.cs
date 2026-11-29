@@ -57,6 +57,24 @@ public sealed class WebKitGtkView : NativeControlHost, IEmbeddedBrowser
     public void GoForward() => GtkHost.Post(() => { if (_view != IntPtr.Zero) WebKit.GoForward(_view); });
     public void Reload() => GtkHost.Post(() => { if (_view != IntPtr.Zero) WebKit.Reload(_view); });
 
+    public async Task<bool> TryExecuteScriptAsync(string script)
+    {
+        if (string.IsNullOrEmpty(script) || !GtkHost.IsRunning) return false;
+        lock (_gate)
+        {
+            if (_view == IntPtr.Zero) return false;
+        }
+        try
+        {
+            return await GtkHost.InvokeAsync(() =>
+                _view != IntPtr.Zero && !_destroyed && WebKit.TryRunScript(_view, script)).ConfigureAwait(false);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     protected override IPlatformHandle CreateNativeControlCore(IPlatformHandle parent)
     {
         if (parent.HandleDescriptor != "XID") return Fail(parent, $"window system handle {parent.HandleDescriptor} is not X11");
@@ -285,6 +303,8 @@ internal static class GtkHost
     /// <summary>Which WebKitGTK library is in use ("libwebkit2gtk-4.1.so.0"), once started.</summary>
     public static string? Library => WebKit.LibraryName;
 
+    public static bool IsRunning => _thread is { IsAlive: true } && _error is null;
+
     public static bool EnsureStarted(out string error)
     {
         lock (Gate)
@@ -396,11 +416,15 @@ internal static class GObject
     public static void DisconnectByData(IntPtr instance, IntPtr data) => g_signal_handlers_disconnect_matched(instance, 16, 0, 0, IntPtr.Zero, IntPtr.Zero, data);
 }
 
+/// <summary>Which JavaScript evaluation API WebKitGTK exports at runtime.</summary>
+internal enum WebKitJsMode { None, Evaluate, Run }
+
 /// <summary>WebKitGTK, bound at run time: 4.1 (GTK 3 + libsoup 3) first, then 4.0 (libsoup 2). Never both in one process.</summary>
 internal static unsafe class WebKit
 {
     internal static readonly string[] Candidates = ["libwebkit2gtk-4.1.so.0", "libwebkit2gtk-4.0.so.37"];
     public static string? LibraryName { get; private set; }
+    internal static WebKitJsMode JsMode { get; private set; }
 
     private static delegate* unmanaged<IntPtr> _newEphemeral;
     private static delegate* unmanaged<IntPtr, IntPtr> _newWithContext, _newRelated;
@@ -408,6 +432,11 @@ internal static unsafe class WebKit
     private static delegate* unmanaged<IntPtr, void> _goBack, _goForward, _reload, _use, _ignore;
     private static delegate* unmanaged<IntPtr, int> _canGoBack, _canGoForward;
     private static delegate* unmanaged<IntPtr, IntPtr> _getUri, _navAction, _actionRequest, _requestUri;
+    private static delegate* unmanaged<IntPtr, byte*, nint, byte*, byte*, IntPtr, IntPtr, IntPtr, void> _evaluateJs;
+    private static delegate* unmanaged<IntPtr, byte*, IntPtr, IntPtr, IntPtr, void> _runJs;
+
+    internal static WebKitJsMode ChooseJsMode(bool hasEvaluate, bool hasRun)
+        => hasEvaluate ? WebKitJsMode.Evaluate : hasRun ? WebKitJsMode.Run : WebKitJsMode.None;
 
     public static void Load()
     {
@@ -431,6 +460,31 @@ internal static unsafe class WebKit
         _navAction = (delegate* unmanaged<IntPtr, IntPtr>)F("webkit_navigation_policy_decision_get_navigation_action");
         _actionRequest = (delegate* unmanaged<IntPtr, IntPtr>)F("webkit_navigation_action_get_request");
         _requestUri = (delegate* unmanaged<IntPtr, IntPtr>)F("webkit_uri_request_get_uri");
+        var hasEval = NativeLibrary.TryGetExport(lib, "webkit_web_view_evaluate_javascript", out var evalPtr);
+        var hasRun = NativeLibrary.TryGetExport(lib, "webkit_web_view_run_javascript", out var runPtr);
+        _evaluateJs = hasEval ? (delegate* unmanaged<IntPtr, byte*, nint, byte*, byte*, IntPtr, IntPtr, IntPtr, void>)evalPtr : null;
+        _runJs = hasRun ? (delegate* unmanaged<IntPtr, byte*, IntPtr, IntPtr, IntPtr, void>)runPtr : null;
+        JsMode = ChooseJsMode(hasEval, hasRun);
+    }
+
+    public static bool TryRunScript(IntPtr view, string script)
+    {
+        if (view == IntPtr.Zero || JsMode == WebKitJsMode.None) return false;
+        var bytes = System.Text.Encoding.UTF8.GetBytes(script + "\0");
+        fixed (byte* p = bytes)
+        {
+            if (JsMode == WebKitJsMode.Evaluate && _evaluateJs != null)
+            {
+                _evaluateJs(view, p, bytes.Length - 1, null, null, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                return true;
+            }
+            if (JsMode == WebKitJsMode.Run && _runJs != null)
+            {
+                _runJs(view, p, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                return true;
+            }
+        }
+        return false;
     }
 
     public static IntPtr NewEphemeralContext() => _newEphemeral();

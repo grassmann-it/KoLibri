@@ -130,6 +130,7 @@ public partial class MainWindow
 
         if (_encounterActionsGrid is not null)
             _encounterActionsGrid.SelectionChanged += (_, _) => UpdateEncounterActions();
+        WireMoodEditor();
         UpdateEncounterActions();
         WireDecisionPanel();
         if (_adventuresView is not null)
@@ -220,6 +221,15 @@ public partial class MainWindow
         {
             UpdateEncounterStatus($"Auto-combat farm settings (Settings → Combat): {farmError}");
             return;
+        }
+        if (_autoCombat.MaintainMood && _moodEditor is not null)
+        {
+            if (!_moodEditor.TryBuildProfile(out var moodProfile, out var moodError))
+            {
+                UpdateEncounterStatus($"Mood settings: {moodError}");
+                return;
+            }
+            farm = farm! with { Mood = moodProfile, MoodGameData = _accounts.Client.Data };
         }
         job = job with { CombatRules = _autoCombat.BuildBatchPolicy(), Farm = farm };
         _locationPicker?.MarkUsed(row.LocationId);
@@ -419,6 +429,7 @@ public partial class MainWindow
         SetEnabled("EncounterFightButton", canFight);
         SetEnabled("CombatRunButton", canFight);
         SetEnabled("EncounterEndButton", pane?.IsOperating == true || session is { IsSessionActive: true } or { HasRemainingTurns: true });
+        UpdateMoodApplyButton(idle, session);
 
         void SetEnabled(string name, bool enabled)
         {
@@ -455,5 +466,194 @@ public partial class MainWindow
             $"{entry.At:HH:mm:ss} {entry.Kind} {entry.Status} {entry.StopReason}");
         _encounterStepLogText.Text = string.Join("\n",
             new[] { session.LastEncounterSummary }.OfType<string>().Concat(lines));
+    }
+
+    // ------------------------------------------------------------------ mood editor
+
+    private MoodEditorViewModel? _moodEditor;
+    private CancellationTokenSource? _moodApplyCts;
+    private bool _moodApplying;
+    private bool _syncingMoodCheck;
+
+    private string MoodStateRoot()
+        => _accounts.Client.Options.StateDirectory ?? MoodStore.DefaultRoot();
+
+    private void WireMoodEditor()
+    {
+        _moodEditor = new MoodEditorViewModel(MoodStateRoot(), _catalog ?? _encounterBrowser?.Catalog, _accounts.Client.Data);
+        _moodEditor.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(MoodEditorViewModel.StatusMessage))
+                SyncMoodStatusText();
+        };
+
+        if (this.FindControl<ItemsControl>("MoodRowsControl") is { } rows)
+        {
+            rows.ItemsSource = _moodEditor.Rows;
+            rows.AddHandler(Button.ClickEvent, (_, e) =>
+            {
+                if (e.Source is Button { Tag: MoodRowViewModel row })
+                {
+                    _moodEditor.RemoveRow(row);
+                    e.Handled = true;
+                }
+            });
+        }
+
+        if (this.FindControl<CheckBox>("MaintainMoodCheck") is { } check)
+        {
+            _syncingMoodCheck = true;
+            check.IsChecked = _autoCombat.MaintainMood;
+            _syncingMoodCheck = false;
+            check.IsCheckedChanged += (_, _) =>
+            {
+                if (_syncingMoodCheck) return;
+                _autoCombat.MaintainMood = check.IsChecked == true;
+                SaveMoodToggleSetting();
+            };
+            _autoCombat.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(AutoCombatViewModel.MaintainMood))
+                {
+                    _syncingMoodCheck = true;
+                    check.IsChecked = _autoCombat.MaintainMood;
+                    _syncingMoodCheck = false;
+                }
+                else if (e.PropertyName == nameof(AutoCombatViewModel.MoodProfile))
+                {
+                    ReloadMoodForSelectedRole();
+                }
+            };
+        }
+
+        if (this.FindControl<Button>("MoodAddButton") is { } add)
+            add.Click += (_, _) => _moodEditor.AddRow();
+        if (this.FindControl<Button>("MoodSaveButton") is { } save)
+            save.Click += (_, _) => _moodEditor.Save();
+        if (this.FindControl<Button>("MoodPreviewButton") is { } preview)
+            preview.Click += (_, _) => _moodEditor.Preview(_lastCharpaneStatus, CachedInventoryForMoodPreview());
+        if (this.FindControl<Button>("MoodApplyNowButton") is { } apply)
+            apply.Click += async (_, _) => await ApplyMoodNowAsync();
+
+        ReloadMoodForSelectedRole();
+    }
+
+    private void ReloadMoodForSelectedRole()
+    {
+        if (_moodEditor is null) return;
+        _moodEditor.LoadForRole(_selectedRole, _autoCombat.MoodProfile);
+        SyncMoodStatusText();
+    }
+
+    private void SyncMoodStatusText()
+    {
+        if (this.FindControl<TextBlock>("MoodStatusText") is { } text && _moodEditor is not null)
+            text.Text = _moodEditor.StatusMessage;
+    }
+
+    private void CancelMoodApply()
+    {
+        var cts = _moodApplyCts;
+        _moodApplyCts = null;
+        try { cts?.Cancel(); } catch { }
+    }
+
+    private void UpdateMoodApplyButton(bool idle, EncounterBrowserSessionViewModel? session)
+    {
+        if (this.FindControl<Button>("MoodApplyNowButton") is not { } button) return;
+        var problem = AdventureLoginProblem()
+            ?? (!idle ? "Wait for the current adventure operation to finish."
+                : session is { IsSessionActive: true } ? "Resolve the open encounter before applying mood."
+                : _moodApplying ? "Mood is already being applied."
+                : null);
+        button.IsEnabled = problem is null;
+        ToolTip.SetTip(button, problem ?? "Cast/use any mood buffs below their minimum turns now.");
+        Avalonia.Automation.AutomationProperties.SetHelpText(button, problem ?? "Apply mood now");
+    }
+
+    private Inventory? CachedInventoryForMoodPreview()
+    {
+        if (_inventory?.LoadedAt is not { } loadedAt) return null;
+        var items = new List<InventoryItem>();
+        foreach (var row in _inventory.AllItems)
+        {
+            if (int.TryParse(row.ItemId, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var id) && id > 0)
+                items.Add(new InventoryItem(new ItemRef(id), row.Name, row.Quantity));
+        }
+        return new Inventory(items, loadedAt);
+    }
+
+    private void SaveMoodToggleSetting()
+    {
+        try
+        {
+            var fresh = _settingsStore.Load();
+            fresh.Combat = fresh.Combat with { MaintainMood = _autoCombat.MaintainMood, MoodProfile = _autoCombat.MoodProfile };
+            _settingsStore.Save(fresh);
+            _settings.Combat = fresh.Combat;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _moodEditor!.StatusMessage = $"Could not save mood setting: {ex.Message}";
+        }
+    }
+
+    private async Task ApplyMoodNowAsync()
+    {
+        if (_moodEditor is null || _moodApplying) return;
+        if (AdventureLoginProblem() is { } loginProblem)
+        {
+            _moodEditor.StatusMessage = loginProblem;
+            UpdateEncounterActions();
+            return;
+        }
+        if (_encounterBrowser is { IsOperating: true } || _encounterBrowser?.Session is { IsSessionActive: true })
+        {
+            _moodEditor.StatusMessage = "Resolve the open encounter before applying mood.";
+            UpdateEncounterActions();
+            return;
+        }
+        if (!_moodEditor.TryBuildProfile(out var profile, out var error))
+        {
+            _moodEditor.HasError = true;
+            _moodEditor.StatusMessage = error!;
+            return;
+        }
+        if (profile!.Entries.Count == 0)
+        {
+            _moodEditor.StatusMessage = "Mood is empty; nothing to apply.";
+            return;
+        }
+
+        var role = _selectedRole;
+        CancelMoodApply();
+        using var localCts = new CancellationTokenSource();
+        _moodApplyCts = localCts;
+        _moodApplying = true;
+        UpdateEncounterActions();
+        try
+        {
+            await RunBusyOperationAsync("Applying mood", async busyToken =>
+            {
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(busyToken, localCts.Token);
+                var session = await _live.RequireSessionAsync(role, "apply mood", linked.Token);
+                if (role != _selectedRole) return;
+                var result = await MoodExecutor.ApplyNowAsync(session, profile, ct: linked.Token);
+                if (role != _selectedRole) return;
+                _moodEditor.HasError = !result.Satisfied;
+                _moodEditor.StatusMessage = result.Satisfied
+                    ? result.Steps.Count == 0
+                        ? "Mood already satisfied (0 steps needed)."
+                        : $"Mood satisfied ({result.Steps.Count} step(s) executed)."
+                    : result.StopReason ?? "Mood apply stopped before all buffs were active.";
+                SetStatus(_moodEditor.StatusMessage);
+            }, forceSidebarRefresh: true);
+        }
+        finally
+        {
+            if (ReferenceEquals(_moodApplyCts, localCts)) _moodApplyCts = null;
+            _moodApplying = false;
+            UpdateEncounterActions();
+        }
     }
 }

@@ -30,4 +30,45 @@ public sealed class BrowserNavigationPolicyTests
         Assert.Null(BrowserNavigationPolicy.ResolveTyped(o, "/__kolibri/enter?t=x"));
         Assert.Null(BrowserNavigationPolicy.ResolveTyped(o, "/../x"));
     }
+
+    [Theory]
+    [InlineData("/main.php", true)]
+    [InlineData("/adventure.php?snarfblat=113", true)]
+    [InlineData("/campground.php", true)]
+    [InlineData("/inventory.php?which=2", true)]
+    [InlineData("//evil/x", false)]
+    [InlineData("/\\evil", false)]
+    [InlineData("https://evil/x", false)]
+    [InlineData("javascript:x", false)]
+    [InlineData("main.php", false)]
+    [InlineData("", false)]
+    [InlineData("/a\"b", false)]
+    [InlineData("/a'b", false)]
+    [InlineData("/a<b", false)]
+    [InlineData("/a>b", false)]
+    [InlineData("/a`b", false)]
+    [InlineData("/a%0d%0ab", false)]
+    [InlineData("/a%00", false)]
+    [InlineData("/ä", false)]
+    [InlineData("/__kolibri/enter", false)]
+    [InlineData("/game.php", false)]
+    [InlineData("/GAME.PHP?x=1", false)]
+    public void IsValidMainpaneTarget_matches_strict_relay_rules(string value, bool expected)
+        => Assert.Equal(expected, BrowserNavigationPolicy.IsValidMainpaneTarget(value));
+
+    [Fact]
+    public void FramesetPath_and_MainpaneScript_encode_safely_without_token()
+    {
+        Assert.Equal("/game.php", BrowserNavigationPolicy.FramesetPath("/game.php"));
+        Assert.Equal("/game.php?__kolibri_mainpane=%2Finventory.php%3Fwhich%3D2",
+            BrowserNavigationPolicy.FramesetPath("/inventory.php?which=2"));
+        Assert.Throws<ArgumentException>(() => BrowserNavigationPolicy.FramesetPath("//evil/x"));
+
+        var script = BrowserNavigationPolicy.MainpaneScript("/adventure.php?snarfblat=113");
+        Assert.Contains("window.frames['mainpane']", script);
+        Assert.Contains("location.href='/game.php?__kolibri_mainpane='", script);
+        Assert.Contains("\"/adventure.php?snarfblat=113\"", script);
+        Assert.DoesNotContain("__kolibri/enter", script);
+        Assert.Throws<ArgumentException>(() => BrowserNavigationPolicy.MainpaneScript("/game.php"));
+    }
 }

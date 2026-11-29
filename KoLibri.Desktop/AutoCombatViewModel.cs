@@ -50,6 +50,8 @@ public sealed class AutoCombatViewModel : DesktopViewModel
     private bool _stopOnTurtle;
     private bool _useChoiceDefaults = true;
     private string _choiceOverridesText = string.Empty;
+    private bool _maintainMood;
+    private string _moodProfile = MoodStore.DefaultProfileName;
 
     public AutoCombatViewModel(KoLmafiaCatalog? catalog = null)
     {
@@ -91,6 +93,8 @@ public sealed class AutoCombatViewModel : DesktopViewModel
         StopOnTurtle = settings.StopOnTurtle;
         UseChoiceDefaults = settings.UseChoiceDefaults;
         ChoiceOverridesText = settings.ChoiceOverridesText;
+        MaintainMood = settings.MaintainMood;
+        MoodProfile = string.IsNullOrWhiteSpace(settings.MoodProfile) ? MoodStore.DefaultProfileName : settings.MoodProfile;
     }
 
     public void RestoreSelection(DesktopCombatSettings settings)
@@ -131,7 +135,9 @@ public sealed class AutoCombatViewModel : DesktopViewModel
             StopMonsterName = StopMonsterName,
             StopOnTurtle = StopOnTurtle,
             UseChoiceDefaults = UseChoiceDefaults,
-            ChoiceOverridesText = ChoiceOverridesText
+            ChoiceOverridesText = ChoiceOverridesText,
+            MaintainMood = MaintainMood,
+            MoodProfile = string.IsNullOrWhiteSpace(MoodProfile) ? MoodStore.DefaultProfileName : MoodProfile
         };
     }
 
@@ -271,6 +277,20 @@ public sealed class AutoCombatViewModel : DesktopViewModel
     {
         get => _choiceOverridesText;
         set => SetFarm(ref _choiceOverridesText, value ?? string.Empty);
+    }
+
+    /// <summary>Maintain the account's saved mood profile between adventure turns.</summary>
+    public bool MaintainMood
+    {
+        get => _maintainMood;
+        set => SetFarm(ref _maintainMood, value);
+    }
+
+    /// <summary>Which mood profile to maintain during adventure runs (defaults to <c>default</c>).</summary>
+    public string MoodProfile
+    {
+        get => _moodProfile;
+        set => SetFarm(ref _moodProfile, string.IsNullOrWhiteSpace(value) ? MoodStore.DefaultProfileName : value.Trim());
     }
 
     /// <summary>Why the farm settings cannot be used (null when they are valid).</summary>

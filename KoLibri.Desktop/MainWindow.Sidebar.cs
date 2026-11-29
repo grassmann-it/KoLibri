@@ -18,9 +18,11 @@ public sealed partial class MainWindow
     private readonly Dictionary<AccountRole, KolibriSession> _confirmedSessions = new();
     private KolibriSession? _adventureLogin;
     private string? _adventureLoginProblem;
+    private Status? _lastCharpaneStatus;
 
     private void ShowCharpane(CharpaneState state, Status? status = null)
     {
+        _lastCharpaneStatus = status;
         _charpaneView?.Show(state);
         _skillsEffectsModel?.ApplyStatus(status);
         if (_inventory is not null)
@@ -104,6 +106,7 @@ public sealed partial class MainWindow
         if (this.FindControl<Button>("SignInButton") is { } signIn) signIn.IsVisible = false;
         _adventureLogin = null;
         _adventureLoginProblem = null;
+        _lastCharpaneStatus = null;
         _skillsEffectsModel?.ApplyStatus(null);
         if (_inventory is not null)
             _inventory.ActiveEffects = null;
@@ -142,6 +145,7 @@ public sealed partial class MainWindow
         if (_adventureLogin?.IsExpired != true) return;
         _adventureLogin = null;
         _adventureLoginProblem = "The KoL session has expired. Sign in again in Settings.";
+        _lastCharpaneStatus = null;
         _skillsEffectsModel?.ApplyStatus(null);
         if (_inventory is not null)
             _inventory.ActiveEffects = null;
