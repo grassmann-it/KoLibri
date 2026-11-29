@@ -27,7 +27,7 @@ public partial class MainWindow
             _encounterBrowser.Initialise(catalogDir, tokenDirectory);
             _encounterBrowser.SelectAccount(_selectedRole);
             _encounterBrowser.OperationChanged += UpdateEncounterActions;
-            _encounterBrowser.RefreshSidebarAfterOperationAsync = () => RefreshSidebarAsync(forceRefresh: true);
+            _encounterBrowser.RefreshSidebarAfterOperationAsync = token => RefreshSidebarAsync(forceRefresh: true, token);
         }
         catch (Exception exception)
         {

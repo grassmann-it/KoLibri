@@ -1,3 +1,4 @@
+using System.Net;
 using Avalonia.Controls;
 using Avalonia.Threading;
 
@@ -24,34 +25,35 @@ public sealed partial class MainWindow
     }
 
     /// <summary>Reloads the pane for the selected account; never throws.</summary>
-    private Task RefreshSidebarAsync(bool forceRefresh = false)
+    private Task RefreshSidebarAsync(bool forceRefresh = false, CancellationToken cancellationToken = default)
     {
         if (!Dispatcher.UIThread.CheckAccess())
-            return Dispatcher.UIThread.InvokeAsync(() => RefreshSidebarAsync(forceRefresh));
+            return Dispatcher.UIThread.InvokeAsync(() => RefreshSidebarAsync(forceRefresh, cancellationToken));
+        if (cancellationToken.IsCancellationRequested) return Task.CompletedTask;
 
         // A navigation refresh can use the fresh snapshot already being fetched for an action.
-        if (!forceRefresh && _forcedSidebarRefresh is { IsCompleted: false } pending) return pending;
-        var refresh = LoadSidebarAsync(forceRefresh);
+        if (!forceRefresh && !cancellationToken.CanBeCanceled && _forcedSidebarRefresh is { IsCompleted: false } pending)
+            return pending;
+        var refresh = LoadSidebarAsync(forceRefresh, cancellationToken);
         if (forceRefresh) _forcedSidebarRefresh = refresh;
         return refresh;
     }
 
-    private async Task LoadSidebarAsync(bool forceRefresh)
+    private async Task LoadSidebarAsync(bool forceRefresh, CancellationToken cancellationToken)
     {
         var version = ++_sidebarVersion;
         var role = _selectedRole;
-        KolibriSession? session = null;
         try
         {
-            session = await _live.SessionAsync(role);
-            var status = session is null ? null : await session.Character.GetStatusAsync(forceRefresh);
+            var session = await _live.SessionAsync(role, cancellationToken);
+            var status = session is null ? null : await session.Character.GetStatusAsync(forceRefresh, cancellationToken);
             var problem = status is not null ? null
-                : await _accounts.FindAsync(role) is { SessionExpiresAt: not null } or { HasSession: true }
+                : await _accounts.FindAsync(role, cancellationToken) is { SessionExpiresAt: not null } or { HasSession: true }
                     ? "The KoL session has expired. Sign in again in Settings."
                     : $"Sign in as {role} under Settings → Accounts.";
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (version != _sidebarVersion) return;
+                if (version != _sidebarVersion || cancellationToken.IsCancellationRequested) return;
                 UpdateHeaderSession(session);
                 _adventureLogin = status is null ? null : session;
                 _adventureLoginProblem = problem;
@@ -60,12 +62,16 @@ public sealed partial class MainWindow
                 else ShowCharpane(CharpaneState.FromStatus(status, role.ToString()), status);
             });
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The operation ended while its final status was being read.
+        }
         catch (Exception exception)
         {
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (version != _sidebarVersion) return;
-                UpdateHeaderSession(session ?? _headerSession);
+                if (version != _sidebarVersion || cancellationToken.IsCancellationRequested) return;
+                UpdateHeaderSession(IsTransientSidebarError(exception) ? _headerSession : null);
                 _adventureLogin = null;
                 _adventureLoginProblem = CharpaneState.DescribeError(exception);
                 UpdateEncounterActions();
@@ -74,6 +80,17 @@ public sealed partial class MainWindow
             });
         }
     }
+
+    private static bool IsTransientSidebarError(Exception exception) => exception switch
+    {
+        SessionExpiredException => false,
+        HttpRequestException { StatusCode: { } status } =>
+            status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests || (int)status >= 500,
+        HttpRequestException or OperationCanceledException or TimeoutException or IOException => true,
+        UnexpectedPageException { Page.Kind: PageKind.Maintenance or PageKind.TooFast } => true,
+        KolibriException { InnerException: { } cause } => IsTransientSidebarError(cause),
+        _ => false
+    };
 
     private void InvalidateAdventureLogin()
     {

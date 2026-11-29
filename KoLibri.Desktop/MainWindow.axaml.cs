@@ -581,7 +581,12 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         }
         finally
         {
-            if (forceSidebarRefresh) await RefreshSidebarAsync(forceRefresh: true);
+            if (forceSidebarRefresh)
+            {
+                await RefreshSidebarAsync(forceRefresh: true, cancellation.Token);
+                if (cancellation.IsCancellationRequested && string.Equals(_statusText?.Text, "Cancelling…", StringComparison.Ordinal))
+                    SetStatus("Character pane refresh cancelled.");
+            }
             if (ReferenceEquals(_refreshCancellation, cancellation))
                 _refreshCancellation = null;
             SetBusy(false);

@@ -309,7 +309,8 @@ namespace KoLibri
                 result = await ActAsync(() => read(Reader)).ConfigureAwait(false);
             }
             if (result is CoreSpiel.KoLStatusSnapshot { IsStale: true } or CoreSpiel.KoLInventorySnapshot { IsStale: true })
-                throw new KolibriException("KoL could not be read just now; only an older copy is available, so nothing is assumed.");
+                throw new KolibriException("KoL could not be read just now; only an older copy is available, so nothing is assumed.",
+                    (result as CoreSpiel.KoLStatusSnapshot)?.RefreshFailure);
             if (result is CoreSpiel.KoLStatusSnapshot { PlayerId: { Length: > 0 } playerId })
                 _observedPlayerId = playerId;
             return result;

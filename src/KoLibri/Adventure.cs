@@ -666,23 +666,24 @@ namespace KoLibri
         // ------------------------------------------------------------------ parsing
 
         private static readonly Regex AcquireItem = new(
-            @"You acquire (?:(?<single>an item)|(?<n>[\d,]+) items?)?:?\s*(?:<[^>]+>\s*)*<b>(?<name>[^<]+)</b>(?:\s*\((?<count>[\d,]+)\))?",
+            @"You acquire (?:(?<single>an item)|(?:(?<n>[\d,]+) )?items?)?:?\s*(?:<[^>]+>\s*)*<b>(?<name>[^<]+)</b>(?:\s*\((?<count>[\d,]+)\))?",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex GainMeat = new(@"You gain (?<n>[\d,]+) Meat", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex Title = new(@"<b>(?<t>[^<]{2,120})</b>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private (InventoryItem[] Items, long Meat) Loot(string html)
         {
+            var data = _session.Client.Data;
             var items = new List<InventoryItem>();
             foreach (Match match in AcquireItem.Matches(html))
             {
-                var name = WebUtility.HtmlDecode(match.Groups["name"].Value).Trim();
-                var count = ParseInt(match.Groups["count"].Value) ?? ParseInt(match.Groups["n"].Value);
-                var item = _session.Client.Data.FindItem(name);
+                var (name, inlineCount) = CoreSpiel.DropTracker.SplitTrailingQuantity(WebUtility.HtmlDecode(match.Groups["name"].Value).Trim());
+                var count = ParseInt(match.Groups["count"].Value) ?? inlineCount ?? ParseInt(match.Groups["n"].Value);
+                var item = data.FindItem(name) ?? data.FindPluralItem(name);
                 if (count is null && item is null && !match.Groups["single"].Success)
                 {
                     (name, count) = CoreSpiel.DropTracker.SplitLeadingQuantity(name);
-                    if (count is not null) item = _session.Client.Data.FindItem(name);
+                    if (count is not null) item = data.FindItem(name) ?? data.FindPluralItem(name);
                 }
                 items.Add(new InventoryItem(item?.Item ?? new ItemRef(0), name, count ?? 1));
             }

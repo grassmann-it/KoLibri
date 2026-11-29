@@ -49,16 +49,9 @@ public static class DropTracker
                 : match.Groups["italic"].Success ? match.Groups["italic"].Value
                 : match.Groups["plain"].Value;
             raw = TagPattern.Replace(raw, " ");
-            var name = WebUtility.HtmlDecode(raw).Trim();
-            var trailing = TrailingQuantityPattern.Match(name);
-            var quantity = ReadQuantity(trailing);
-            if (quantity is not null) name = name[..trailing.Index].TrimEnd();
-            if (!match.Groups["single"].Success)
-            {
-                var (item, leadingQuantity) = SplitLeadingQuantity(name);
-                name = item;
-                quantity ??= leadingQuantity;
-            }
+            var (name, quantity) = SplitTrailingQuantity(WebUtility.HtmlDecode(raw).Trim());
+            if (quantity is null && !match.Groups["single"].Success)
+                (name, quantity) = SplitLeadingQuantity(name);
             if (name.Length > 0) drops.Add(new QuestDrop { ItemName = name, Quantity = quantity ?? 1 });
         }
         return drops;
@@ -69,6 +62,13 @@ public static class DropTracker
         var match = LeadingQuantityPattern.Match(name);
         var quantity = ReadQuantity(match);
         return quantity is null ? (name, null) : (name[match.Length..], quantity);
+    }
+
+    internal static (string Name, int? Quantity) SplitTrailingQuantity(string name)
+    {
+        var match = TrailingQuantityPattern.Match(name);
+        var quantity = ReadQuantity(match);
+        return quantity is null ? (name, null) : (name[..match.Index].TrimEnd(), quantity);
     }
 
     private static int? ReadQuantity(Match match)

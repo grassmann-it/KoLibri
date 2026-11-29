@@ -7,33 +7,44 @@ using Xunit;
 
 namespace KoLibri.Tests.Desktop;
 
-public sealed class DesktopDailyControlsTests
+public sealed partial class DesktopDailyControlsTests
 {
-    [Fact]
-    public async Task Daily_controls_validate_cargo_autosave_and_adventure_buttons_follow_the_selected_session()
-    {
-        if (Environment.GetEnvironmentVariable("KOLIBRI_RUN_X11_REPLAY") != "1")
-            return; // Needs a private Xvfb; see the X11 replay tests.
+    private static readonly Lazy<Task> AvaloniaReady = new(StartAvalonia);
 
+    private sealed class X11Fact : FactAttribute
+    {
+        public X11Fact()
+        {
+            if (Environment.GetEnvironmentVariable("KOLIBRI_RUN_X11_REPLAY") != "1")
+                Skip = "Run under Xvfb with KOLIBRI_RUN_X11_REPLAY=1.";
+        }
+    }
+
+    [X11Fact]
+    public Task Daily_controls_validate_cargo_autosave_and_adventure_buttons_follow_the_selected_session()
+        => RunOnAvaloniaAsync(CheckAsync);
+
+    private static async Task RunOnAvaloniaAsync(Func<Task> check)
+    {
+        await AvaloniaReady.Value.WaitAsync(TimeSpan.FromSeconds(20));
+        await Dispatcher.UIThread.InvokeAsync(check).WaitAsync(TimeSpan.FromMinutes(2));
+    }
+
+    private static Task StartAvalonia()
+    {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var uiThread = new Thread(() =>
         {
             try
             {
                 AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
-                using var stop = new CancellationTokenSource();
-                Dispatcher.UIThread.Post(async () =>
-                {
-                    try { await CheckAsync(); completion.SetResult(); }
-                    catch (Exception exception) { completion.SetException(exception); }
-                    finally { stop.Cancel(); }
-                });
-                Dispatcher.UIThread.MainLoop(stop.Token);
+                Dispatcher.UIThread.Post(completion.SetResult);
+                Dispatcher.UIThread.MainLoop(CancellationToken.None);
             }
             catch (Exception exception) { completion.TrySetException(exception); }
         }) { IsBackground = true };
         uiThread.Start();
-        await completion.Task.WaitAsync(TimeSpan.FromMinutes(2));
+        return completion.Task;
     }
 
     private static async Task CheckAsync()

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using KoLibri.Core.Basis;
 
@@ -13,6 +14,8 @@ public sealed record KoLStatusSnapshot(
     DateTimeOffset FetchedAt,
     bool IsStale = false)
 {
+    internal Exception? RefreshFailure { get; init; }
+
     // Optional combat fields keep the original positional contract intact.
     // Older status endpoints may omit them; callers must then treat recovery
     // as blocked until a richer snapshot is available.
@@ -151,13 +154,19 @@ public sealed class KoLAccountReadClient : IAccountReadClient
             lock (_cacheGate) _status = snapshot;
             return snapshot;
         }
+        catch (HttpRequestException exception) when (exception.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            // The server rejected the session. A cached status cannot confirm it anymore.
+            lock (_cacheGate) _status = null;
+            throw;
+        }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
             && KoLHtmlResponseClassifier.IsActionFailure(exception, cancellationToken))
         {
             lock (_cacheGate)
             {
                 if (_status is { } stale && now - stale.FetchedAt <= _policy.MaxStale)
-                    return stale with { IsStale = true };
+                    return stale with { IsStale = true, RefreshFailure = exception };
             }
             throw;
         }
