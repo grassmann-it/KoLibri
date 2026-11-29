@@ -106,13 +106,25 @@ public sealed class ItemArbitrageExecutor
     private readonly ArbitrageSpendLedger _ledger;
     private readonly string _account;
     private readonly ItemArbitrageSettings _settings;
+    private readonly Func<string?>? _beforeSendCheck;
+    private readonly long _meatReserve;
 
-    public ItemArbitrageExecutor(KolibriSession session, ArbitrageSpendLedger ledger, string account, ItemArbitrageSettings settings)
+    public ItemArbitrageExecutor(
+        KolibriSession session,
+        ArbitrageSpendLedger ledger,
+        string account,
+        ItemArbitrageSettings settings,
+        Func<string?>? beforeSendCheck = null,
+        long? meatReserveOverride = null)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));
         _account = string.IsNullOrWhiteSpace(account) ? "default" : account;
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _beforeSendCheck = beforeSendCheck;
+        if (meatReserveOverride is < 0)
+            throw new ArgumentOutOfRangeException(nameof(meatReserveOverride), "Meat reserve override must not be negative.");
+        _meatReserve = meatReserveOverride ?? _settings.MeatReserve;
     }
 
     /// <summary>
@@ -152,24 +164,49 @@ public sealed class ItemArbitrageExecutor
     }
 
     /// <summary>Buys the planned steps, one verified purchase per step.</summary>
-    public async Task<ArbitrageRunResult> ExecuteAsync(ItemArbitragePlan plan, CancellationToken cancellationToken = default)
+    public Task<ArbitrageRunResult> ExecuteAsync(ItemArbitragePlan plan, CancellationToken cancellationToken = default)
+        => ExecuteAsync(plan, beforeSendCheck: null, cancellationToken);
+
+    /// <summary>Buys the planned steps, checking an optional <paramref name="beforeSendCheck"/> gate before every step and POST.</summary>
+    public async Task<ArbitrageRunResult> ExecuteAsync(ItemArbitragePlan plan, Func<string?>? beforeSendCheck, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(plan);
+        var effectiveCheck = CombineBeforeSendCheck(_beforeSendCheck, beforeSendCheck);
         var results = new List<ArbitrageStepResult>();
-        var stopped = false;
+        var stoppedUnclear = false;
+        string? stoppedReason = null;
         foreach (var step in plan.Steps)
         {
-            if (stopped)
+            if (stoppedUnclear)
             {
                 results.Add(new(step, ArbitrageStepStatus.Skipped, 0, 0, "Not tried: an earlier step is unclear.", Array.Empty<string>()));
                 continue;
             }
-            var result = await ExecuteStepAsync(step, cancellationToken).ConfigureAwait(false);
+            if (stoppedReason is not null)
+            {
+                results.Add(new(step, ArbitrageStepStatus.NotSent, 0, 0, FormatBeforeSendMessage(stoppedReason), new[] { stoppedReason }));
+                continue;
+            }
+            var result = await ExecuteStepAsync(step, effectiveCheck, cancellationToken).ConfigureAwait(false);
             results.Add(result);
-            if (result.Status == ArbitrageStepStatus.Unclear) stopped = true;
+            if (result.Status == ArbitrageStepStatus.Unclear) stoppedUnclear = true;
+            else if (result.Status == ArbitrageStepStatus.NotSent && result.Reasons.Contains("KolDayChanged", StringComparer.Ordinal))
+                stoppedReason = "KolDayChanged";
         }
         return new ArbitrageRunResult(true, results);
     }
+
+    private static Func<string?>? CombineBeforeSendCheck(Func<string?>? first, Func<string?>? second) => (first, second) switch
+    {
+        (null, null) => null,
+        (not null, null) => first,
+        (null, not null) => second,
+        _ => () => first() ?? second()
+    };
+
+    private static string FormatBeforeSendMessage(string reason) => reason == "KolDayChanged"
+        ? "KoL game day rolled over during execution; nothing was sent."
+        : $"Stopped before send ({reason}); nothing was sent.";
 
     private async Task<(string Reason, string Message)?> CheckAsync(ArbitrageStep step, long plannedInRun, CancellationToken ct)
     {
@@ -183,12 +220,18 @@ public sealed class ItemArbitrageExecutor
         if (listing.UnitPrice != step.UnitPrice)
             return ("PriceChanged", string.Create(CultureInfo.InvariantCulture, $"The price moved from {step.UnitPrice:N0} to {listing.UnitPrice:N0}; nothing was sent."));
         if (listing.QuantityKnown && listing.Quantity < step.Quantity) return ("InsufficientStock", "Not enough stock left.");
+        if (!listing.LimitKnown && step.Quantity > ArbitrageLimits.UnknownLimitUnits)
+            return ("LimitUnknown", string.Create(CultureInfo.InvariantCulture,
+                $"The store's daily limit could not be read and planned quantity {step.Quantity} exceeds {ArbitrageLimits.UnknownLimitUnits}; nothing was sent."));
+        if (listing.LimitPerDay is >= 0 and var lim && step.Quantity > lim)
+            return ("LimitChanged", string.Create(CultureInfo.InvariantCulture,
+                $"The store's daily limit is now {lim} per day, below planned quantity {step.Quantity}; nothing was sent."));
         var status = await _session.Character.GetStatusAsync(refresh: true, ct).ConfigureAwait(false);
         long remainingAfterStep;
         try { remainingAfterStep = checked(status.Meat - plannedInRun - step.Total); }
         catch (OverflowException) { remainingAfterStep = -1; }
-        if (remainingAfterStep < _settings.MeatReserve)
-            return ("MeatReserve", string.Create(CultureInfo.InvariantCulture, $"Buying would leave less than the reserve of {_settings.MeatReserve:N0} meat."));
+        if (remainingAfterStep < _meatReserve)
+            return ("MeatReserve", string.Create(CultureInfo.InvariantCulture, $"Buying would leave less than the reserve of {_meatReserve:N0} meat."));
         bool fits;   // own open reservations and the earlier steps of this preview count too
         try { fits = checked(_ledger.CountedToday(_account) + plannedInRun + step.Total) <= _settings.Budget; }
         catch (OverflowException) { fits = false; }
@@ -197,10 +240,16 @@ public sealed class ItemArbitrageExecutor
         return null;
     }
 
-    private async Task<ArbitrageStepResult> ExecuteStepAsync(ArbitrageStep step, CancellationToken ct)
+    private async Task<ArbitrageStepResult> ExecuteStepAsync(ArbitrageStep step, Func<string?>? beforeSendCheck, CancellationToken ct)
     {
+        if (beforeSendCheck?.Invoke() is { } earlyReason)
+            return new(step, ArbitrageStepStatus.NotSent, 0, 0, FormatBeforeSendMessage(earlyReason), new[] { earlyReason });
+
         var problem = await CheckAsync(step, 0, ct).ConfigureAwait(false);
         if (problem is { } p) return new(step, ArbitrageStepStatus.NotSent, 0, 0, p.Message, new[] { p.Reason });
+
+        if (beforeSendCheck?.Invoke() is { } preReserveReason)
+            return new(step, ArbitrageStepStatus.NotSent, 0, 0, FormatBeforeSendMessage(preReserveReason), new[] { preReserveReason });
 
         // Reserved (and written to disk) before the purchase; settled only once KoL and the inventory prove it.
         if (!_ledger.TryReserve(_account, step.Total, _settings.Budget, out var reservation, out var ledgerError))
@@ -208,16 +257,22 @@ public sealed class ItemArbitrageExecutor
 
         var itemId = int.Parse(step.ItemId, CultureInfo.InvariantCulture);
         var storeId = int.Parse(step.StoreId, CultureInfo.InvariantCulture);
-        var order = new PurchaseOrder(itemId, step.Quantity, step.UnitPrice) { MeatReserve = _settings.MeatReserve };
+        var order = new PurchaseOrder(itemId, step.Quantity, step.UnitPrice) { MeatReserve = _meatReserve };
         var quote = new PurchaseQuote(order,
             new[] { new MallListing(storeId, step.StoreName ?? step.StoreId, itemId, step.UnitPrice, step.Quantity, step.DailyLimit) },
             step.Total, DateTimeOffset.UtcNow) { PlannedQuantity = step.Quantity };
         PurchaseResult result;
         var mayHaveSent = false;
+        string? preSendDenyReason = null;
         try
         {
             result = await _session.Mall.BuyAsync(quote, _ =>
             {
+                if (beforeSendCheck?.Invoke() is { } denyReason)
+                {
+                    preSendDenyReason = denyReason;
+                    return ValueTask.FromResult(GuardDecision.Deny(FormatBeforeSendMessage(denyReason)));
+                }
                 if (!_ledger.BeginSend(ref reservation, _settings.Budget, out var error))
                     return ValueTask.FromResult(GuardDecision.Deny(error ?? "The spend ledger refused the purchase."));
                 mayHaveSent = true;
@@ -252,6 +307,10 @@ public sealed class ItemArbitrageExecutor
                     new[] { "Unclear" });
             default:
                 _ledger.Release(reservation);
+                if (preSendDenyReason is not null)
+                    return new(step, ArbitrageStepStatus.NotSent, 0, 0,
+                        string.IsNullOrWhiteSpace(message) ? FormatBeforeSendMessage(preSendDenyReason) : message,
+                        new[] { preSendDenyReason });
                 return new(step, result.Status == PurchaseStatus.NothingBought ? ArbitrageStepStatus.Rejected : ArbitrageStepStatus.NotSent, 0, 0,
                     string.IsNullOrWhiteSpace(message) ? "KoL refused the purchase." : message, new[] { result.Status.ToString() });
         }

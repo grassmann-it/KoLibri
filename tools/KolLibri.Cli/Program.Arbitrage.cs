@@ -121,6 +121,41 @@ internal static partial class KolibriCli
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoLibri");
         var (watchlistIds, _) = ArbitrageWatchlist.LoadOptional(watchlistPath, stateDir);
 
+        FileStream? executeLock = null;
+        if (execute)
+        {
+            var lockPath = Path.Combine(stateDir, $"arbitrage-scan-{role.ToString().ToLowerInvariant()}.lock");
+            try
+            {
+                Directory.CreateDirectory(stateDir);
+                executeLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException)
+            {
+                WriteJson(new
+                {
+                    command = "arbitrage scan",
+                    readOnly = false,
+                    autoBuy = true,
+                    executed = false,
+                    role = role.ToString(),
+                    locked = true,
+                    lockPath,
+                    reason = "ScanLockHeld",
+                    message = $"Another 'arbitrage scan --auto-buy --execute' run is already active for role '{role.ToString().ToLowerInvariant()}'. Nothing was sent.",
+                    unitsBought = 0,
+                    meatSpent = 0L,
+                    unclear = false
+                });
+                return 3;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                throw new InvalidOperationException($"Could not acquire scan lock '{lockPath}': {ex.Message} Nothing was sent.", ex);
+            }
+        }
+        using var _executeLock = executeLock;
+
         var auditPath = Path.Combine(stateDir, "audit.jsonl");
         using var auditJournal = execute ? new AuditJournal(auditPath) : null;
 
@@ -139,6 +174,7 @@ internal static partial class KolibriCli
         var accounts = await client.Accounts.ListAsync(ct).ConfigureAwait(false);
         var ownStoreIds = new HashSet<int>(accounts.Where(a => a.PlayerId.HasValue).Select(a => a.PlayerId!.Value));
         if (session.Account.PlayerId is { } sessionPlayerId) ownStoreIds.Add(sessionPlayerId);
+        if (status.PlayerId is { } livePlayerId) ownStoreIds.Add(livePlayerId);
         var ownStoreIdStrings = ownStoreIds.Select(id => id.ToString(CultureInfo.InvariantCulture)).ToHashSet(StringComparer.Ordinal);
         var ownStoreNames = new HashSet<string>(
             accounts.Select(a => a.PlayerName)
@@ -152,6 +188,7 @@ internal static partial class KolibriCli
         var ledger = new ArbitrageSpendLedger(Path.Combine(effectiveStateDir, "arbitrage-ledger.json"), clock);
         var spentToday = ledger.CountedToday(accountKey);
         var dayMeatStore = new ArbitrageDayMeatStore(Path.Combine(effectiveStateDir, ArbitrageDayMeatStore.DefaultFileName), clock);
+        var initialGameDay = dayMeatStore.CurrentGameDay;
         var dayStartMeat = dayMeatStore.GetOrRecord(accountKey, startMeat, spentToday, persist: execute);
 
         var universe = await ArbitrageScanner.BuildUniverseAsync(session, watchlistIds, refresh, ct).ConfigureAwait(false);
@@ -179,12 +216,67 @@ internal static partial class KolibriCli
             return 0;
         }
 
+        if (report.Budgets.DayBudgetMeat <= 0 || report.Budgets.ItemBudgetMeat <= 0 || report.Hits.Count == 0)
+        {
+            if (!execute)
+            {
+                WriteJson(new
+                {
+                    command = "arbitrage scan",
+                    readOnly = true,
+                    autoBuy = true,
+                    executed = false,
+                    role = role.ToString(),
+                    startMeat = report.StartMeat,
+                    dayStartMeat = report.DayStartMeat,
+                    budgets = report.Budgets,
+                    settings = report.Settings,
+                    universeCount = report.UniverseCount,
+                    items = report.Items,
+                    hits = report.Hits,
+                    previews = Array.Empty<object>()
+                });
+                return 0;
+            }
+
+            WriteJson(new
+            {
+                command = "arbitrage scan",
+                readOnly = false,
+                autoBuy = true,
+                executed = true,
+                role = role.ToString(),
+                startMeat = report.StartMeat,
+                dayStartMeat = report.DayStartMeat,
+                budgets = report.Budgets,
+                settings = report.Settings,
+                universeCount = report.UniverseCount,
+                items = report.Items,
+                hits = report.Hits,
+                purchases = Array.Empty<object>(),
+                executions = Array.Empty<object>(),
+                unitsBought = 0,
+                meatSpent = 0L,
+                unclear = false,
+                auditPath = effectiveAuditPath
+            });
+            return 0;
+        }
+
+        var executorBudget = Math.Clamp(report.Budgets.DayBudgetMeat, ArbitrageLimits.MinBudget, ArbitrageLimits.MaxBudget);
         var executorSettings = new ItemArbitrageSettings
         {
-            Budget = Math.Max(0, report.Budgets.DayBudgetMeat),
-            MeatReserve = report.Budgets.ReserveMeat
+            Budget = executorBudget,
+            MeatReserve = Math.Clamp(report.Budgets.ReserveMeat, ArbitrageLimits.MinMeatReserve, ArbitrageLimits.MaxMeatReserve)
         };
-        var executor = new ItemArbitrageExecutor(session, ledger, accountKey, executorSettings);
+        executorSettings.Validate();
+        Func<string?>? dayRolloverCheck = execute
+            ? () => dayMeatStore.CurrentGameDay != initialGameDay ? "KolDayChanged" : null
+            : null;
+        var executor = new ItemArbitrageExecutor(
+            session, ledger, accountKey, executorSettings,
+            beforeSendCheck: dayRolloverCheck,
+            meatReserveOverride: report.Budgets.ReserveMeat);
 
         if (!execute)
         {
@@ -235,7 +327,31 @@ internal static partial class KolibriCli
 
         foreach (var hit in report.Hits)
         {
-            var remainingDayBudget = Math.Max(0, report.Budgets.DayBudgetMeat - ledger.CountedToday(accountKey));
+            if (dayMeatStore.CurrentGameDay != initialGameDay)
+            {
+                var dayChangedSteps = (hit.Plan?.Steps ?? Array.Empty<ArbitrageStep>())
+                    .Select(step => new ArbitrageStepResult(
+                        step,
+                        ArbitrageStepStatus.NotSent,
+                        0,
+                        0,
+                        "KoL game day rolled over during execution; nothing was sent.",
+                        new[] { "KolDayChanged" }))
+                    .ToArray();
+                allSteps.AddRange(dayChangedSteps);
+                executions.Add(new
+                {
+                    itemId = hit.ItemId,
+                    name = hit.Name,
+                    unitsBought = 0,
+                    meatSpent = 0L,
+                    unclear = false,
+                    steps = dayChangedSteps
+                });
+                break;
+            }
+
+            var remainingDayBudget = Math.Max(0, executorBudget - ledger.CountedToday(accountKey));
             var allowedForItem = Math.Min(report.Budgets.ItemBudgetMeat, remainingDayBudget);
             if (allowedForItem <= 0) continue;
 
@@ -247,7 +363,7 @@ internal static partial class KolibriCli
                 ownStoreIdStrings, ownStoreNames, scanOptions);
             if (itemPlan is null || !itemPlan.HasWork) continue;
 
-            var run = await executor.ExecuteAsync(itemPlan, ct).ConfigureAwait(false);
+            var run = await executor.ExecuteAsync(itemPlan, dayRolloverCheck, ct).ConfigureAwait(false);
             allSteps.AddRange(run.Steps);
             unitsBought += run.UnitsBought;
             meatSpent = checked(meatSpent + run.MeatSpent);
@@ -284,6 +400,9 @@ internal static partial class KolibriCli
                 unclear = true;
                 break;
             }
+
+            if (run.Steps.Any(s => s.Reasons.Contains("KolDayChanged", StringComparer.Ordinal)))
+                break;
         }
 
         var hasGuardOrRefusalOrRejection = allSteps.Any(s =>

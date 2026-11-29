@@ -258,4 +258,67 @@ public sealed class ArbitrageScannerTests
         Assert.Equal("2026-11-29", store.CurrentGameDay);
         Assert.Equal(800_000, store.GetOrRecord("Mallbot", startMeat: 800_000, countedToday: 0, persist: true));
     }
+
+    [Fact]
+    public void Future_dated_pricegun_sales_do_not_count_toward_min_sales()
+    {
+        // 5 valid past sales + 6 future-dated sales (> Now) must yield Sales30d == 5 (< default minSales 8).
+        var sales = Enumerable.Range(1, 5).Select(d => (d, 100_000L, 1L))
+            .Concat(Enumerable.Range(1, 6).Select(d => (-d, 100_000L, 1L)))
+            .ToArray();
+        var item = new ArbitrageScanItemInput(2003, "Future Sales Item",
+            Offers(2003, "Future Sales Item", Listing(2003, SellerA, 20_000, qty: 3)),
+            History(2003, sales));
+
+        var report = ArbitrageScanner.Evaluate(
+            [item], startMeat: 10_000_000, dayStartMeat: 10_000_000, spentToday: 0,
+            OwnIds, OwnNames, new ArbitrageScanOptions { MinSales = 8 }, Now);
+
+        Assert.Empty(report.Hits);
+        var entry = Assert.Single(report.Items);
+        Assert.Equal(5, entry.Sales30d);
+        Assert.Equal("TooFewSales", entry.SkipReason);
+    }
+
+    [Fact]
+    public async Task Day_meat_store_fails_closed_on_corrupt_file_and_coordinates_with_lock_file()
+    {
+        var dir = Directory.CreateTempSubdirectory("kolibri-daymeat-lock-").FullName;
+        var path = Path.Combine(dir, ArbitrageDayMeatStore.DefaultFileName);
+        var clock = new FixedClock(new DateTimeOffset(2026, 11, 29, 12, 0, 0, TimeSpan.Zero));
+        var store = new ArbitrageDayMeatStore(path, clock, lockTimeoutMs: 150);
+
+        // Corrupt JSON, non-object JSON, and negative values must all fail closed (never reset to empty).
+        foreach (var badContent in new[] { "{not valid json", "null", "[]", "{\"mallbot:2026-11-29\": -5}" })
+        {
+            File.WriteAllText(path, badContent);
+            Assert.Throws<InvalidOperationException>(() =>
+                store.GetOrRecord("Mallbot", startMeat: 5_000_000, countedToday: 0, persist: true));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.GetOrRecord("Mallbot", startMeat: 5_000_000, countedToday: 0, persist: false));
+            Assert.Equal(badContent, File.ReadAllText(path));
+        }
+
+        File.Delete(path);
+
+        // Holding the cross-process lock file blocks persist: true until timeout.
+        var lockPath = path + ".lock";
+        using (var held = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Throws<InvalidOperationException>(() =>
+                store.GetOrRecord("Mallbot", startMeat: 1_000_000, countedToday: 0, persist: true));
+        }
+
+        // Concurrent persists across separate instances coordinate cleanly via the lock file.
+        var tasks = Enumerable.Range(0, 6).Select(i => Task.Run(() =>
+        {
+            var instance = new ArbitrageDayMeatStore(path, clock, lockTimeoutMs: 5_000);
+            return instance.GetOrRecord("Mallbot", startMeat: 1_000_000 + i * 100_000, countedToday: 0, persist: true);
+        })).ToArray();
+        var results = await Task.WhenAll(tasks);
+
+        // All concurrent callers observe the exact first-writer anchor and leave valid JSON on disk.
+        Assert.Single(results.Distinct());
+        Assert.Equal(results[0], store.GetOrRecord("Mallbot", startMeat: 9_999_999, countedToday: 0, persist: false));
+    }
 }

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -121,16 +122,22 @@ public static class ArbitrageWatchlist
 public sealed class ArbitrageDayMeatStore
 {
     public const string DefaultFileName = "arbitrage-day-meat.json";
+    public const int DefaultLockTimeoutMs = 10_000, MinLockTimeoutMs = 100, MaxLockTimeoutMs = 60_000;
     private const long LedgerBlockedThreshold = long.MaxValue / 8;
 
     private readonly object _gate = new();
     private readonly string? _path;
     private readonly TimeProvider _clock;
+    private readonly TimeSpan _lockTimeout;
 
-    public ArbitrageDayMeatStore(string? path, TimeProvider? clock = null)
+    public ArbitrageDayMeatStore(string? path, TimeProvider? clock = null, int lockTimeoutMs = DefaultLockTimeoutMs)
     {
+        if (lockTimeoutMs is < MinLockTimeoutMs or > MaxLockTimeoutMs)
+            throw new ArgumentOutOfRangeException(nameof(lockTimeoutMs),
+                $"The lock timeout must be {MinLockTimeoutMs}..{MaxLockTimeoutMs} ms.");
         _path = string.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path);
         _clock = clock ?? TimeProvider.System;
+        _lockTimeout = TimeSpan.FromMilliseconds(lockTimeoutMs);
     }
 
     /// <summary>The KoL game day rolls over at 03:30 UTC (20:30 Arizona), identical to <see cref="FileSpendLedger"/>.</summary>
@@ -142,34 +149,73 @@ public sealed class ArbitrageDayMeatStore
     /// <summary>
     /// Returns today's stored day-start Meat for <paramref name="account"/> if recorded; otherwise computes
     /// <c>startMeat + countedToday</c> and persists it only when <paramref name="persist"/> is true.
+    /// Fails closed with <see cref="InvalidOperationException"/> when an existing file is corrupt, unreadable,
+    /// or its cross-process lock cannot be acquired during persistence.
     /// </summary>
     public long GetOrRecord(string account, long startMeat, long countedToday, bool persist)
     {
         var normalizedAccount = NormalizeAccount(account);
-        var today = CurrentGameDay;
-        var key = $"{normalizedAccount}:{today}";
         var safeStartMeat = Math.Max(0, startMeat);
         var safeCounted = countedToday <= 0 || countedToday >= LedgerBlockedThreshold ? 0 : countedToday;
 
         lock (_gate)
         {
-            var entries = ReadEntries();
-            if (entries.TryGetValue(key, out var stored) && stored >= 0)
-                return stored;
-
-            var computed = checked(safeStartMeat + safeCounted);
-            if (persist && _path is not null)
+            FileStream? fileLock = null;
+            try
             {
-                entries[key] = computed;
-                PruneOldEntries(entries, _clock.GetUtcNow());
-                WriteEntries(entries);
+                if (persist && _path is not null)
+                    fileLock = AcquireLock();
+
+                var nowUtc = _clock.GetUtcNow();
+                var today = KolGameDay(nowUtc);
+                var key = $"{normalizedAccount}:{today}";
+
+                var entries = ReadEntries();
+                if (entries.TryGetValue(key, out var stored))
+                    return stored;
+
+                var computed = checked(safeStartMeat + safeCounted);
+                if (persist && _path is not null)
+                {
+                    entries[key] = computed;
+                    PruneOldEntries(entries, nowUtc);
+                    WriteEntries(entries);
+                }
+                return computed;
             }
-            return computed;
+            finally
+            {
+                fileLock?.Dispose();
+            }
         }
     }
 
     private static string NormalizeAccount(string account)
         => string.IsNullOrWhiteSpace(account) ? "default" : account.Trim().ToLowerInvariant();
+
+    private FileStream AcquireLock()
+    {
+        var lockPath = _path + ".lock";
+        try { Directory.CreateDirectory(Path.GetDirectoryName(_path!)!); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new InvalidOperationException($"The day-meat store folder is not usable: {ex.Message}", ex);
+        }
+
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            try { return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (sw.Elapsed < _lockTimeout)
+            {
+                Thread.Sleep(25);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new InvalidOperationException($"The day-meat store lock '{lockPath}' could not be acquired: {ex.Message}", ex);
+            }
+        }
+    }
 
     private Dictionary<string, long> ReadEntries()
     {
@@ -178,14 +224,31 @@ public sealed class ArbitrageDayMeatStore
         try
         {
             var text = File.ReadAllText(_path);
-            var parsed = JsonSerializer.Deserialize<Dictionary<string, long>>(text);
-            return parsed is null
-                ? new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase)
-                : new Dictionary<string, long>(parsed, StringComparer.OrdinalIgnoreCase);
+            using var doc = JsonDocument.Parse(text);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                throw new InvalidOperationException($"Day-meat store '{_path}' is invalid: top-level JSON must be an object. Fix or remove the file before continuing.");
+
+            var result = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (string.IsNullOrWhiteSpace(prop.Name)
+                    || prop.Value.ValueKind != JsonValueKind.Number
+                    || !prop.Value.TryGetInt64(out var amount)
+                    || amount < 0)
+                {
+                    throw new InvalidOperationException($"Day-meat store '{_path}' contains an invalid entry '{prop.Name}'. Fix or remove the file before continuing.");
+                }
+                result[prop.Name] = amount;
+            }
+            return result;
+        }
+        catch (InvalidOperationException)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
-            return new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            throw new InvalidOperationException($"Day-meat store '{_path}' could not be read: {ex.Message} Fix or remove the file before continuing.", ex);
         }
     }
 
@@ -213,6 +276,10 @@ public sealed class ArbitrageDayMeatStore
         {
             File.WriteAllText(tempPath, json);
             File.Move(tempPath, _path, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new InvalidOperationException($"Day-meat store '{_path}' could not be written: {ex.Message}", ex);
         }
         finally
         {
@@ -298,7 +365,7 @@ public static class ArbitrageScanner
 
         var cutoff = nowUtc - TimeSpan.FromDays(windowDays);
         var prices = history.Points
-            .Where(p => p.Volume > 0 && p.At >= cutoff && p.Price > cheapestOfferPrice)
+            .Where(p => p.Volume > 0 && p.At >= cutoff && p.At <= nowUtc && p.Price > cheapestOfferPrice)
             .Select(p => p.Price)
             .OrderBy(p => p)
             .ToArray();

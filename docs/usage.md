@@ -106,15 +106,19 @@ Safety rules for `arbitrage scan`:
   `arbitrage-ledger.json` + day-start Meat anchor in `arbitrage-day-meat.json` (both rolling over at 03:30 UTC), and
   hash-chained logging to `<stateDir>/audit.jsonl`.
 - If any purchase returns `Unclear`, remaining items are stopped immediately without retry and the command exits with
-  code `4` (`3` if a guard/refusal/rejection blocked execution with zero purchases, `0` otherwise).
+  code `4` (`3` if an overlapping live run holds the per-account lock or a guard/refusal/rejection blocked execution
+  with zero purchases, `0` otherwise).
 - `stdout` is always pure JSON; each confirmed purchase prints one compact `PURCHASE ...` line to `stderr`.
 
-Example cron entry (set up by you with `crontab -e`, after running `kolibri agent-mode allow` once in a real terminal
-if you want unattended execution, and storing your approval token in a `0600` file):
+Example cron entry (set up by you with `crontab -e`; for the live `--auto-buy --execute` variant, run
+`kolibri agent-mode allow` once in a real terminal and store your approval token in a `0600` file):
 
 ```cron
-# Every 30 minutes: read-only scan first to observe; add --auto-buy --execute once satisfied
-*/30 * * * * TOKEN="$(cat ~/.config/kolibri-approval-token)" && /usr/local/bin/kolibri --experimental arbitrage scan --role mallbot --auto-buy --execute --approval-token "$TOKEN" >> ~/.local/share/KoLibri/scan-reports.jsonl 2>> ~/.local/share/KoLibri/scan-purchases.log
+# Every 30 minutes: read-only scan first to observe (compact one JSON object per line into .jsonl via jq -c .)
+*/30 * * * * /usr/local/bin/kolibri --experimental arbitrage scan --role mallbot 2>> ~/.local/share/KoLibri/scan-purchases.log | jq -c . >> ~/.local/share/KoLibri/scan-reports.jsonl
+
+# Once satisfied with the read-only scan, uncomment this line (and comment out the read-only line above) for live execution:
+# */30 * * * * TOKEN="$(cat ~/.config/kolibri-approval-token)" && /usr/local/bin/kolibri --experimental arbitrage scan --role mallbot --auto-buy --execute --approval-token "$TOKEN" 2>> ~/.local/share/KoLibri/scan-purchases.log | jq -c . >> ~/.local/share/KoLibri/scan-reports.jsonl
 ```
 
 `reprice` reports suggested prices against the mall floor. `compare` runs the report for specified items.

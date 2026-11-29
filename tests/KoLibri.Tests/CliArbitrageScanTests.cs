@@ -22,7 +22,7 @@ public sealed class CliArbitrageScanTests : IDisposable
     private readonly MemoryAccountStore _store = MemoryAccountStore.WithMain();
     private readonly Dictionary<int, int> _inventory = new();
     private readonly FixedClock _clock = new(new DateTimeOffset(2026, 11, 29, 12, 0, 0, TimeSpan.Zero));
-    private IActionGuard? _customGuard;
+    private Action? _onInventoryRead;
 
     private sealed class FixedClock(DateTimeOffset now) : TimeProvider
     {
@@ -37,14 +37,18 @@ public sealed class CliArbitrageScanTests : IDisposable
             "PHPSESSID=mallbot-cookie", null, null), default).GetAwaiter().GetResult();
 
         _kol.On("GET api.php?what=status", (_, _) => FakeKol.Html(MallbotStatusJson()));
-        _kol.On("GET api.php?what=inventory", (_, _) => FakeKol.Html(InventoryJson()));
+        _kol.On("GET api.php?what=inventory", (_, _) =>
+        {
+            _onInventoryRead?.Invoke();
+            return FakeKol.Html(InventoryJson());
+        });
 
         KolibriCli.GuardedOptionsOverride = extraGuard => new KolibriOptions
         {
             HttpHandler = _kol,
             AccountStore = _store,
             StateDirectory = _state,
-            ActionGuard = Combine(_customGuard, extraGuard),
+            ActionGuard = extraGuard,
             DisableLimiterForTests = true
         };
         KolibriCli.ClockOverride = _clock;
@@ -58,14 +62,6 @@ public sealed class CliArbitrageScanTests : IDisposable
         KolibriCli.ClockOverride = null;
         AgentGuard.TokenRootOverride = null;
     }
-
-    private static IActionGuard? Combine(IActionGuard? first, IActionGuard? second) => (first, second) switch
-    {
-        (null, null) => null,
-        (not null, null) => first,
-        (null, not null) => second,
-        _ => new CompositeGuard(first, second)
-    };
 
     private string MallbotStatusJson() =>
         $$"""{"name":"Mallbot","playerid":"{{MallbotPlayerId}}","level":15,"meat":{{_kol.Meat}},"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"full":0,"fullnessmax":15,"drunk":0,"drunkmax":14,"spleen":0,"spleenmax":15,"pwd":"0123456789abcdef","familiar":"0","equipment":{},"effects":{} }""";
@@ -279,13 +275,30 @@ public sealed class CliArbitrageScanTests : IDisposable
     }
 
     [Fact]
-    public async Task Existing_action_guard_is_chained_with_audit_and_denial_returns_exit_3()
+    public async Task Existing_action_guard_is_chained_via_OptionsOverride_and_WithExtraGuard()
     {
+        // Use the production KolibriCli.OptionsOverride -> KolibriCli.WithExtraGuard path (no test-side Combine).
         var guard = new RecordingGuard { Decide = _ => GuardDecision.Deny("blocked by test guard") };
-        _customGuard = guard;
+        KolibriCli.GuardedOptionsOverride = null;
+        KolibriCli.OptionsOverride = () => new KolibriOptions
+        {
+            HttpHandler = _kol,
+            AccountStore = _store,
+            StateDirectory = _state,
+            ActionGuard = guard,
+            Limiter = new LimiterOptions
+            {
+                ReadInterval = TimeSpan.FromMilliseconds(200),
+                ReadConcurrency = 4,
+                ActionInterval = TimeSpan.FromSeconds(1),
+                MaxPerSecond = 5
+            }
+        };
+
         _kol.On("GET backoffice.php", ShopHtml((10881, "11-leaf clover", 200_000, 3)))
             .On("POST mall.php", MallPage((10881, "11-leaf clover", [MallRow(10881, SellerA, "Crazy Gordon", 40_000, 2)])))
             .On("GET item/10881", RecentPricegunHtml("11-leaf clover", 10, 100_000));
+        WireSuccessfulMallBuy();
 
         var token = await MintTokenAsync();
         var (code, json, _, _) = await Cli(
@@ -296,6 +309,21 @@ public sealed class CliArbitrageScanTests : IDisposable
         Assert.Equal(0, MallBuyPostCount());
         Assert.Single(guard.Checked);
         Assert.Equal(GuardedActionKind.MallBuy, guard.Checked[0].Kind);
+
+        // Now allow in the existing guard and confirm both the existing guard AND AuditJournal run via WithExtraGuard.
+        guard.Decide = _ => GuardDecision.Allow;
+        var (allowCode, allowJson, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", token);
+
+        Assert.Equal(0, allowCode);
+        Assert.Equal(2, allowJson.GetProperty("unitsBought").GetInt32());
+        Assert.Equal(1, MallBuyPostCount());
+        Assert.Equal(2, guard.Checked.Count);
+        using var journal = new AuditJournal(allowJson.GetProperty("auditPath").GetString()!);
+        Assert.Null(journal.Verify());
+        var auditEntries = journal.Read();
+        Assert.Contains(auditEntries, e => e.Kind == "MallBuy:requested");
+        Assert.Contains(auditEntries, e => e.Kind == "MallBuy:completed");
     }
 
     [Fact]
@@ -511,6 +539,307 @@ public sealed class CliArbitrageScanTests : IDisposable
         Assert.Equal("Previewed", previews[0].GetProperty("steps")[0].GetProperty("status").GetString());
         Assert.Equal("NotSent", previews[1].GetProperty("steps")[0].GetProperty("status").GetString());
         Assert.Contains("MeatReserve", previews[1].GetProperty("steps")[0].GetProperty("reasons").EnumerateArray().Select(r => r.GetString()));
+        Assert.Equal(0, MallBuyPostCount());
+    }
+
+    [Fact]
+    public async Task Corrupt_day_meat_file_blocks_live_execution_fail_closed()
+    {
+        var dayMeatPath = Path.Combine(_state, ArbitrageDayMeatStore.DefaultFileName);
+        File.WriteAllText(dayMeatPath, "{corrupt json");
+
+        _kol.On("GET backoffice.php", ShopHtml((10881, "11-leaf clover", 200_000, 1)))
+            .On("POST mall.php", MallPage((10881, "11-leaf clover", [MallRow(10881, SellerA, "Crazy Gordon", 40_000, 2)])))
+            .On("GET item/10881", RecentPricegunHtml("11-leaf clover", 10, 100_000));
+        WireSuccessfulMallBuy();
+
+        var token = await MintTokenAsync();
+        var (code, _, _, err) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", token);
+
+        Assert.Equal(1, code);
+        Assert.Contains("Day-meat store", err);
+        Assert.Equal(0, MallBuyPostCount());
+        Assert.Equal("{corrupt json", File.ReadAllText(dayMeatPath));
+    }
+
+    [Fact]
+    public async Task Kol_day_rollover_between_items_stops_remaining_purchases_with_KolDayChanged()
+    {
+        _clock.UtcNow = new DateTimeOffset(2026, 11, 29, 3, 29, 30, TimeSpan.Zero); // KoL day 2026-11-28
+        _kol.On("GET backoffice.php", ShopHtml(
+                (10881, "11-leaf clover", 200_000, 1),
+                (6016, "jar of psychoses (Jick)", 200_000, 1)))
+            .On("POST mall.php", MallPage(
+                (10881, "11-leaf clover", [MallRow(10881, SellerA, "Crazy Gordon", 30_000, 1)]),
+                (6016, "jar of psychoses (Jick)", [MallRow(6016, SellerB, "Other Shop", 40_000, 1)])))
+            .On("GET item/10881", RecentPricegunHtml("11-leaf clover", 10, 100_000))
+            .On("GET item/6016", RecentPricegunHtml("jar of psychoses (Jick)", 10, 100_000));
+
+        _kol.On("POST mallstore.php", (_, form) =>
+        {
+            var parsed = HttpUtility.ParseQueryString(form);
+            var parts = (parsed["whichitem"] ?? "").Split('.');
+            var itemId = int.Parse(parts[0], CultureInfo.InvariantCulture);
+            var unitPrice = long.Parse(parts[1], CultureInfo.InvariantCulture);
+            var qty = int.Parse(parsed["quantity"] ?? "1", CultureInfo.InvariantCulture);
+            var total = checked(unitPrice * qty);
+            _kol.Meat -= total;
+            _inventory[itemId] = _inventory.GetValueOrDefault(itemId) + qty;
+            // Roll over past 03:30 UTC right as Item #1 finishes!
+            _clock.UtcNow = new DateTimeOffset(2026, 11, 29, 3, 30, 5, TimeSpan.Zero);
+            return FakeKol.Html(
+                $"You acquire an item: <b>item {itemId}</b> ({qty}). You spent {total.ToString("N0", CultureInfo.InvariantCulture)} Meat.");
+        });
+
+        var token = await MintTokenAsync();
+        var (code, json, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", token);
+
+        Assert.Equal(0, code);
+        Assert.Equal(1, MallBuyPostCount());
+        Assert.Equal(1, json.GetProperty("unitsBought").GetInt32());
+        var executions = json.GetProperty("executions");
+        Assert.Equal(2, executions.GetArrayLength());
+        Assert.Equal(10881, executions[0].GetProperty("itemId").GetInt32());
+        Assert.Equal("Purchased", executions[0].GetProperty("steps")[0].GetProperty("status").GetString());
+        Assert.Equal(6016, executions[1].GetProperty("itemId").GetInt32());
+        var secondStep = executions[1].GetProperty("steps")[0];
+        Assert.Equal("NotSent", secondStep.GetProperty("status").GetString());
+        Assert.Contains("KolDayChanged", secondStep.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()));
+    }
+
+    [Fact]
+    public async Task Kol_day_rollover_inside_send_gate_blocks_post_and_releases_reservation()
+    {
+        _clock.UtcNow = new DateTimeOffset(2026, 11, 29, 3, 29, 30, TimeSpan.Zero); // KoL day 2026-11-28
+        _kol.On("GET backoffice.php", ShopHtml((10881, "11-leaf clover", 200_000, 1)))
+            .On("POST mall.php", MallPage((10881, "11-leaf clover", [MallRow(10881, SellerA, "Crazy Gordon", 30_000, 1)])))
+            .On("GET item/10881", RecentPricegunHtml("11-leaf clover", 10, 100_000));
+        // Inventory read happens inside BuyCoreAsync right after CheckAsync + TryReserve, right before beforeEachSend!
+        _onInventoryRead = () => _clock.UtcNow = new DateTimeOffset(2026, 11, 29, 3, 30, 5, TimeSpan.Zero);
+        WireSuccessfulMallBuy();
+
+        var token = await MintTokenAsync();
+        var (code, json, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", token);
+
+        Assert.Equal(0, code);
+        Assert.Equal(0, MallBuyPostCount());
+        Assert.Equal(0, json.GetProperty("unitsBought").GetInt32());
+        Assert.Equal(0, json.GetProperty("meatSpent").GetInt64());
+        var step = json.GetProperty("executions")[0].GetProperty("steps")[0];
+        Assert.Equal("NotSent", step.GetProperty("status").GetString());
+        Assert.Contains("KolDayChanged", step.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()));
+
+        var ledger = new ArbitrageSpendLedger(Path.Combine(_state, "arbitrage-ledger.json"), _clock);
+        Assert.Equal(0, ledger.CountedToday("Mallbot"));
+    }
+
+    [Fact]
+    public async Task Overlapping_execute_run_returns_exit_3_with_zero_posts_and_readonly_never_locks()
+    {
+        _kol.On("GET backoffice.php", ShopHtml((10881, "11-leaf clover", 200_000, 1)))
+            .On("POST mall.php", MallPage((10881, "11-leaf clover", [MallRow(10881, SellerA, "Crazy Gordon", 40_000, 2)])))
+            .On("GET item/10881", RecentPricegunHtml("11-leaf clover", 10, 100_000));
+        WireSuccessfulMallBuy();
+
+        var lockPath = Path.Combine(_state, "arbitrage-scan-mallbot.lock");
+
+        // Read-only scan and --auto-buy preview never create the lock file.
+        var (roCode, _, _, _) = await Cli("--experimental", "arbitrage", "scan", "--role", "mallbot");
+        Assert.Equal(0, roCode);
+        Assert.False(File.Exists(lockPath));
+
+        var (prevCode, _, _, _) = await Cli("--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy");
+        Assert.Equal(0, prevCode);
+        Assert.False(File.Exists(lockPath));
+
+        var token = await MintTokenAsync();
+        var requestsBefore = _kol.Requests.Count;
+
+        // Simulate an overlapping cron run holding the per-account execute lock.
+        using (var held = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            var (lockedCode, lockedJson, _, _) = await Cli(
+                "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", token);
+
+            Assert.Equal(3, lockedCode);
+            Assert.True(lockedJson.GetProperty("locked").GetBoolean());
+            Assert.False(lockedJson.GetProperty("executed").GetBoolean());
+            Assert.Equal("ScanLockHeld", lockedJson.GetProperty("reason").GetString());
+            Assert.Equal(0, lockedJson.GetProperty("unitsBought").GetInt32());
+            Assert.Equal(0, MallBuyPostCount());
+            Assert.Equal(requestsBefore, _kol.Requests.Count);
+        }
+    }
+
+    [Fact]
+    public async Task Live_status_player_id_excludes_own_shop_even_when_stored_account_lacks_player_id()
+    {
+        // Save mallbot account with PlayerId = null, while status.playerid returns MallbotPlayerId (3856805).
+        await _store.SaveAsync(new AccountRecord(
+            new Account(new AccountId("mallbot"), "Mallbot", PlayerId: null, null, Array.Empty<string>()),
+            "PHPSESSID=mallbot-cookie", null, null), default);
+
+        _kol.On("GET backoffice.php", ShopHtml((10881, "11-leaf clover", 200_000, 1)))
+            .On("POST mall.php", MallPage((10881, "11-leaf clover", [
+                // Store name does NOT match player name, so ONLY live status.PlayerId can exclude it!
+                MallRow(10881, MallbotPlayerId, "Completely Different Shop Name", 10_000, 5),
+                MallRow(10881, SellerA, "Crazy Gordon", 90_000, 5)
+            ])))
+            .On("GET item/10881", RecentPricegunHtml("11-leaf clover", 10, 100_000));
+        WireSuccessfulMallBuy();
+
+        var token = await MintTokenAsync();
+        var (code, json, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", token);
+
+        Assert.Equal(0, code);
+        Assert.Empty(json.GetProperty("hits").EnumerateArray());
+        Assert.Equal(0, MallBuyPostCount());
+        var item = Assert.Single(json.GetProperty("items").EnumerateArray());
+        Assert.Equal(90_000, item.GetProperty("floor").GetInt64());
+        Assert.Equal("AboveMaxRatio", item.GetProperty("skipReason").GetString());
+    }
+
+    [Fact]
+    public async Task Invalid_approval_token_does_not_create_missing_token_directory()
+    {
+        var missingTokenDir = Path.Combine(_state, "never-created-token-dir");
+        AgentGuard.TokenRootOverride = missingTokenDir;
+        Assert.False(Directory.Exists(missingTokenDir));
+
+        var (code, _, _, err) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", "bogus-token");
+
+        Assert.Equal(2, code);
+        Assert.Contains("approval token", err);
+        Assert.Empty(_kol.Requests);
+        Assert.False(Directory.Exists(missingTokenDir));
+    }
+
+    [Fact]
+    public void AgentGuard_prompt_redacts_approval_token_arguments()
+    {
+        string? capturedSeparate = null;
+        var error1 = new StringWriter();
+        var result1 = AgentGuard.Check(
+            ["--experimental", "arbitrage", "scan", "--auto-buy", "--execute", "--approval-token", "super-secret-value-123"],
+            name => name == "CLAUDECODE" ? "1" : null,
+            stdinRedirected: true, stdoutRedirected: true, unattendedAllowed: false,
+            question => { capturedSeparate = question; return false; },
+            error1);
+
+        Assert.Equal(3, result1);
+        Assert.NotNull(capturedSeparate);
+        Assert.Contains("--approval-token [redacted]", capturedSeparate);
+        Assert.DoesNotContain("super-secret", capturedSeparate);
+        Assert.DoesNotContain("123", capturedSeparate);
+
+        string? capturedInline = null;
+        var error2 = new StringWriter();
+        var result2 = AgentGuard.Check(
+            ["arbitrage", "buy", "--execute", "--approval-token=inline-secret-987"],
+            name => name == "CLAUDECODE" ? "1" : null,
+            stdinRedirected: true, stdoutRedirected: true, unattendedAllowed: false,
+            question => { capturedInline = question; return false; },
+            error2);
+
+        Assert.Equal(3, result2);
+        Assert.NotNull(capturedInline);
+        Assert.Contains("--approval-token=[redacted]", capturedInline);
+        Assert.DoesNotContain("inline-secret", capturedInline);
+        Assert.DoesNotContain("987", capturedInline);
+    }
+
+    [Fact]
+    public async Task Requote_changed_or_unknown_daily_limit_sends_no_post_and_books_zero_meat()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET backoffice.php", ShopHtml((10881, "11-leaf clover", 200_000, 1)))
+            .On("GET item/10881", RecentPricegunHtml("11-leaf clover", 10, 100_000))
+            // 1st mall read (scan): unlimited, 5 in stock -> plans 5 units; 2nd mall read (re-quote): now 1 / day!
+            .On("POST mall.php", MallPage((10881, "11-leaf clover", [MallRow(10881, SellerA, "Crazy Gordon", 40_000, 5)])))
+            .On("POST mall.php", MallPage((10881, "11-leaf clover", [MallRow(10881, SellerA, "Crazy Gordon", 40_000, 5, dailyLimit: 1)])));
+        WireSuccessfulMallBuy();
+
+        var (code1, json1, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", token);
+
+        Assert.Equal(0, code1);
+        Assert.Equal(0, MallBuyPostCount());
+        var step1 = json1.GetProperty("executions")[0].GetProperty("steps")[0];
+        Assert.Equal("NotSent", step1.GetProperty("status").GetString());
+        Assert.Contains("LimitChanged", step1.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()));
+
+        // Now test re-quote where the limit cell becomes unreadable (LimitKnown == false).
+        const string unknownLimitRow = """
+            <tr class="graybelow" id="stock_56226_10881">
+              <td style="border:none"></td>
+              <td class="small store"><a href="mallstore.php?whichstore=56226"><b>Crazy Gordon</b></a></td>
+              <td class="small stock">5</td>
+              <td class="small">unknown</td>
+              <td class="small price"><a href="mallstore.php?whichstore=56226">40,000&nbsp;Meat</a></td>
+            </tr>
+            """;
+        _kol.On("POST mall.php", MallPage((10881, "11-leaf clover", [MallRow(10881, SellerA, "Crazy Gordon", 40_000, 5)])))
+            .On("POST mall.php", MallPage((10881, "11-leaf clover", [unknownLimitRow])));
+
+        var (code2, json2, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", token);
+
+        Assert.Equal(0, code2);
+        Assert.Equal(0, MallBuyPostCount());
+        var step2 = json2.GetProperty("executions")[0].GetProperty("steps")[0];
+        Assert.Equal("NotSent", step2.GetProperty("status").GetString());
+        Assert.Contains("LimitUnknown", step2.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()));
+
+        var ledger = new ArbitrageSpendLedger(Path.Combine(_state, "arbitrage-ledger.json"), _clock);
+        Assert.Equal(0, ledger.CountedToday("Mallbot"));
+    }
+
+    [Fact]
+    public async Task Zero_budget_and_ultra_high_reserve_respect_executor_bounds_without_throwing()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET backoffice.php", ShopHtml((10881, "11-leaf clover", 200_000, 1)))
+            .On("POST mall.php", MallPage((10881, "11-leaf clover", [MallRow(10881, SellerA, "Crazy Gordon", 40_000, 2)])))
+            .On("GET item/10881", RecentPricegunHtml("11-leaf clover", 10, 100_000));
+        WireSuccessfulMallBuy();
+
+        // DayBudgetMeat == 0 -> clean exit 0 with empty previews/executions and no executor constructed.
+        _kol.Meat = 0;
+        var (zeroPrevCode, zeroPrevJson, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy");
+        Assert.Equal(0, zeroPrevCode);
+        Assert.Empty(zeroPrevJson.GetProperty("previews").EnumerateArray());
+
+        var (zeroExecCode, zeroExecJson, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", token);
+        Assert.Equal(0, zeroExecCode);
+        Assert.Empty(zeroExecJson.GetProperty("executions").EnumerateArray());
+        Assert.Equal(0, MallBuyPostCount());
+
+        // Ultra-high balance (4B Meat -> 50% reserve = 2B > ArbitrageLimits.MaxMeatReserve 1B):
+        // Live Meat drops to 2,000,010,000 before check, so full 2B reserve must block the 40,000 Meat buy!
+        _clock.UtcNow = _clock.UtcNow.AddDays(1); // fresh KoL day so day-meat anchor resets
+        _kol.Meat = 4_000_000_000;
+        var statusReads = 0;
+        _kol.On("GET api.php?what=status", (_, _) =>
+        {
+            statusReads++;
+            if (statusReads >= 2) _kol.Meat = 2_000_010_000; // only 10,000 above the full 2,000,000,000 reserve
+            return FakeKol.Html(MallbotStatusJson());
+        });
+
+        var (highPrevCode, highPrevJson, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy");
+        Assert.Equal(0, highPrevCode);
+        Assert.Equal(2_000_000_000, highPrevJson.GetProperty("budgets").GetProperty("reserveMeat").GetInt64());
+        var highStep = highPrevJson.GetProperty("previews")[0].GetProperty("steps")[0];
+        Assert.Equal("NotSent", highStep.GetProperty("status").GetString());
+        Assert.Contains("MeatReserve", highStep.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()));
         Assert.Equal(0, MallBuyPostCount());
     }
 }
