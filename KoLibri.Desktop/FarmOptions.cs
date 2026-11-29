@@ -22,6 +22,15 @@ public sealed record FarmOptions
 
     public UpkeepRule? Upkeep { get; init; }
 
+    /// <summary>Optional multi-effect mood profile to maintain between adventure turns (after healing and single-effect upkeep).</summary>
+    public MoodProfile? Mood { get; init; }
+
+    /// <summary>Optional catalog data for skill MP checks when compiling <see cref="Mood"/>.</summary>
+    public GameData? MoodGameData { get; init; }
+
+    /// <summary>Maximum recovery steps per turn; raised automatically for larger mood profiles.</summary>
+    public int MaxRecoveryStepsPerTurn => Mood is { Entries.Count: > 0 } ? Math.Max(5, MoodCompiler.StepsPerTurn(Mood)) : 5;
+
     /// <summary>
     /// Adventures paid rests may cost over the whole batch (on top of the turns). 0 (default): only rests KoL shows
     /// as free are sent, as in the CLI (<c>--max-recovery-adventures</c>).
@@ -43,14 +52,20 @@ public sealed record FarmOptions
     /// <summary>The defaults of the configurator: no healing, no upkeep, no stops, choice defaults on.</summary>
     public static FarmOptions Default { get; } = new();
 
-    /// <summary>The recovery policy for <see cref="RunRequest.Recovery"/>: healing first, then the upkeep.</summary>
-    public IRecoveryPolicy BuildRecovery()
+    /// <summary>The recovery policy for <see cref="RunRequest.Recovery"/>: healing first, then upkeep, then mood.</summary>
+    public IRecoveryPolicy BuildRecovery(GameData? data = null)
     {
         var policies = new List<IRecoveryPolicy>();
         if (HealBelowHpPercent > 0 && HealSteps.Count > 0)
             policies.Add(RecoveryPolicies.Simple(HealBelowHpPercent, 0, HealSteps, Array.Empty<RecoveryStep>()));
         if (Upkeep is { } upkeep)
             policies.Add(RecoveryPolicies.Upkeep(upkeep.EffectId, upkeep.MinTurns, upkeep.Step));
+        if (Mood is { Entries.Count: > 0 } mood)
+        {
+            var moodPolicy = MoodCompiler.ToRecoveryPolicy(mood, data ?? MoodGameData ?? new GameData(null));
+            if (!ReferenceEquals(moodPolicy, RecoveryPolicies.None))
+                policies.Add(moodPolicy);
+        }
         return policies.Count switch
         {
             0 => RecoveryPolicies.None,
@@ -101,6 +116,8 @@ public sealed record FarmOptions
             };
             if (Upkeep is { } upkeep)
                 parts.Add($"keep {upkeep.EffectName} ≥ {upkeep.MinTurns} turns ({FarmStepText.Describe(upkeep.Step)})");
+            if (Mood is { Entries.Count: > 0 } mood)
+                parts.Add($"mood '{mood.Name}' ({mood.Entries.Count} effect(s))");
             if (!string.IsNullOrWhiteSpace(StopOnMonster)) parts.Add($"stop on {StopOnMonster.Trim()}");
             parts.Add(StopOnTurtle ? "stop on turtles" : "turtles clicked through");
             parts.Add(UseChoiceDefaults

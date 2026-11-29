@@ -387,4 +387,231 @@ public sealed class RelayCommandTests : IDisposable
         var ex = Assert.Throws<InvalidOperationException>(() => second.Start());
         Assert.Contains("--port", ex.Message);
     }
+
+    // ------------------------------------------------------------------ mainpane frameset navigation (6A)
+
+    [Fact]
+    public async Task Mainpane_strips_param_preserves_other_query_rewrites_frame_and_sets_no_store()
+    {
+        const string frameset = """
+            <html><frameset cols="200,*">
+              <frame name="charpane" src="charpane.php">
+              <frame name="mainpane" src="main.php">
+            </frameset></html>
+            """;
+        using var s = Start((_, _) => Task.FromResult(Ok(frameset)));
+        using var c = Client();
+        var res = await c.SendAsync(Get(s, "/game.php?a=1&__kolibri_mainpane=%2Finventory.php%3Fwhich%3D2&b=2"));
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        Assert.Equal("no-store", res.Headers.CacheControl?.ToString());
+        var body = await res.Content.ReadAsStringAsync();
+        Assert.Contains("""<frame name="charpane" src="charpane.php">""", body);
+        Assert.Contains("""<frame name="mainpane" src="/inventory.php?which=2">""", body);
+
+        var upstream = _seen.Single();
+        Assert.Equal("/game.php?a=1&b=2", upstream.RequestUri!.PathAndQuery);
+        Assert.Equal("/game.php?a=…&__kolibri_mainpane=…&b=…",
+            RelayServer.RedactUrl("/game.php?a=1&__kolibri_mainpane=%2Finventory.php%3Fwhich%3D2&b=2"));
+        await WaitLog(l => l.Contains("/game.php") && (l.Contains("__kolibri_mainpane=\\u2026") || l.Contains("__kolibri_mainpane=…")));
+        lock (_log)
+        {
+            Assert.DoesNotContain(_log, l => l.Contains("inventory.php", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [Theory]
+    [InlineData("""<frame name="mainpane" src="main.php">""", """<frame name="mainpane" src="/campground.php">""")]
+    [InlineData("""<frame name='MAINPANE' src='main.php'>""", """<frame name='MAINPANE' src="/campground.php">""")]
+    [InlineData("""<frame name=mainpane src=main.php>""", """<frame name=mainpane src="/campground.php">""")]
+    [InlineData("""<frame name=mainpane src=/main.php>""", """<frame name=mainpane src="/campground.php">""")]
+    [InlineData("""<frame name=mainpane src=/main.php?a=1&b=2>""", """<frame name=mainpane src="/campground.php">""")]
+    [InlineData("""<FRAME SRC="main.php" NAME="mainpane">""", """<FRAME src="/campground.php" NAME="mainpane">""")]
+    [InlineData("""<frame name="mainpane">""", """<frame name="mainpane" src="/campground.php">""")]
+    [InlineData("""<frame name="mainpane"/>""", """<frame name="mainpane" src="/campground.php"/>""")]
+    public void RewriteMainpaneFrame_handles_attribute_variants_and_leaves_charpane_alone(string mainFrame, string expected)
+    {
+        var html = $"""<frameset><frame name="charpane" src="charpane.php">{mainFrame}</frameset>""";
+        var rewritten = RelayServer.RewriteMainpaneFrame(html, "/campground.php");
+        Assert.Contains("""<frame name="charpane" src="charpane.php">""", rewritten);
+        Assert.Contains(expected, rewritten);
+    }
+
+    [Fact]
+    public void RewriteMainpaneFrame_ignores_name_mainpane_inside_other_attributes_and_removes_duplicate_src()
+    {
+        const string tricky = """
+            <frameset>
+              <frame name=charpane title='x name=mainpane y' src=charpane.php>
+              <frame name=topmenu title="a > name=mainpane" src=topmenu.php>
+              <frame name=chatpane src=chatlaunch.php?foo=1&name=mainpane>
+              <frame name=mainpane src=/main.php src=/fallback.php>
+            </frameset>
+            """;
+        var rewritten = RelayServer.RewriteMainpaneFrame(tricky, "/inventory.php");
+        Assert.Contains("<frame name=charpane title='x name=mainpane y' src=charpane.php>", rewritten);
+        Assert.Contains("<frame name=topmenu title=\"a > name=mainpane\" src=topmenu.php>", rewritten);
+        Assert.Contains("<frame name=chatpane src=chatlaunch.php?foo=1&name=mainpane>", rewritten);
+        Assert.Contains("<frame name=mainpane src=\"/inventory.php\">", rewritten);
+        Assert.DoesNotContain("fallback.php", rewritten);
+    }
+
+    [Fact]
+    public async Task Same_origin_referer_strips_kolibri_mainpane_before_forwarding_upstream()
+    {
+        using var s = Start((_, _) => Task.FromResult(Ok("frame")));
+        using var c = Client();
+
+        var req1 = Get(s, "/charpane.php");
+        req1.Headers.TryAddWithoutValidation("Referer", s.Origin + "/game.php?__kolibri_mainpane=%2Finventory.php");
+        Assert.Equal(HttpStatusCode.OK, (await c.SendAsync(req1)).StatusCode);
+
+        var req2 = Get(s, "/inventory.php?which=2");
+        req2.Headers.TryAddWithoutValidation("Referer", s.Origin + "/game.php?a=1&__kolibri_mainpane=%2Finventory.php&b=2");
+        Assert.Equal(HttpStatusCode.OK, (await c.SendAsync(req2)).StatusCode);
+
+        Assert.Equal(2, UpstreamCalls());
+        lock (_seen)
+        {
+            var ref1 = _seen[0].Headers.GetValues("Referer").Single();
+            var ref2 = _seen[1].Headers.GetValues("Referer").Single();
+            Assert.Equal(Kol + "/game.php", ref1);
+            Assert.Equal(Kol + "/game.php?a=1&b=2", ref2);
+            Assert.DoesNotContain("__kolibri_mainpane", ref1, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("__kolibri_mainpane", ref2, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task Mainpane_decodes_target_exactly_once_and_skips_utf16_frame_rewrite()
+    {
+        const string frameset = """<html><frameset><frame name="mainpane" src="main.php"></frameset></html>""";
+        var utf16Bytes = Encoding.Unicode.GetBytes(frameset);
+
+        using var s = Start((r, _) =>
+        {
+            if (r.RequestUri!.Query.Contains("mode=utf16"))
+            {
+                var content = new ByteArrayContent(utf16Bytes);
+                content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse("text/html; charset=utf-16");
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            }
+            return Task.FromResult(Ok(frameset));
+        });
+        using var c = Client();
+
+        // Single-decode: %25 -> '%', %2520 -> '%20', %25250d -> '%250d' (not double-decoded!)
+        var resPct = await c.SendAsync(Get(s, "/game.php?__kolibri_mainpane=%2Fmall.php%3Fq%3D100%25%26s%3Da%2520b%26raw%3D%25250d"));
+        Assert.Equal(HttpStatusCode.OK, resPct.StatusCode);
+        var bodyPct = await resPct.Content.ReadAsStringAsync();
+        Assert.Contains("""<frame name="mainpane" src="/mall.php?q=100%&amp;s=a%20b&amp;raw=%250d">""", bodyPct);
+
+        // UTF-16 response must NOT run RewriteMainpaneFrame
+        var utf16Res = await c.SendAsync(Get(s, "/game.php?mode=utf16&__kolibri_mainpane=%2Finventory.php"));
+        Assert.Equal(HttpStatusCode.OK, utf16Res.StatusCode);
+        Assert.Null(utf16Res.Headers.CacheControl);
+        var utf16Text = Encoding.Unicode.GetString(await utf16Res.Content.ReadAsByteArrayAsync());
+        Assert.Contains("""<frame name="mainpane" src="main.php">""", utf16Text);
+        Assert.DoesNotContain("/inventory.php", utf16Text);
+    }
+
+    [Fact]
+    public async Task Mainpane_preserves_latin1_charset_and_leaves_overflow_binary_and_head_untouched()
+    {
+        const string latinHtml = """<html><title>Käse</title><frameset><frame name="mainpane" src="main.php"></frameset></html>""";
+        var latinBytes = Encoding.Latin1.GetBytes(latinHtml);
+        var bigHtml = """<frameset><frame name="mainpane" src="main.php"></frameset>""" + new string('x', 2000);
+        var bin = new byte[] { 0x89, 0x50, 0x4E, 0x47 };
+
+        using var s = Start((r, _) =>
+        {
+            if (r.RequestUri!.Query.Contains("mode=latin"))
+            {
+                var content = new ByteArrayContent(latinBytes);
+                content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse("text/html; charset=ISO-8859-1");
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            }
+            if (r.RequestUri.Query.Contains("mode=big"))
+                return Task.FromResult(Ok(bigHtml));
+            if (r.RequestUri.Query.Contains("mode=bin"))
+            {
+                var content = new ByteArrayContent(bin);
+                content.Headers.ContentType = new("application/octet-stream");
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            }
+            return Task.FromResult(Ok(latinHtml));
+        }, b => b.MaxRewrite = 1000);
+
+        using var c = Client();
+
+        var latinRes = await c.SendAsync(Get(s, "/game.php?mode=latin&__kolibri_mainpane=%2Fmain.php"));
+        Assert.Equal(HttpStatusCode.OK, latinRes.StatusCode);
+        Assert.Equal("no-store", latinRes.Headers.CacheControl?.ToString());
+        Assert.Equal(
+            Encoding.Latin1.GetBytes("""<html><title>Käse</title><frameset><frame name="mainpane" src="/main.php"></frameset></html>"""),
+            await latinRes.Content.ReadAsByteArrayAsync());
+
+        var bigRes = await c.SendAsync(Get(s, "/game.php?mode=big&__kolibri_mainpane=%2Fmain.php"));
+        Assert.Equal(bigHtml, await bigRes.Content.ReadAsStringAsync());
+
+        var binRes = await c.SendAsync(Get(s, "/game.php?mode=bin&__kolibri_mainpane=%2Fmain.php"));
+        Assert.Equal(bin, await binRes.Content.ReadAsByteArrayAsync());
+
+        var headReq = new HttpRequestMessage(HttpMethod.Head, s.Origin + "/game.php?mode=latin&__kolibri_mainpane=%2Fmain.php");
+        headReq.Headers.TryAddWithoutValidation("Cookie", $"{s.CookieName}={s.SessionCookieValue}");
+        var headRes = await c.SendAsync(headReq);
+        Assert.Equal(HttpStatusCode.OK, headRes.StatusCode);
+        Assert.Empty(await headRes.Content.ReadAsByteArrayAsync());
+    }
+
+    [Theory]
+    [InlineData("/game.php?__kolibri_mainpane=%2F%2Fevil%2Fx")]
+    [InlineData("/game.php?__kolibri_mainpane=%2F%5Cevil")]
+    [InlineData("/game.php?__kolibri_mainpane=https%3A%2F%2Fevil%2Fx")]
+    [InlineData("/game.php?__kolibri_mainpane=javascript%3Ax")]
+    [InlineData("/game.php?__kolibri_mainpane=main.php")]
+    [InlineData("/game.php?__kolibri_mainpane=")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fa%22b")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fa%27b")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fa%3Cb")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fa%3Eb")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fa%250d%250ab")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fa%0d%0ab")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fa%2500")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fa%00")]
+    [InlineData("/game.php?__kolibri_mainpane=%2F%C3%A4")]
+    [InlineData("/game.php?__kolibri_mainpane=%2F__kolibri%2Fenter")]
+    [InlineData("/game.php?__kolibri_mainpane=%2F__kolibri")]
+    [InlineData("/game.php?__kolibri_mainpane=%2F.%2Fgame.php")]
+    [InlineData("/game.php?__kolibri_mainpane=%2F..%2Fgame.php")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Ffoo%2F..%2F__kolibri%2Fenter")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Ffoo%2F.")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Ffoo%2F..")]
+    [InlineData("/game.php?__kolibri_mainpane=%2F.")]
+    [InlineData("/game.php?__kolibri_mainpane=%2F..")]
+    [InlineData("/game.php?__kolibri_mainpane=%2F%252e%2Fgame.php")]
+    [InlineData("/game.php?__kolibri_mainpane=%2F%2567ame.php")]
+    [InlineData("/game.php?__kolibri_mainpane=%2F__kolibri%252Fenter")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fa%20b")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fgame.php")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fgame.php%3Fx%3D1")]
+    [InlineData("/game.php?__kolibri_mainpane=%2Fmain.php&__kolibri_mainpane=%2Finventory.php")]
+    public async Task Invalid_mainpane_returns_400_with_zero_upstream_calls(string rawPath)
+    {
+        using var s = Start((_, _) => Task.FromResult(Ok("should not run")));
+        using var c = Client();
+        var res = await c.SendAsync(Get(s, rawPath));
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+        Assert.Equal(0, UpstreamCalls());
+        await WaitLog(l => l.Contains("\"outcome\":\"denied:mainpane\""));
+    }
+
+    [Fact]
+    public async Task Missing_cookie_returns_403_before_mainpane_validation()
+    {
+        using var s = Start((_, _) => Task.FromResult(Ok("should not run")));
+        using var c = Client();
+        var res = await c.SendAsync(Get(s, "/game.php?__kolibri_mainpane=javascript%3Aalert(1)", session: false));
+        Assert.Equal(HttpStatusCode.Forbidden, res.StatusCode);
+        Assert.Equal(0, UpstreamCalls());
+    }
 }

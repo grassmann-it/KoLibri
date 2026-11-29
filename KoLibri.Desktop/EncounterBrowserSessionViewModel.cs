@@ -371,7 +371,8 @@ public sealed class EncounterBrowserSessionViewModel : DesktopViewModel
             Combat = strategy,
             Choices = farmOptions?.BuildChoiceResolver(ChoiceTableFactory(), ChoiceResolverFactory) ?? ChoiceResolverFactory(),
             StopWhen = farmOptions is null ? _batchConditions : _batchConditions.Concat(farmOptions.BuildStops()).ToArray(),
-            Recovery = farmOptions?.BuildRecovery() ?? RecoveryPolicies.None,
+            Recovery = farmOptions?.BuildRecovery(session.Client.Data) ?? RecoveryPolicies.None,
+            MaxRecoveryStepsPerTurn = farmOptions?.MaxRecoveryStepsPerTurn ?? 5,
             MaxRecoveryAdventures = Math.Max(0, farmOptions?.MaxRecoveryAdventures ?? 0),
             MaxRoundsPerFight = maxFightRounds > 0 ? maxFightRounds : 30
         }, cancellationToken);

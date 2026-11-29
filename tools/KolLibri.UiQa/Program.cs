@@ -74,9 +74,36 @@ async Task RunAsync()
             SeedFixtures(window);
             if (set("settings-signin")) Shot(window, P("settings-signin"));
             var pickerScenarios = new[] { "picker-empty", "picker-skel", "picker-christmas", "picker-show-all", "picker-access", "picker-favorites", "picker-stage-b" };
-            if (set("adventures") || set("adventures-choice") || pickerScenarios.Any(set))
+            if (set("adventures") || set("adventures-choice") || set("adventures-mood") || pickerScenarios.Any(set))
                 await Section(window, "NavAdventure");
             Shot(window, P("adventures"));
+            if (set("adventures-mood"))
+            {
+                SeedCharpane(window, withSkills: true);
+                var moodExpander = window.FindControl<Expander>("MoodExpander")
+                    ?? throw new InvalidOperationException("MoodExpander was not found on AdventuresView.");
+                moodExpander.IsExpanded = true;
+                var moodEditor = Priv<MoodEditorViewModel?>(window, "_moodEditor")
+                    ?? throw new InvalidOperationException("MoodEditorViewModel was not initialized.");
+                moodEditor.Rows.Clear();
+                moodEditor.AddRow("Polka of Plenty", 5, "skill:The Polka of Plenty");
+                moodEditor.AddRow("Empathy", 10, "cast Empathy of the Newt");
+                moodEditor.AddRow("Pungent", 3, "item:Doc Galaktik's Pungent Unguent");
+                moodEditor.Rows[0].PreviewStatus = "ok (12t)";
+                moodEditor.Rows[1].PreviewStatus = "cast (0t)";
+                moodEditor.Rows[2].PreviewStatus = "use (0t)";
+                moodEditor.StatusMessage = "Preview (cached): 1 ok · 2 to renew";
+                var maintainCheck = window.FindControl<CheckBox>("MaintainMoodCheck")!;
+                maintainCheck.IsChecked = true;
+                await Pump(400);
+                if (moodExpander.FindAncestorOfType<ScrollViewer>() is { } moodScroll
+                    && moodExpander.TranslatePoint(new Point(0, 0), (Visual)moodScroll.Content!) is { } moodAt)
+                    moodScroll.Offset = new Vector(0, Math.Max(0, moodAt.Y - 8));
+                await Pump(400);
+                CheckMoodLayout(window, moodExpander);
+                Shot(window, P("adventures-mood"));
+                moodExpander.IsExpanded = false;
+            }
             if (pickerScenarios.Any(set))
             {
                 var picker = Priv<LocationPickerViewModel?>(window, "_locationPicker")
@@ -266,10 +293,12 @@ async Task RunAsync()
             if (set("chat-mail")) { await Section(window, "NavCommunication"); Shot(window, P("chat-mail")); }
             if (set("browser") || set("browser-opening") || set("browser-error") || set("browser-system"))
             {
-                await Section(window, "NavBrowser"); await Pump(600); Shot(window, P("browser"));
+                await Section(window, "NavBrowser"); await Pump(600);
+                var browser = window.FindControl<BrowserView>("BrowserPanel")!;
+                CheckBrowserToolbar(window, browser);
+                Shot(window, P("browser"));
                 if (w == 1280 && !dark)
                 {
-                    var browser = window.FindControl<BrowserView>("BrowserPanel")!;
                     foreach (var state in new[] { "opening", "error", "system" })
                     {
                         browser.ShowStateForQa(state); await Pump(300); Shot(window, P("browser-" + state));
@@ -403,6 +432,55 @@ static async Task WaitForAsync(Func<bool> condition)
 {
     using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
     while (!condition()) await Task.Delay(50, limit.Token);
+}
+
+static void CheckBrowserToolbar(MainWindow window, BrowserView browser)
+{
+    var expected = new[] { "◀", "▶", "⟳", "Open in system browser", "Main", "Adventure", "Campground", "Inventory" };
+    var buttons = browser.GetVisualDescendants().OfType<Button>().ToArray();
+    foreach (var label in expected)
+    {
+        var button = buttons.FirstOrDefault(b => Equals(b.Content, label))
+            ?? throw new InvalidOperationException($"Browser toolbar button '{label}' not found.");
+        if (!button.IsEffectivelyVisible || button.Bounds.Width <= 0 || button.Bounds.Height <= 0)
+            throw new InvalidOperationException($"Browser toolbar button '{label}' is not visible.");
+        var pos = button.TranslatePoint(new Point(), window);
+        if (pos is not { } at || at.X < -1 || at.X + button.Bounds.Width > window.ClientSize.Width + 1)
+            throw new InvalidOperationException($"Browser toolbar button '{label}' is clipped at {window.ClientSize.Width}px.");
+    }
+    var address = browser.GetVisualDescendants().OfType<TextBox>().FirstOrDefault(t => t.Name == "BrowserAddressBox")
+        ?? throw new InvalidOperationException("Browser address TextBox not found.");
+    if (!address.IsEffectivelyVisible || address.Bounds.Width < 160)
+        throw new InvalidOperationException($"Browser address bar width {address.Bounds.Width:0.#}px is smaller than 160px at {window.ClientSize.Width}px.");
+}
+
+static void CheckMoodLayout(MainWindow window, Expander expander)
+{
+    foreach (var name in new[] { "MaintainMoodCheck", "MoodAddButton", "MoodSaveButton", "MoodPreviewButton", "MoodApplyNowButton" })
+    {
+        var control = window.FindControl<Control>(name)
+            ?? throw new InvalidOperationException($"Mood control '{name}' not found.");
+        if (!control.IsEffectivelyVisible || control.Bounds.Width <= 0 || control.Bounds.Height <= 0)
+            throw new InvalidOperationException($"Mood control '{name}' is not visible.");
+        var pos = control.TranslatePoint(new Point(), window);
+        if (pos is not { } at || at.X < -1 || at.X + control.Bounds.Width > window.ClientSize.Width + 1)
+            throw new InvalidOperationException($"Mood control '{name}' is clipped at {window.ClientSize.Width}px.");
+    }
+    var status = window.FindControl<TextBlock>("MoodStatusText")!;
+    CheckTextFits(status, mustWrap: false);
+    var rows = window.FindControl<ItemsControl>("MoodRowsControl")!;
+    if (rows.ItemCount != 3)
+        throw new InvalidOperationException($"Expected 3 seeded mood rows, found {rows.ItemCount}.");
+    foreach (var button in rows.GetVisualDescendants().OfType<Button>())
+    {
+        if (!button.IsEffectivelyVisible)
+            throw new InvalidOperationException("A mood row remove button is not visible.");
+        var pos = button.TranslatePoint(new Point(), window);
+        if (pos is not { } at || at.X + button.Bounds.Width > window.ClientSize.Width + 1)
+            throw new InvalidOperationException($"A mood row remove button is clipped at {window.ClientSize.Width}px.");
+    }
+    if (!expander.IsEffectivelyVisible)
+        throw new InvalidOperationException("MoodExpander is not visible.");
 }
 
 static async Task CheckBrowserResize(MainWindow window, BrowserView browser)
@@ -818,12 +896,16 @@ sealed class NoNetwork : HttpMessageHandler
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        if (ServeBrowser && request.Method == HttpMethod.Get && request.RequestUri?.AbsolutePath == "/main.php")
+        var path = request.RequestUri?.AbsolutePath;
+        if (ServeBrowser && request.Method == HttpMethod.Get && path is "/game.php" or "/main.php" or "/charpane.php" or "/adventure.php" or "/campground.php" or "/inventory.php")
         {
-            Interlocked.Increment(ref _browserLoads);
+            if (path == "/game.php") Interlocked.Increment(ref _browserLoads);
+            var html = path == "/game.php"
+                ? """<html><frameset cols="200,*"><frame name="charpane" src="/charpane.php"><frame name="mainpane" src="/main.php"></frameset></html>"""
+                : $"<html><body>Offline browser fixture ({path})</body></html>";
             return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
             {
-                Content = new StringContent("<html><body>Offline browser fixture</body></html>", System.Text.Encoding.UTF8, "text/html")
+                Content = new StringContent(html, System.Text.Encoding.UTF8, "text/html")
             });
         }
         throw new HttpRequestException("UiQa is offline; no request leaves the process.");

@@ -33,6 +33,8 @@ public sealed record DesktopCombatSettings
     public bool StopOnTurtle { get; init; }
     public bool UseChoiceDefaults { get; init; } = true;
     public string ChoiceOverridesText { get; init; } = "";
+    public bool MaintainMood { get; init; }
+    public string MoodProfile { get; init; } = "default";
 }
 
 /// <summary>
@@ -311,7 +313,13 @@ public sealed class DesktopSettingsStore
                         settings.Set(d.Key, n);
             if (root["combat"] is JsonObject combat)
             {
-                try { settings.Combat = combat.Deserialize<DesktopCombatSettings>(Write) ?? new(); }
+                try
+                {
+                    var loadedCombat = combat.Deserialize<DesktopCombatSettings>(Write) ?? new();
+                    if (string.IsNullOrWhiteSpace(loadedCombat.MoodProfile))
+                        loadedCombat = loadedCombat with { MoodProfile = "default" };
+                    settings.Combat = loadedCombat;
+                }
                 catch (JsonException) { /* Keep the other settings if this section is malformed. */ }
             }
             settings.FavoriteLocations = Strings(root, "favoriteLocations", LocationPickerViewModel.FavoriteLimit);

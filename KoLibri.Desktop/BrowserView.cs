@@ -27,6 +27,7 @@ public sealed class BrowserView : UserControl, IDisposable
     private AccountRole? _hostRole;
     private KolibriSession? _hostBinding;
     private IEmbeddedBrowser? _web;
+    private readonly BrowserAddressState _addressState = new();
     private bool _engineSeen;
     private bool _navigated;
     private bool _disposed;
@@ -36,10 +37,12 @@ public sealed class BrowserView : UserControl, IDisposable
     private readonly Button _back = Tool("◀", "Back");
     private readonly Button _forward = Tool("▶", "Forward");
     private readonly Button _reload = Tool("⟳", "Reload");
-    private readonly Button _adventure = Tool("Adventure", "Open adventure.php");
-    private readonly Button _main = Tool("Main page", "Open main.php");
+    private readonly Button _main = QuickTool("Main", "Open Main in the main pane");
+    private readonly Button _adventure = QuickTool("Adventure", "Open Adventure in the main pane");
+    private readonly Button _campground = QuickTool("Campground", "Open Campground in the main pane");
+    private readonly Button _inventory = QuickTool("Inventory", "Open Inventory in the main pane");
     private readonly Button _external = Tool("Open in system browser", "Open the relay URL in your default browser");
-    private readonly TextBox _address = new() { MinWidth = 0, Watermark = "/main.php", VerticalContentAlignment = VerticalAlignment.Center };
+    private readonly TextBox _address = new() { Name = "BrowserAddressBox", MinWidth = 160, Watermark = "/main.php", VerticalContentAlignment = VerticalAlignment.Center };
     private readonly ContentControl _body = new();
     private readonly TextBlock _message = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap, MaxWidth = 640 };
     private readonly Border _messagePanel = new() { Padding = new Thickness(24), VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Left };
@@ -50,30 +53,40 @@ public sealed class BrowserView : UserControl, IDisposable
     public BrowserView()
     {
         _address.SetValue(AutomationProperties_NameProperty(), "Relay address (paths on the relay only)");
-        _address.KeyDown += (_, e) =>
+        _address.KeyDown += async (_, e) =>
         {
             if (e.Key != Avalonia.Input.Key.Enter) return;
             e.Handled = true;
             if (_host is null) return;
-            if (BrowserNavigationPolicy.ResolveTyped(_hostOrigin, _address.Text) is { } path) NavigateToPath(path);
-            else _status("The address bar only opens pages of the relay, for example /main.php.");
+            await NavigateMainAsync(_address.Text ?? string.Empty);
         };
         _back.Click += (_, _) => _web?.GoBack();
         _forward.Click += (_, _) => _web?.GoForward();
         _reload.Click += async (_, _) => await OpenAsync(forceRefresh: true);
-        _adventure.Click += (_, _) => NavigateToPath("/adventure.php");
-        _main.Click += (_, _) => NavigateToPath("/main.php");
+        _main.Click += async (_, _) => await NavigateMainAsync("/main.php");
+        _adventure.Click += async (_, _) => await NavigateMainAsync("/adventure.php");
+        _campground.Click += async (_, _) => await NavigateMainAsync("/campground.php");
+        _inventory.Click += async (_, _) => await NavigateMainAsync("/inventory.php");
         _external.Click += (_, _) => OpenInSystemBrowser();
 
-        var bar = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 8) };
+        var row1 = new DockPanel { LastChildFill = true };
         var left = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         left.Children.Add(_back); left.Children.Add(_forward); left.Children.Add(_reload);
-        left.Children.Add(_adventure); left.Children.Add(_main);
         DockPanel.SetDock(left, Dock.Left);
         DockPanel.SetDock(_external, Dock.Right);
-        bar.Children.Add(left);
-        bar.Children.Add(_external);
-        bar.Children.Add(new Border { Margin = new Thickness(8, 0), Child = _address });
+        row1.Children.Add(left);
+        row1.Children.Add(_external);
+        row1.Children.Add(new Border { Margin = new Thickness(8, 0), Child = _address });
+
+        var row2 = new WrapPanel { Orientation = Orientation.Horizontal };
+        row2.Children.Add(_main);
+        row2.Children.Add(_adventure);
+        row2.Children.Add(_campground);
+        row2.Children.Add(_inventory);
+
+        var bar = new StackPanel { Spacing = 6, Margin = new Thickness(0, 0, 0, 8) };
+        bar.Children.Add(row1);
+        bar.Children.Add(row2);
 
         var root = new DockPanel { LastChildFill = true };
         DockPanel.SetDock(bar, Dock.Top);
@@ -106,6 +119,13 @@ public sealed class BrowserView : UserControl, IDisposable
         var b = new Button { Content = text };
         ToolTip.SetTip(b, tip);
         b.SetValue(Avalonia.Automation.AutomationProperties.NameProperty, tip);
+        return b;
+    }
+
+    private static Button QuickTool(string text, string tip)
+    {
+        var b = Tool(text, tip);
+        b.Margin = new Thickness(0, 0, 6, 0);
         return b;
     }
 
@@ -188,7 +208,7 @@ public sealed class BrowserView : UserControl, IDisposable
             return;
         }
         ShowWebView();
-        NavigateToPath("/main.php");
+        await NavigateMainAsync("/game.php");
     }
 
     private bool IsCurrent(int generation, AccountRole role) =>
@@ -248,8 +268,8 @@ public sealed class BrowserView : UserControl, IDisposable
             {
                 if (generation != _generation) return;
                 _engineSeen = true; _navigated = true; UpdateNavButtons();
-                var shown = BrowserNavigationPolicy.DisplayPath(origin, url);
-                if (shown.Length > 0) _address.Text = shown;
+                var shown = _addressState.OnNavigationCompleted(origin, url);
+                if (!string.IsNullOrEmpty(shown)) _address.Text = shown;
             });
             // A new window is never opened here; same-origin targets load in this view, others ask first.
             web.NewWindowRequested += url => Dispatcher.UIThread.Post(async () =>
@@ -258,7 +278,7 @@ public sealed class BrowserView : UserControl, IDisposable
                 switch (BrowserNavigationPolicy.Decide(origin, url))
                 {
                     case BrowserNavigationDecision.Allow:
-                        if (BrowserNavigationPolicy.ResolveTyped(origin, url) is { } p) NavigateToPath(p);
+                        if (BrowserNavigationPolicy.ResolveTyped(origin, url) is { } p) await NavigateMainAsync(p);
                         break;
                     case BrowserNavigationDecision.AskExternal:
                         await AskOpenExternalAsync(url);
@@ -307,15 +327,57 @@ public sealed class BrowserView : UserControl, IDisposable
         "You can still use the relay: “Open in system browser” opens it in your default browser. " +
         "Note that browsers share cookies between local ports, so do not browse other local servers with that profile while the relay runs.";
 
-    private void NavigateToPath(string path)
+    private async Task NavigateMainAsync(string rawPath)
     {
         if (_host is null) return;
-        if (_web is { } web)
+        var resolved = BrowserNavigationPolicy.ResolveTyped(_hostOrigin, rawPath);
+        if (resolved is null)
         {
-            // The first load goes through the secret enter URL; after that the cookie is in the view's own jar.
-            web.Navigate(_host.EntryUri(path));
-            _status($"Browser: {path}");
+            _status("The address bar only opens pages of the relay, for example /main.php.");
+            return;
         }
+        if (string.Equals(resolved, "/game.php", StringComparison.OrdinalIgnoreCase))
+        {
+            var shownTop = _addressState.RecordMainpaneNavigation("/game.php");
+            _address.Text = shownTop;
+            if (_web is { } topWeb)
+            {
+                topWeb.Navigate(_host.EntryUri("/game.php"));
+                _status($"Browser: {shownTop}");
+            }
+            return;
+        }
+        if (!BrowserNavigationPolicy.IsValidMainpaneTarget(resolved))
+        {
+            _status("The address bar only opens valid KoL pages, for example /main.php.");
+            return;
+        }
+        var redacted = BrowserNavigationPolicy.RedactUrl(resolved);
+        if (_web is not { } web)
+        {
+            _addressState.RecordMainpaneNavigation(resolved);
+            _address.Text = redacted;
+            return;
+        }
+        if (_navigated && BrowserNavigationPolicy.IsGameFramesetUrl(_hostOrigin, _addressState.LastCompletedUrl))
+        {
+            var generation = _generation;
+            if (await web.TryExecuteScriptAsync(BrowserNavigationPolicy.MainpaneScript(resolved)))
+            {
+                if (generation == _generation)
+                {
+                    var shown = _addressState.RecordMainpaneNavigation(resolved);
+                    _address.Text = shown;
+                    _status($"Browser: {shown}");
+                }
+                return;
+            }
+            if (generation != _generation || _host is null || !ReferenceEquals(_web, web)) return;
+        }
+        var fallbackShown = _addressState.RecordMainpaneNavigation(resolved);
+        _address.Text = fallbackShown;
+        web.Navigate(_host.EntryUri(BrowserNavigationPolicy.FramesetPath(resolved)));
+        _status($"Browser: {fallbackShown}");
     }
 
     private void UpdateNavButtons()
@@ -329,7 +391,7 @@ public sealed class BrowserView : UserControl, IDisposable
 
     private void SetControlsEnabled(bool on)
     {
-        foreach (var b in new[] { _back, _forward, _reload, _adventure, _main }) b.IsEnabled = on;
+        foreach (var b in new[] { _back, _forward, _reload, _main, _adventure, _campground, _inventory }) b.IsEnabled = on;
         _address.IsEnabled = on;
         _external.IsEnabled = true;
     }
@@ -348,6 +410,7 @@ public sealed class BrowserView : UserControl, IDisposable
     {
         var web = _web;
         _web = null;
+        _addressState.ClearCompletedUrl();
         _body.Content = _messagePanel;
         SetControlsEnabled(false);
         if (web is WebKitGtkView gtk) gtk.Release();
@@ -364,8 +427,9 @@ public sealed class BrowserView : UserControl, IDisposable
         {
             if (_host is null) await OpenAsync();
             if (_host is null) { _status("Sign in first: the relay needs a KoL session."); return; }
+            var target = _addressState.ResolveSystemBrowserTarget(_hostOrigin, _address.Text);
             // The URL carries this run's secret; it goes to the default browser only, never into a log.
-            Process.Start(new ProcessStartInfo(_host.EntryUri("/main.php").ToString()) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(_host.EntryUri(target).ToString()) { UseShellExecute = true });
             _status("The relay was opened in your system browser.");
         }
         catch (Exception exception)
@@ -413,6 +477,7 @@ public sealed class BrowserView : UserControl, IDisposable
         DetachWebView();
         if (_host is { } host) DisposeInBackground(host);
         _host = null; _hostRole = null; _hostBinding = null; _hostOrigin = "";
+        _addressState.Reset();
         _address.Text = "";
     }
 

@@ -27,6 +27,9 @@ internal static class AgentGuard
     /// <summary>Tests only: a temporary folder instead of the user's approval-token file.</summary>
     internal static string? TokenRootOverride { get; set; }
 
+    /// <summary>Tests only: replaces /dev/tty confirmation so agent-guard tests never block in a PTY.</summary>
+    internal static Func<string, bool?>? ConfirmOverride { get; set; }
+
     internal static string TokenRoot => TokenRootOverride ?? KolibriCli.ConfiguredStateDirectory ?? ApprovalTokenStore.DefaultRoot();
 
     public static bool IsWrite(string[] args)

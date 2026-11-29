@@ -42,9 +42,22 @@ kolibri adventure fight --action attack --until-end --execute --approval-token T
 `adventure run` fights with `--fight-action` (default `attack`; `run`, `skill:ID`, `item:ID`), bounded by
 `--max-fight-rounds` (30) and `--min-hp-percent` (20), and answers choices from `--choice-action CHOICE:OPTION` and
 the choice policy (below). Farm runs support `--combat-rules` or `--combat-rules-file`, `--recover-hp`,
-`--recover-mp`, `--upkeep` and stop flags such as `--stop-item` and `--stop-on-turtle`. Turtle Tamer encounters are
+`--recover-mp`, `--upkeep`, `--mood [PROFILE]` / `--mood-profile PROFILE`, and stop flags such as `--stop-item` and `--stop-on-turtle`. Turtle Tamer encounters are
 clicked through by default. `--max-recovery-adventures N` sets the paid-rest budget, which defaults to zero.
 See `kolibri adventure run --help` for flag syntax.
+
+### Moods (multi-effect buff upkeep)
+
+```bash
+kolibri mood list [--role main|mallbot] [--profile default]
+kolibri mood add --role main --effect "Empathy" --min-turns 5 --step "skill:Empathy of the Newt" [--profile default]
+kolibri mood remove --role main --effect "Empathy" [--profile default]
+kolibri mood clear --role main [--profile default]
+kolibri mood apply --role main [--profile default] [--max-steps 20]             # read-only preview (0 POSTs)
+kolibri mood apply --role main [--profile default] [--max-steps 20] --execute   # apply buffs now
+```
+
+Mood profiles are stored per account in `<state>/accounts/<role>/moods.json`. Only `skill:...` / `cast ...` and `item:...` / `use ...` steps are allowed (`rest` is rejected because resting may spend adventures). Pass `--mood` (uses `default`) or `--mood-profile NAME` to `kolibri adventure run` to maintain the saved mood automatically between turns.
 
 ### Diet preview
 

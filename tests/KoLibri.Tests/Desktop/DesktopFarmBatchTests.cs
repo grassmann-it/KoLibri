@@ -379,4 +379,49 @@ public sealed class DesktopFarmBatchTests
             Assert.Equal(2, kol.Posts().Count(p => p.Path.EndsWith("choice.php") && p.Form.Contains("option=1")));
         });
     }
+
+    [Fact]
+    public Task Mood_in_FarmOptions_casts_multiple_buffs_and_raises_MaxRecoveryStepsPerTurn()
+    {
+        var kol = AdventureKit.FightKol(AdventureKit.FightWon);
+        var polka = false;
+        var empathy = false;
+        kol.On("GET api.php?what=status", (_, _) =>
+        {
+            var effects = new List<string>();
+            if (polka) effects.Add("\"e0\":[\"Polka of Plenty\",5]");
+            if (empathy) effects.Add("\"e1\":[\"Empathy\",5]");
+            var json = effects.Count == 0
+                ? kol.StatusJson()
+                : kol.StatusJson().Replace("\"effects\":{}", "\"effects\":{" + string.Join(",", effects) + "}");
+            return FakeKol.Html(json);
+        });
+        kol.On("POST runskillz.php", (_, form) =>
+        {
+            if (form.Contains("whichskill=6006")) { polka = true; return FakeKol.Html("<html><body>You acquire an effect: Polka of Plenty</body></html>"); }
+            if (form.Contains("whichskill=2009")) { empathy = true; return FakeKol.Html("<html><body>You acquire an effect: Empathy</body></html>"); }
+            return FakeKol.Html("<html><body>Nothing</body></html>");
+        });
+
+        var mood = new MoodProfile("default",
+        [
+            new MoodEntry(63, "Polka of Plenty", 3, MoodStepKind.Cast, 6006),
+            new MoodEntry(50, "Empathy", 3, MoodStepKind.Cast, 2009)
+        ]);
+        var bigMood = new MoodProfile("big", Enumerable.Range(1, 6)
+            .Select(i => new MoodEntry(i, $"Buff {i}", 3, MoodStepKind.Cast, 6006)).ToArray());
+        Assert.Equal(8, (FarmOptions.Default with { Mood = bigMood }).MaxRecoveryStepsPerTurn);
+
+        return WithSession(kol, async (session, browser) =>
+        {
+            var farm = FarmOptions.Default with { Mood = mood };
+            Assert.NotSame(RecoveryPolicies.None, farm.BuildRecovery());
+            await session.RunTurnsAsync(browser, AdventureKit.Garden, 1, null, farm: farm);
+
+            var skillPosts = kol.Posts().Where(p => p.Path == "/runskillz.php").ToArray();
+            Assert.Equal(2, skillPosts.Length);
+            Assert.Contains(skillPosts, p => p.Form.Contains("whichskill=6006"));
+            Assert.Contains(skillPosts, p => p.Form.Contains("whichskill=2009"));
+        });
+    }
 }

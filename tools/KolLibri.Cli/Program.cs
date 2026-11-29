@@ -37,7 +37,7 @@ internal static partial class KolibriCli
         {
             int? CheckAgent() => AgentGuard.IsWrite(args) ? AgentGuard.Check(args, env,
                 Console.IsInputRedirected, Console.IsOutputRedirected, AgentGuard.UnattendedAllowed(AgentConfigPath()),
-                AgentGuard.ConfirmOnTerminal, Console.Error) : null;
+                AgentGuard.ConfirmOverride ?? AgentGuard.ConfirmOnTerminal, Console.Error) : null;
 
             var command = args[0].ToLowerInvariant();
             if (command == "agent-mode") return AgentGuard.Command(args[1..], AgentConfigPath());
@@ -64,6 +64,7 @@ internal static partial class KolibriCli
                 "keys" => await KeysAsync(args[1..]),
                 "rest" => await RestAsync(args[1..]),
                 "cast" => await CastAsync(args[1..]),
+                "mood" => await MoodCommandAsync(args[1..], env),
                 "relay" => await RelayAsync(args[1..]),
                 "crm-block" => await CrmBlockAsync(args[1..]),
                 "mall" => await MallAsync(args[1..]),
@@ -288,10 +289,11 @@ internal static partial class KolibriCli
         PrintDietHelp(w);
         PrintGearHelp(w);
         w.WriteLine("  rest --role R [--times N] [--execute]            rest at the campground (free rests are free; other rests can cost adventures)");
+        PrintMoodHelp(w);
         w.WriteLine("  mall --role mallbot --item ITEM_ID [--refresh]");
         w.WriteLine("  mall-reconcile --role mallbot [--settle|--release]   resolve unclear Mall purchase Meat (asks to confirm the amount)");
         w.WriteLine("  adventure run --location ID [--role main] [--max-turns N] [--fight-action attack|skill:ID|item:ID|run]");
-        w.WriteLine("                [--choice-action CHOICE:OPTION] [--execute --approval-token TOKEN]");
+        w.WriteLine("                [--mood [PROFILE] | --mood-profile PROFILE] [--choice-action CHOICE:OPTION] [--execute --approval-token TOKEN]");
         w.WriteLine("  choice pending|submit|policy ...                 open choices; submit previews unless --execute");
         w.WriteLine("  daily run [--role main|mallbot] [--hermit-clovers N] [--cargo-pocket auto|none|N[,M]] [--chess] [--skip campfire|hermit|internet-shop|toaster|vip|cargo|chess] [--execute --approval-token TOKEN]");
         if (experimental)
