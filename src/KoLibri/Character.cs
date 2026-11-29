@@ -164,12 +164,49 @@ namespace KoLibri
                     : new CoreSpiel.UnequipInventoryItem(Mapping.ToCoreSlot(slot)), cancellationToken);
 
         public Task<ActionResult> WearOutfitAsync(int outfitId, CancellationToken cancellationToken = default)
-            => SimpleAsync(GuardedActionKind.Equip, $"wear outfit {outfitId}", null,
+        {
+            ArgumentOutOfRangeException.ThrowIfZero(outfitId);
+            return SimpleAsync(GuardedActionKind.Equip, $"wear outfit {outfitId}", null,
                 (_, _) => Task.FromResult<CoreSpiel.CharacterAction>(new CoreSpiel.WearCharacterOutfit(outfitId)), cancellationToken);
+        }
+
+        public Task<ActionResult> SaveOutfitAsync(string name, CancellationToken cancellationToken = default)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+            var trimmed = name.Trim();
+            return SimpleAsync(GuardedActionKind.Equip, $"save outfit \"{trimmed}\"", null,
+                (_, _) => Task.FromResult<CoreSpiel.CharacterAction>(new CoreSpiel.SaveCharacterOutfit(trimmed)), cancellationToken);
+        }
 
         public Task<ActionResult> SetFamiliarAsync(int familiarId, CancellationToken cancellationToken = default)
             => SimpleAsync(GuardedActionKind.Equip, $"take familiar {familiarId}", null,
                 (_, _) => Task.FromResult<CoreSpiel.CharacterAction>(new CoreSpiel.SelectCharacterFamiliar(familiarId)), cancellationToken);
+
+        public async Task<IReadOnlyList<OwnedFamiliar>> GetFamiliarsAsync(CancellationToken cancellationToken = default)
+        {
+            var page = await _session.GetPageAsync("familiar.php", cancellationToken: cancellationToken).ConfigureAwait(false);
+            var data = _session.Client.Data;
+            var parsed = CoreSpiel.KoLGearPageParser.ParseFamiliars(
+                page.Html,
+                speciesById: id => data.FamiliarSpecies(id),
+                itemIdByName: name => data.FindItem(name)?.Item.Id,
+                itemByDescId: descId => data.FindItemByDescId(descId));
+            return parsed.Select(f => new OwnedFamiliar(
+                f.FamiliarId, f.Species, f.CustomName, f.Weight, f.EquippedItemId, f.EquippedItemName, f.IsActive)).ToArray();
+        }
+
+        public async Task<IReadOnlyList<AvailableOutfit>> GetOutfitsAsync(CancellationToken cancellationToken = default)
+        {
+            var page = await _session.GetPageAsync(
+                "inventory.php",
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["which"] = "2" },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            var data = _session.Client.Data;
+            var parsed = CoreSpiel.KoLGearPageParser.ParseOutfits(
+                page.Html,
+                outfitNameById: id => data.OutfitName(id));
+            return parsed.Select(o => new AvailableOutfit(o.OutfitId, o.Name, o.IsCustom)).ToArray();
+        }
 
         // ------------------------------------------------------------------ helpers
 
@@ -259,6 +296,22 @@ namespace KoLibri
     }
 
     public enum ActionStatus { Done, Partial, Rejected, Unclear }
+
+    /// <summary>Ein eigenes Familiar aus dem Terrarium (<c>familiar.php</c>).</summary>
+    public sealed record OwnedFamiliar(
+        int FamiliarId,
+        string Species,
+        string CustomName,
+        int Weight,
+        int? EquippedItemId,
+        string? EquippedItemName,
+        bool IsActive);
+
+    /// <summary>Ein verfügbares Standard- (&gt; 0) oder Custom-Outfit (&lt; 0) aus <c>inventory.php?which=2</c>.</summary>
+    public sealed record AvailableOutfit(
+        int OutfitId,
+        string Name,
+        bool IsCustom);
 
     /// <summary>Ergebnis einer verändernden Aktion, mit Status vorher/nachher, wo gelesen.</summary>
     public sealed record ActionResult(ActionStatus Status, int Completed, string? Rejection, Page? Page)

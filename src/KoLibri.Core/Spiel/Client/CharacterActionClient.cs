@@ -14,6 +14,7 @@ public sealed record UseInventoryItem(int ItemId) : CharacterAction;
 public sealed record EquipInventoryItem(int ItemId, CharacterEquipmentSlot Slot, bool DualWield = false) : CharacterAction;
 public sealed record UnequipInventoryItem(CharacterEquipmentSlot Slot) : CharacterAction;
 public sealed record WearCharacterOutfit(int OutfitId) : CharacterAction;
+public sealed record SaveCharacterOutfit(string Name) : CharacterAction;
 public sealed record SelectCharacterFamiliar(int FamiliarId) : CharacterAction;
 public sealed record EquipCharacterFamiliar(int FamiliarId, int? ItemId) : CharacterAction;
 
@@ -178,6 +179,9 @@ public sealed class CharacterActionClient
                 => "KoL refused to use the item.",
             RequestFriarBlessing when response.Contains("one of those per day", StringComparison.OrdinalIgnoreCase)
                 => "KoL reports that today's Friar blessing has already been used.",
+            SaveCharacterOutfit when System.Text.RegularExpressions.Regex.IsMatch(response,
+                @"(?i)you (can't|cannot|must|aren't|are not) (save|name|wearing|enter)|already (have|exists)|not wearing any|invalid outfit|no equipment")
+                => "KoL refused to save the custom outfit.",
             _ => null
         };
 
@@ -426,6 +430,13 @@ public sealed class CharacterActionClient
                 fields["which"] = "2";
                 fields["action"] = "outfit";
                 fields["whichoutfit"] = outfit.OutfitId.ToString(CultureInfo.InvariantCulture);
+                return ("inv_equip.php", fields);
+            case SaveCharacterOutfit saveOutfit:
+                ArgumentException.ThrowIfNullOrWhiteSpace(saveOutfit.Name);
+                fields.Remove("ajax");
+                fields["which"] = "2";
+                fields["action"] = "customoutfit";
+                fields["outfitname"] = saveOutfit.Name.Trim();
                 return ("inv_equip.php", fields);
             case SelectCharacterFamiliar familiar:
                 fields["action"] = "newfam";

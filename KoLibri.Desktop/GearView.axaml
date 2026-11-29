@@ -2,13 +2,14 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:local="clr-namespace:KoLibri.Desktop"
              x:Class="KoLibri.Desktop.GearView">
-  <Border Classes="card">
-    <StackPanel Spacing="12">
+  <StackPanel Spacing="12">
+    <Border Classes="card">
+      <StackPanel Spacing="10">
         <TextBlock Text="Equipment and familiar" Classes="h3" />
         <ItemsControl x:Name="CharacterEquipmentStatus">
           <ItemsControl.ItemTemplate>
             <DataTemplate x:DataType="local:EquipmentSlotRow">
-              <Grid ColumnDefinitions="128,*" ColumnSpacing="8" Margin="0,2">
+              <Grid ColumnDefinitions="136,*" ColumnSpacing="8" Margin="0,2">
                 <TextBlock Text="{Binding Label}" Classes="muted" />
                 <TextBlock Grid.Column="1" Text="{Binding Name}" TextWrapping="Wrap" />
               </Grid>
@@ -17,24 +18,96 @@
         </ItemsControl>
         <WrapPanel>
           <Button Content="Read equipment" Click="ReadCharacterEquipmentClick" />
-          <ComboBox x:Name="CharacterSlotPicker" Width="135"
+          <ComboBox x:Name="CharacterSlotPicker" Width="135" Margin="0,0,6,6"
                     AutomationProperties.Name="Equipment slot" />
           <Button Content="Unequip slot" Click="UnequipCharacterSlotClick" />
         </WrapPanel>
+      </StackPanel>
+    </Border>
+
+    <Border Classes="card">
+      <StackPanel Spacing="10">
+        <TextBlock Text="Terrarium &amp; familiar gear" Classes="h3" />
         <WrapPanel>
-          <TextBox x:Name="CharacterOutfitId" Watermark="Outfit ID" Width="105" />
+          <TextBox x:Name="FamiliarSearchBox" Watermark="Search familiars…" Width="165" Margin="0,0,6,6"
+                   TextChanged="FamiliarSearchChanged"
+                   AutomationProperties.Name="Search familiars" />
+          <ComboBox x:Name="FamiliarPicker" MinWidth="220" MaxWidth="360" Margin="0,0,6,6"
+                    SelectionChanged="FamiliarSelectionChanged"
+                    AutomationProperties.Name="Owned familiar" />
+          <TextBox x:Name="CharacterFamiliarId" Watermark="ID" Width="68" Margin="0,0,6,6"
+                   AutomationProperties.Name="Familiar ID" />
+          <Button Content="Switch familiar" Click="SwitchCharacterFamiliarClick" />
+        </WrapPanel>
+        <WrapPanel>
+          <TextBox x:Name="FamiliarItemSearchBox" Watermark="Search familiar items…" Width="165" Margin="0,0,6,6"
+                   TextChanged="FamiliarItemSearchChanged"
+                   AutomationProperties.Name="Search familiar items" />
+          <ComboBox x:Name="FamiliarItemPicker" MinWidth="210" MaxWidth="340" Margin="0,0,6,6"
+                    AutomationProperties.Name="Familiar item" />
+          <Button Content="Equip familiar item" Click="EquipCharacterFamiliarItemClick" />
+          <Button Content="Unequip familiar" Click="UnequipCharacterFamiliarClick" />
+        </WrapPanel>
+      </StackPanel>
+    </Border>
+
+    <Border Classes="card">
+      <StackPanel Spacing="10">
+        <TextBlock Text="Outfits" Classes="h3" />
+        <WrapPanel>
+          <TextBox x:Name="OutfitSearchBox" Watermark="Search outfits…" Width="165" Margin="0,0,6,6"
+                   TextChanged="OutfitSearchChanged"
+                   AutomationProperties.Name="Search outfits" />
+          <ComboBox x:Name="OutfitPicker" MinWidth="210" MaxWidth="340" Margin="0,0,6,6"
+                    SelectionChanged="OutfitSelectionChanged"
+                    AutomationProperties.Name="Available outfit" />
+          <TextBox x:Name="CharacterOutfitId" Watermark="ID" Width="68" Margin="0,0,6,6"
+                   AutomationProperties.Name="Outfit ID" />
           <Button Content="Wear outfit" Click="WearCharacterOutfitClick" />
         </WrapPanel>
         <WrapPanel>
-          <TextBox x:Name="CharacterFamiliarId" Watermark="Familiar ID" Width="105" />
-          <Button Content="Switch familiar" Click="SwitchCharacterFamiliarClick" />
-          <Button Content="Unequip familiar" Click="UnequipCharacterFamiliarClick" />
+          <TextBox x:Name="SaveOutfitNameBox" Watermark="New custom outfit name" Width="220" Margin="0,0,6,6"
+                   AutomationProperties.Name="Custom outfit name" />
+          <Button x:Name="SaveOutfitButton" Content="Save current outfit" Click="SaveCharacterOutfitClick" />
         </WrapPanel>
+      </StackPanel>
+    </Border>
+
+    <Border Classes="card">
+      <StackPanel Spacing="10">
+        <TextBlock Text="Loadout modifier maximizer" Classes="h3" />
         <WrapPanel>
-          <TextBox x:Name="CharacterModifierGoal" Watermark="Modifier, e.g. Item Drop" Width="170" />
-          <Button Content="Compare selected slot" Click="CompareCharacterEquipmentClick" />
+          <ComboBox x:Name="MaximizerGoalPicker" MinWidth="210" Margin="0,0,6,6"
+                    SelectionChanged="MaximizerGoalSelectionChanged"
+                    AutomationProperties.Name="Maximizer goal" />
+          <Button x:Name="MaximizePreviewButton" Content="Maximize preview" Click="MaximizeLoadoutPreviewClick" />
+          <Button x:Name="EquipMaximizedButton" Content="Equip maximized loadout" Classes="primary"
+                  IsEnabled="False" Click="EquipMaximizedLoadoutClick" />
         </WrapPanel>
+        <TextBlock x:Name="MaximizerSummaryText" TextWrapping="Wrap" Classes="muted" />
+        <Border x:Name="MaximizerChangesBorder" IsVisible="False"
+                Classes="panel-subtle">
+          <StackPanel Spacing="4">
+            <Grid ColumnDefinitions="108,*,72" ColumnSpacing="8">
+              <TextBlock Text="Slot" FontWeight="SemiBold" FontSize="12" Classes="muted" />
+              <TextBlock Grid.Column="1" Text="Current → Proposed" FontWeight="SemiBold" FontSize="12" Classes="muted" />
+              <TextBlock Grid.Column="2" Text="Delta" FontWeight="SemiBold" FontSize="12" Classes="muted" HorizontalAlignment="Right" />
+            </Grid>
+            <ItemsControl x:Name="MaximizerChangesList">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="local:MaximizerChangeRow">
+                  <Grid ColumnDefinitions="108,*,72" ColumnSpacing="8" Margin="0,3">
+                    <TextBlock Text="{Binding SlotLabel}" Classes="muted" TextWrapping="Wrap" />
+                    <TextBlock Grid.Column="1" Text="{Binding TransitionText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Column="2" Text="{Binding DeltaText}" FontWeight="SemiBold" HorizontalAlignment="Right" />
+                  </Grid>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+        </Border>
         <TextBlock x:Name="CharacterGearPreview" TextWrapping="Wrap" />
-                    </StackPanel>
-  </Border>
+      </StackPanel>
+    </Border>
+  </StackPanel>
 </UserControl>

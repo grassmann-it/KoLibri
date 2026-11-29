@@ -7,7 +7,7 @@ namespace KoLibri.Desktop;
 
 public sealed record CharacterStoredItemRow(int ItemId, bool InCloset, string Label);
 
-internal sealed record EquipmentSlotRow(string Label, string Name);
+public sealed record EquipmentSlotRow(string Label, string Name);
 
 public partial class MainWindow
 {
@@ -235,29 +235,166 @@ public partial class MainWindow
         }
     }
 
-    public async void CompareCharacterEquipmentClick(object? sender, RoutedEventArgs e)
+    private void InitializeGearViewControls()
     {
-        var modifier = this.FindControl<TextBox>("CharacterModifierGoal")?.Text?.Trim();
-        if (_catalog is null || string.IsNullOrWhiteSpace(modifier)
-            || this.FindControl<ComboBox>("CharacterSlotPicker")?.SelectedItem is not EquipSlot slot)
+        if (this.FindControl<ComboBox>("FamiliarPicker") is { } famPicker)
+            famPicker.ItemsSource = _gear.FilteredFamiliars;
+        if (this.FindControl<ComboBox>("FamiliarItemPicker") is { } famItemPicker)
+            famItemPicker.ItemsSource = _gear.FilteredFamiliarItems;
+        if (this.FindControl<ComboBox>("OutfitPicker") is { } outfitPicker)
+            outfitPicker.ItemsSource = _gear.FilteredOutfits;
+        if (this.FindControl<ComboBox>("MaximizerGoalPicker") is { } goalPicker)
         {
-            SetStatus("Select a slot and enter the modifier you want to compare.");
+            goalPicker.ItemsSource = _gear.GoalChoices;
+            goalPicker.SelectedItem = _gear.SelectedGoal;
+        }
+        if (this.FindControl<ItemsControl>("MaximizerChangesList") is { } changesList)
+            changesList.ItemsSource = _gear.MaximizerChanges;
+        SyncGearViewFromModel();
+    }
+
+    internal void SyncGearViewFromModel()
+    {
+        if (this.FindControl<ComboBox>("FamiliarPicker") is { } famPicker)
+            famPicker.SelectedItem = _gear.SelectedFamiliar;
+        if (this.FindControl<ComboBox>("FamiliarItemPicker") is { } famItemPicker)
+            famItemPicker.SelectedItem = _gear.SelectedFamiliarItem;
+        if (this.FindControl<ComboBox>("OutfitPicker") is { } outfitPicker)
+            outfitPicker.SelectedItem = _gear.SelectedOutfit;
+        if (this.FindControl<ComboBox>("MaximizerGoalPicker") is { } goalPicker)
+            goalPicker.SelectedItem = _gear.SelectedGoal;
+        if (this.FindControl<TextBlock>("MaximizerSummaryText") is { } summary)
+            summary.Text = _gear.MaximizerSummary;
+        if (this.FindControl<Border>("MaximizerChangesBorder") is { } border)
+            border.IsVisible = _gear.MaximizerChanges.Count > 0;
+        if (this.FindControl<Button>("EquipMaximizedButton") is { } equipBtn)
+            equipBtn.IsEnabled = _gear.CanEquipMaximized;
+    }
+
+    public void SeedGearForQa(
+        IReadOnlyList<EquipmentSlotRow> equipmentRows,
+        IReadOnlyList<OwnedFamiliar> familiars,
+        IReadOnlyList<AvailableOutfit> outfits,
+        Inventory inventory,
+        ModifierMaximizerResult maximizerResult)
+    {
+        if (this.FindControl<ItemsControl>("CharacterEquipmentStatus") is { } equipment)
+            equipment.ItemsSource = equipmentRows;
+        _gear.SetFamiliars(familiars);
+        _gear.SetFamiliarItems(inventory, _catalog);
+        _gear.SetOutfits(outfits);
+        _gear.SelectedGoal = _gear.GoalChoices.FirstOrDefault(g => g.Goal == maximizerResult.Goal) ?? _gear.GoalChoices[0];
+        _gear.ApplyMaximizerPreview(maximizerResult);
+        if (this.FindControl<TextBox>("CharacterFamiliarId") is { } famId && _gear.SelectedFamiliar is { } activeFam)
+            famId.Text = activeFam.FamiliarId.ToString(CultureInfo.InvariantCulture);
+        if (this.FindControl<TextBox>("CharacterOutfitId") is { } outfitId && _gear.SelectedOutfit is { } firstOutfit)
+            outfitId.Text = firstOutfit.OutfitId.ToString(CultureInfo.InvariantCulture);
+        SyncGearViewFromModel();
+    }
+
+    public void FamiliarSearchChanged(object? sender, TextChangedEventArgs e)
+    {
+        _gear.FamiliarSearchText = (sender as TextBox)?.Text ?? string.Empty;
+        SyncGearViewFromModel();
+    }
+
+    public void FamiliarItemSearchChanged(object? sender, TextChangedEventArgs e)
+    {
+        _gear.FamiliarItemSearchText = (sender as TextBox)?.Text ?? string.Empty;
+        SyncGearViewFromModel();
+    }
+
+    public void OutfitSearchChanged(object? sender, TextChangedEventArgs e)
+    {
+        _gear.OutfitSearchText = (sender as TextBox)?.Text ?? string.Empty;
+        SyncGearViewFromModel();
+    }
+
+    public void FamiliarSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if ((sender as ComboBox)?.SelectedItem is GearFamiliarOption selected)
+        {
+            _gear.SelectedFamiliar = selected;
+            if (this.FindControl<TextBox>("CharacterFamiliarId") is { } box)
+                box.Text = selected.FamiliarId.ToString(CultureInfo.InvariantCulture);
+        }
+    }
+
+    public void OutfitSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if ((sender as ComboBox)?.SelectedItem is GearOutfitOption selected)
+        {
+            _gear.SelectedOutfit = selected;
+            if (this.FindControl<TextBox>("CharacterOutfitId") is { } box)
+                box.Text = selected.OutfitId.ToString(CultureInfo.InvariantCulture);
+        }
+    }
+
+    public void MaximizerGoalSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if ((sender as ComboBox)?.SelectedItem is MaximizerGoalOption goal)
+            _gear.SelectedGoal = goal;
+    }
+
+    public async void MaximizeLoadoutPreviewClick(object? sender, RoutedEventArgs e)
+    {
+        if (_catalog is null)
+        {
+            SetStatus("KoLmafia catalog data is unavailable.");
             return;
         }
-
+        var goal = (this.FindControl<ComboBox>("MaximizerGoalPicker")?.SelectedItem as MaximizerGoalOption)?.Goal
+            ?? _gear.SelectedGoal.Goal;
         var inventory = _inventory;
         var role = _selectedRole;
-        await RunBusyOperationAsync("Comparing equipment", async token =>
+        await RunBusyOperationAsync("Maximizing loadout", async token =>
         {
-            var session = await _live.RequireSessionAsync(role, "compare equipment", token);
+            var session = await _live.RequireSessionAsync(role, "maximize equipment", token);
             var snapshot = await DesktopCharacterActions.ReadAsync(session, token);
             if (!ReferenceEquals(inventory, _inventory)) return;
-            var suggestions = CharacterModifierCalculator.CompareSlot(_catalog, snapshot, slot, modifier);
+
+            RenderCharacterEquipment(snapshot);
+            _gear.SetFamiliarItems(snapshot.Inventory, _catalog);
+            var result = _gear.PreviewMaximize(_catalog, snapshot.Status, snapshot.Equipment, snapshot.Inventory, goal);
+            SyncGearViewFromModel();
             if (this.FindControl<TextBlock>("CharacterGearPreview") is { } preview)
-                preview.Text = suggestions.Count == 0 ? "No verified catalog improvement for this slot."
-                    : string.Join("\n", suggestions.Take(5).Select(row => $"{row.Name} · +{row.Improvement:0.##} {modifier}"))
-                        + "\nKoL checks equip requirements when you equip an item.";
+                preview.Text = string.Empty;
+            SetStatus(_gear.MaximizerSummary);
         });
+    }
+
+    public async void EquipMaximizedLoadoutClick(object? sender, RoutedEventArgs e)
+    {
+        if (!_gear.CanEquipMaximized || _gear.LastMaximizerResult is null)
+        {
+            SetStatus("Run Maximize preview first.");
+            return;
+        }
+        var inventory = _inventory;
+        var role = _selectedRole;
+        await RunBusyOperationAsync("Equipping maximized loadout", async token =>
+        {
+            var session = await _live.RequireSessionAsync(role, "equip maximized loadout", token);
+            if (!ReferenceEquals(inventory, _inventory)) return;
+
+            var report = await _gear.ExecuteMaximizedLoadoutAsync((step, ct) =>
+                step.Kind == MaximizerStepKind.Unequip
+                    ? session.Character.UnequipAsync(step.Slot, ct)
+                    : session.Character.EquipAsync(step.Item!.Value, step.Slot, ct), token);
+
+            var snapshot = await DesktopCharacterActions.ReadAsync(session, token);
+            if (!ReferenceEquals(inventory, _inventory)) return;
+
+            RenderCharacterEquipment(snapshot);
+            _gear.SetFamiliarItems(snapshot.Inventory, _catalog);
+            if (_catalog is not null)
+                _gear.PreviewMaximize(_catalog, snapshot.Status, snapshot.Equipment, snapshot.Inventory, _gear.SelectedGoal.Goal);
+            SyncGearViewFromModel();
+            inventory.ApplyLiveSnapshot(DesktopLiveDataProvider.ProjectInventory(role, snapshot.Inventory, _catalog));
+            if (this.FindControl<TextBlock>("CharacterGearPreview") is { } preview)
+                preview.Text = report.Summary;
+            SetStatus(report.Summary);
+        }, forceSidebarRefresh: true);
     }
 
     public async void ReadCharacterEquipmentClick(object? sender, RoutedEventArgs e)
@@ -354,18 +491,68 @@ public partial class MainWindow
 
     public async void WearCharacterOutfitClick(object? sender, RoutedEventArgs e)
     {
-        if (TryReadCharacterId("CharacterOutfitId", out var id) && id != 0)
-            await RunCharacterActionAsync(new WearCharacterOutfit(id));
+        int? id = null;
+        if (this.FindControl<ComboBox>("OutfitPicker")?.SelectedItem is GearOutfitOption selected && selected.OutfitId != 0)
+            id = selected.OutfitId;
+        if (TryReadCharacterId("CharacterOutfitId", out var typed) && typed != 0 && (id is null || typed != id))
+            id = typed;
+        if (id is { } outfitId && outfitId != 0)
+            await RunCharacterActionAsync(new WearCharacterOutfit(outfitId));
         else
-            SetStatus("Enter an outfit ID.");
+            SetStatus("Select an outfit or enter an outfit ID.");
+    }
+
+    public async void SaveCharacterOutfitClick(object? sender, RoutedEventArgs e)
+    {
+        var name = this.FindControl<TextBox>("SaveOutfitNameBox")?.Text?.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            SetStatus("Enter a name for the custom outfit.");
+            return;
+        }
+        var role = _selectedRole;
+        var inventory = _inventory;
+        await RunBusyOperationAsync("Saving custom outfit", async token =>
+        {
+            var session = await _live.RequireSessionAsync(role, "save a custom outfit", token);
+            if (!ReferenceEquals(inventory, _inventory)) return;
+            var outcome = await session.Character.SaveOutfitAsync(name, token);
+            var outfits = await session.Character.GetOutfitsAsync(token);
+            if (!ReferenceEquals(inventory, _inventory)) return;
+            _gear.SetOutfits(outfits);
+            SyncGearViewFromModel();
+            if (outcome.Status == ActionStatus.Done && this.FindControl<TextBox>("SaveOutfitNameBox") is { } box)
+                box.Text = string.Empty;
+            var message = outcome.Status == ActionStatus.Done
+                ? $"Saved custom outfit \"{name}\"."
+                : outcome.Rejection ?? $"Saving outfit \"{name}\" returned {outcome.Status}.";
+            if (this.FindControl<TextBlock>("CharacterGearPreview") is { } preview)
+                preview.Text = message;
+            SetStatus(message);
+        });
     }
 
     public async void SwitchCharacterFamiliarClick(object? sender, RoutedEventArgs e)
     {
-        if (TryReadCharacterId("CharacterFamiliarId", out var id) && id > 0)
-            await RunCharacterActionAsync(new SelectCharacterFamiliar(id));
+        int? id = null;
+        if (this.FindControl<ComboBox>("FamiliarPicker")?.SelectedItem is GearFamiliarOption selected && selected.FamiliarId > 0)
+            id = selected.FamiliarId;
+        if (TryReadCharacterId("CharacterFamiliarId", out var typed) && typed > 0 && (id is null || typed != id))
+            id = typed;
+        if (id is { } familiarId && familiarId > 0)
+            await RunCharacterActionAsync(new SelectCharacterFamiliar(familiarId));
         else
-            SetStatus("Enter a familiar ID.");
+            SetStatus("Select a familiar or enter a familiar ID.");
+    }
+
+    public async void EquipCharacterFamiliarItemClick(object? sender, RoutedEventArgs e)
+    {
+        if (this.FindControl<ComboBox>("FamiliarItemPicker")?.SelectedItem is not GearItemOption item)
+        {
+            SetStatus("Select a familiar item from your inventory.");
+            return;
+        }
+        await RunFamiliarEquipmentAsync(item.ItemId);
     }
 
     public async void UnequipCharacterFamiliarClick(object? sender, RoutedEventArgs e)
@@ -373,9 +560,14 @@ public partial class MainWindow
 
     private Task RunFamiliarEquipmentAsync(int? itemId)
     {
-        if (TryReadCharacterId("CharacterFamiliarId", out var id) && id > 0)
+        int? famId = null;
+        if (this.FindControl<ComboBox>("FamiliarPicker")?.SelectedItem is GearFamiliarOption selected && selected.FamiliarId > 0)
+            famId = selected.FamiliarId;
+        if (TryReadCharacterId("CharacterFamiliarId", out var typed) && typed > 0 && (famId is null || typed != famId))
+            famId = typed;
+        if (famId is { } id && id > 0)
             return RunCharacterActionAsync(new EquipCharacterFamiliar(id, itemId));
-        SetStatus("Enter a familiar ID.");
+        SetStatus("Select a familiar or enter a familiar ID.");
         return Task.CompletedTask;
     }
 
@@ -401,6 +593,23 @@ public partial class MainWindow
             storedItem.ItemsSource = null;
         if (this.FindControl<TextBox>("CharacterFamiliarId") is { } familiar)
             familiar.Text = string.Empty;
+        if (this.FindControl<TextBox>("CharacterOutfitId") is { } outfit)
+            outfit.Text = string.Empty;
+        if (this.FindControl<TextBox>("SaveOutfitNameBox") is { } saveName)
+            saveName.Text = string.Empty;
+        _gear.Clear();
+        SyncGearViewFromModel();
+    }
+
+    private void RenderCharacterEquipment(CharacterSnapshot snapshot)
+    {
+        if (this.FindControl<ItemsControl>("CharacterEquipmentStatus") is { } equipment)
+        {
+            var rows = CharacterSlotChoices.Append(EquipSlot.Familiar).Select(slot => new EquipmentSlotRow(
+                EquipmentLabel(slot), ItemNameOrId(snapshot.Equipment.Slots.GetValueOrDefault(slot)?.Id)));
+            equipment.ItemsSource = rows.Append(new EquipmentSlotRow("Familiar",
+                snapshot.Status.FamiliarName ?? FamiliarNameOrId(snapshot.Status.FamiliarId))).ToArray();
+        }
     }
 
     /// <summary>The slots the Gear page's slot picker offers (0.4 order; the familiar has its own buttons).</summary>
@@ -439,13 +648,23 @@ public partial class MainWindow
                     : await DesktopCharacterActions.ExecuteAsync(session, action, token);
             if (!ReferenceEquals(inventory, _inventory)) return;
 
-            if (this.FindControl<ItemsControl>("CharacterEquipmentStatus") is { } equipment)
+            RenderCharacterEquipment(snapshot);
+            _gear.SetFamiliarItems(snapshot.Inventory, _catalog);
+            if (action is null or SelectCharacterFamiliar or EquipCharacterFamiliar or WearCharacterOutfit or UnequipInventoryItem)
             {
-                var rows = CharacterSlotChoices.Append(EquipSlot.Familiar).Select(slot => new EquipmentSlotRow(
-                    EquipmentLabel(slot), ItemNameOrId(snapshot.Equipment.Slots.GetValueOrDefault(slot)?.Id)));
-                equipment.ItemsSource = rows.Append(new EquipmentSlotRow("Familiar",
-                    snapshot.Status.FamiliarName ?? FamiliarNameOrId(snapshot.Status.FamiliarId))).ToArray();
+                try
+                {
+                    var familiars = await session.Character.GetFamiliarsAsync(token);
+                    var outfits = await session.Character.GetOutfitsAsync(token);
+                    if (ReferenceEquals(inventory, _inventory))
+                    {
+                        _gear.SetFamiliars(familiars);
+                        _gear.SetOutfits(outfits);
+                    }
+                }
+                catch (KolibriException) { }
             }
+            SyncGearViewFromModel();
             if (this.FindControl<TextBlock>("CharacterResourceStatus") is { } resources)
             {
                 var observed = snapshot.Status;
@@ -476,7 +695,7 @@ public partial class MainWindow
             }
             if (ReferenceEquals(inventory, _inventory))
                 SetStatus(verifiedMessage ?? snapshot.RejectionReason ?? DescribeCharacterAction(action, snapshot));
-        }, forceSidebarRefresh: action is CastCharacterSkill or RestAtCampground);
+        }, forceSidebarRefresh: action is CastCharacterSkill or RestAtCampground or WearCharacterOutfit or SelectCharacterFamiliar or EquipCharacterFamiliar or UnequipInventoryItem);
     }
 
     private static string EquipmentLabel(EquipSlot slot) => slot switch

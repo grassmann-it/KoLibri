@@ -114,18 +114,26 @@ namespace KoLibri
             => int.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && Item(n) is { } info ? info.Name : null;
 
         internal int EffectId(string name) => _catalog.Value.EffectIds.TryGetValue(name.Trim(), out var id) ? id : 0;
+        internal string? FamiliarSpecies(int familiarId) => _catalog.Value.FamiliarSpeciesById.TryGetValue(familiarId, out var name) ? name : null;
+        internal string? OutfitName(int outfitId) => _catalog.Value.OutfitNamesById.TryGetValue(outfitId, out var name) ? name : null;
+        internal (int Id, string Name)? FindItemByDescId(string descId)
+            => string.IsNullOrWhiteSpace(descId) ? null
+                : _catalog.Value.ItemsByDescId.TryGetValue(descId.Trim(), out var info) ? (info.Item.Id, info.Name) : null;
 
         private sealed class Catalog
         {
             public Dictionary<int, ItemInfo> ItemsById { get; } = new();
             public Dictionary<string, ItemInfo> ItemsByName { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<string, ItemInfo> ItemsByPlural { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, ItemInfo> ItemsByDescId { get; } = new(StringComparer.Ordinal);
             public Dictionary<int, SkillInfo> SkillsById { get; } = new();
             public Dictionary<string, SkillInfo> SkillsByName { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<int, LocationInfo> LocationsById { get; } = new();
             public Dictionary<string, LocationInfo> LocationsByName { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<string, MonsterInfo> MonstersByName { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<string, int> EffectIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<int, string> FamiliarSpeciesById { get; } = new();
+            public Dictionary<int, string> OutfitNamesById { get; } = new();
 
             public static Catalog Load(string? directory)
             {
@@ -175,6 +183,8 @@ namespace KoLibri
                     };
                     result.ItemsById.TryAdd(id, info);
                     result.ItemsByName.TryAdd(item.Name, info);
+                    if (!string.IsNullOrWhiteSpace(item.DescId))
+                        result.ItemsByDescId.TryAdd(item.DescId.Trim(), info);
                     if (!string.IsNullOrWhiteSpace(item.Plural) && !string.Equals(item.Plural, item.Name, StringComparison.OrdinalIgnoreCase))
                         result.ItemsByPlural.TryAdd(item.Plural, info);
                 }
@@ -199,6 +209,11 @@ namespace KoLibri
                 }
                 foreach (var effect in data.Effects.Where(e => !string.IsNullOrWhiteSpace(e.Name)))
                     result.EffectIds.TryAdd(effect.Name, effect.Id);
+                foreach (var (fidRaw, species) in data.FamiliarSpecies)
+                    if (int.TryParse(fidRaw, NumberStyles.None, CultureInfo.InvariantCulture, out var fid) && fid > 0 && !string.IsNullOrWhiteSpace(species))
+                        result.FamiliarSpeciesById.TryAdd(fid, species);
+                foreach (var outfit in data.Outfits.Where(o => o.Id > 0 && !string.IsNullOrWhiteSpace(o.Name)))
+                    result.OutfitNamesById.TryAdd(outfit.Id, outfit.Name);
                 return result;
             }
 

@@ -11,6 +11,7 @@ public sealed class CharacterActionClientTests
     [InlineData("equip", "/inv_equip.php", "slot=2")]
     [InlineData("unequip", "/inv_equip.php", "type=acc2")]
     [InlineData("outfit", "/inv_equip.php", "whichoutfit=-7")]
+    [InlineData("save outfit", "/inv_equip.php", "action=customoutfit")]
     [InlineData("familiar", "/familiar.php", "newfam=7")]
     [InlineData("familiar gear", "/familiar.php", "whichfam=7")]
     [InlineData("use", "/inv_use.php", "whichitem=123")]
@@ -30,6 +31,7 @@ public sealed class CharacterActionClientTests
             "equip" => new EquipInventoryItem(123, CharacterEquipmentSlot.Accessory2),
             "unequip" => new UnequipInventoryItem(CharacterEquipmentSlot.Accessory2),
             "outfit" => new WearCharacterOutfit(-7),
+            "save outfit" => new SaveCharacterOutfit("Item Farm"),
             "familiar" => new SelectCharacterFamiliar(7),
             "familiar gear" => new EquipCharacterFamiliar(7, 123),
             "food" => new ConsumeCharacterItem(123, CharacterConsumableKind.Food),
@@ -410,6 +412,93 @@ public sealed class CharacterActionClientTests
             () => client.ExecuteAsync(new ConsumeCharacterItem(123, CharacterConsumableKind.Food)));
         Assert.Contains("may have happened", exception.Message);
         Assert.Equal(1, handler.Posts);
+    }
+
+    [Fact]
+    public void Terrarium_and_outfit_parsers_extract_real_kol_html_structures_and_reject_login_pages()
+    {
+        const string terrariumHtml = """
+            <html><body>
+            <b>Current Familiar:</b><p><center><table><tr>
+              <td><img src="/images/itemimages/fairy.gif" onClick='fam(15)'></td>
+              <td valign=center><b>Sparkles</b>, the 20-pound Baby Gravy Fairy (<a href="familiar.php?action=putback&pwd=abc">put back in terrarium</a>)</td>
+              <td><img src="/images/itemimages/amulet.gif" onClick='descitem(999111)' title="amulet coin" alt="amulet coin"> [<a href="familiar.php?action=unequip&famid=15&pwd=abc">unequip</a>]</td>
+            </tr></table>
+            <form><select name="whichitem"><option value="849">Meat detector</option></select></form>
+            <p><b>Your Terrarium:</b>
+            <table>
+              <tr class="famrow">
+                <td><img src="/images/itemimages/lep.gif" onClick='fam(2)'></td>
+                <td><b>Lucky</b>, the 18-pound Leprechaun (324 experience, 12 kills)</td>
+                <td><b>Meat detector</b> (<a href="familiar.php?action=unequip&famid=2&pwd=abc">unequip</a>)</td>
+                <td><a href="familiar.php?action=newfam&newfam=2&pwd=abc">take with you</a></td>
+              </tr>
+              <tr class="famrow">
+                <td><img src="/images/itemimages/volleyball.gif" onClick='fam(12)'></td>
+                <td><b>Spike</b>, the 15-pound Blood-Faced Volleyball</td>
+                <td></td>
+                <td><a href="familiar.php?action=newfam&newfam=12&pwd=abc">take with you</a></td>
+              </tr>
+            </table></body></html>
+            """;
+
+        var familiars = KoLGearPageParser.ParseFamiliars(
+            terrariumHtml,
+            speciesById: id => id switch { 2 => "Leprechaun", 12 => "Blood-Faced Volleyball", 15 => "Baby Gravy Fairy", _ => null },
+            itemIdByName: name => name switch { "amulet coin" => 9345, "Meat detector" => 849, _ => null });
+
+        Assert.Equal(3, familiars.Count);
+        Assert.True(familiars[0].IsActive);
+        Assert.Equal(15, familiars[0].FamiliarId);
+        Assert.Equal("Sparkles", familiars[0].CustomName);
+        Assert.Equal("Baby Gravy Fairy", familiars[0].Species);
+        Assert.Equal(20, familiars[0].Weight);
+        Assert.Equal(9345, familiars[0].EquippedItemId);
+        Assert.Equal("amulet coin", familiars[0].EquippedItemName);
+
+        var lep = Assert.Single(familiars, f => f.FamiliarId == 2);
+        Assert.False(lep.IsActive);
+        Assert.Equal("Lucky", lep.CustomName);
+        Assert.Equal("Leprechaun", lep.Species);
+        Assert.Equal(18, lep.Weight);
+        Assert.Equal(849, lep.EquippedItemId);
+        Assert.Equal("Meat detector", lep.EquippedItemName);
+
+        var volley = Assert.Single(familiars, f => f.FamiliarId == 12);
+        Assert.Null(volley.EquippedItemId);
+        Assert.Null(volley.EquippedItemName);
+
+        const string outfitsHtml = """
+            <html><body><form action="inv_equip.php" method="post">
+            <select name="whichoutfit">
+              <option value="0">(select an outfit)</option>
+              <option value="last">Your Previous Outfit</option>
+              <optgroup label="Custom Outfits">
+                <option value="-2">Rollover &amp; Adv</option>
+                <option value="-1">Item Farm</option>
+              </optgroup>
+              <optgroup label="Normal Outfits">
+                <option value="9">Swashbuckling Getup</option>
+                <option value="1"></option>
+              </optgroup>
+            </select></form></body></html>
+            """;
+
+        var outfits = KoLGearPageParser.ParseOutfits(outfitsHtml, id => id == 1 ? "Bugbear Costume" : null);
+        Assert.Equal(4, outfits.Count);
+        Assert.Equal(-1, outfits[0].OutfitId);
+        Assert.True(outfits[0].IsCustom);
+        Assert.Equal("Item Farm", outfits[0].Name);
+        Assert.Equal(-2, outfits[1].OutfitId);
+        Assert.Equal("Rollover & Adv", outfits[1].Name);
+        Assert.Equal(1, outfits[2].OutfitId);
+        Assert.False(outfits[2].IsCustom);
+        Assert.Equal("Bugbear Costume", outfits[2].Name);
+        Assert.Equal(9, outfits[3].OutfitId);
+
+        const string loginHtml = "<html><body><form action=\"login.php\"><input name=\"loginname\"></form></body></html>";
+        Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseFamiliars(loginHtml));
+        Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseOutfits(loginHtml));
     }
 
     private sealed class PostThenFailHandler : HttpMessageHandler

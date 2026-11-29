@@ -25,6 +25,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     private GearView? _gearView;
     private SkillsEffectsView? _skillsEffectsView;
     private DailyView? _dailyView;
+    private readonly GearViewModel _gear = new();
 
     /// <summary>Finds a control by x:Name in the shell or in one of the tab views.</summary>
     public T? FindControl<T>(string name) where T : Control
@@ -192,6 +193,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _inventoryDetailPanel = this.FindControl<StackPanel>("InventoryDetailPanel");
         if (this.FindControl<ComboBox>("CharacterSlotPicker") is { } slotPicker)
             slotPicker.ItemsSource = CharacterSlotChoices;
+        InitializeGearViewControls();
         _navInventory = this.FindControl<Button>("NavInventory");
         _navDaily = this.FindControl<Button>("NavDaily");
         _navMall = this.FindControl<Button>("NavMall");

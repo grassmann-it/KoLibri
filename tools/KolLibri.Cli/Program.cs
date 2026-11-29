@@ -56,6 +56,11 @@ internal static partial class KolibriCli
                 "crm" => await CrmAsync(args[1..]),
                 "consume" => await ConsumeAsync(args[1..]),
                 "diet" => await DietCommandAsync(args[1..]),
+                "equip" => await EquipCommandAsync(args[1..]),
+                "outfit" => await OutfitCommandAsync(args[1..]),
+                "familiar" => await FamiliarCommandAsync(args[1..]),
+                "use" => await UseCommandAsync(args[1..]),
+                "maximize" => await MaximizeCommandAsync(args[1..]),
                 "keys" => await KeysAsync(args[1..]),
                 "rest" => await RestAsync(args[1..]),
                 "cast" => await CastAsync(args[1..]),
@@ -281,6 +286,7 @@ internal static partial class KolibriCli
         PrintKeysHelp(w);
         w.WriteLine("  consume --role R --kind food|drink|spleen --item ID [--qty N] [--execute]   eat/drink/spleen (preview without --execute)");
         PrintDietHelp(w);
+        PrintGearHelp(w);
         w.WriteLine("  rest --role R [--times N] [--execute]            rest at the campground (free rests are free; other rests can cost adventures)");
         w.WriteLine("  mall --role mallbot --item ITEM_ID [--refresh]");
         w.WriteLine("  mall-reconcile --role mallbot [--settle|--release]   resolve unclear Mall purchase Meat (asks to confirm the amount)");
