@@ -1,3 +1,4 @@
+using System.Text.Json;
 using KoLibri.Daily;
 using KoLibri.Desktop;
 using Xunit;
@@ -209,6 +210,113 @@ public sealed class DailyStepBoardTests : IDisposable
         Assert.Contains("40 / 100", adventure.Detail);
         Assert.Equal("done", model.Steps.First(r => r.Kind == DailyStepKind.CloverCheck).Status);
         Assert.Equal(0, kol.Count("POST", "inv_eat.php"));
+    }
+
+    [Theory]
+    [InlineData(AccountRole.Main, DailyRun.Markers.DayShortener)]
+    [InlineData(AccountRole.Mallbot, DailyRun.Markers.CampfireLeaf)]
+    public async Task Briefing_uses_daily_run_markers_and_replans_after_rollover(AccountRole role, string campfireMarker)
+    {
+        const int leaves = 225;
+        var kol = new FakeKol().On("GET api.php?what=inventory", $$"""
+            {"{{DailyRun.Ids.InflammableLeaf}}":{{leaves}},"{{DailyRun.Ids.BaconMachine}}":1,"{{DailyItems.Ids.Toaster}}":1}
+            """)
+            .On("GET campground.php", $$"""
+                <html><body>You have <b>{{leaves}}</b> leaves.
+                <form method="post" action="choice.php"><input type=hidden name=whichchoice value=1510>
+                <input type=hidden name=option value=1><input type=number name=leaves><input type=submit value="Burn Them!">
+                </form></body></html>
+                """)
+            .On("POST choice.php", "<html><body>You acquire an item: <b>day shortener</b></body></html>");
+        await using var accounts = new DesktopAccounts(new KolibriOptions
+        {
+            HttpHandler = kol,
+            AccountStore = DesktopKit.Store(role),
+            StateDirectory = _dir,
+            DisableLimiterForTests = true
+        });
+        using var provider = new DesktopLiveDataProvider(accounts);
+        var session = await accounts.RequireAsync(role);
+        session.Daily.MarkDone(campfireMarker);
+        session.Daily.MarkDone(DailyRun.Markers.BaconMachine);
+        session.Daily.MarkDone(DailyItems.Markers.Toaster);
+        foreach (var (name, _) in MemeShopCatalog.DailyItems)
+            session.Daily.MarkDone(DailyRun.Markers.MemeBuy(name));
+
+        var settings = new DesktopSettings { ExperimentalTools = role == AccountRole.Mallbot };
+        using var model = new DailyBriefingViewModel(role, provider, () => settings);
+        DailyBriefingRow Row(string surface) => Assert.Single(model.Rows, row => row.Surface == surface);
+        await model.LoadAsync();
+        var shortened = campfireMarker == DailyRun.Markers.DayShortener;
+        Assert.Equal(shortened ? "0 open · 4 done · 1 skipped" : "1 open · 3 done · 1 skipped", model.SummaryText);
+        Assert.Equal(shortened ? "done" : "open", Row("Campfire").State);
+        Assert.Equal("done", Row("Internet Meme Shop").State);
+        Assert.Equal("done", Row("Bacons").State);
+        Assert.Equal("done", Row("Toaster").State);
+        Assert.Equal("skipped", Row("Hermit").State);
+        Assert.Contains("0 clovers requested", Row("Hermit").Detail);
+
+        var options = DesktopDailyItems.Options(settings);
+        var live = await DailyRun.ReadAsync(session);
+        var plan = DailyRun.Plan(live, options);
+        if (shortened)
+            Assert.DoesNotContain(plan, step => step.Id is "choice-day-shortner" or "choice-campfire");
+        else
+            Assert.Equal("choice-day-shortner", Assert.Single(plan).Id);
+        Assert.Empty((await DailyRun.ExecuteAsync(session, plan, options)).FailedSteps);
+        Assert.Equal(shortened ? 0 : 1, kol.Requests.Count(request => request.Method == "POST"
+            && request.Form.Contains("whichchoice=1510", StringComparison.Ordinal)
+            && request.Form.Contains("leaves=", StringComparison.Ordinal)));
+
+        var markerPath = Path.Combine(_dir, "daily-done.json");
+        var markers = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(markerPath))!;
+        var yesterday = session.Daily.GameDay.AddDays(-1).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        File.WriteAllText(markerPath, JsonSerializer.Serialize(markers.ToDictionary(pair => pair.Key, _ => yesterday)));
+        kol.On("GET api.php?what=inventory", $$"""
+            {"{{DailyRun.Ids.InflammableLeaf}}":5,"{{DailyRun.Ids.BaconMachine}}":1,"{{DailyItems.Ids.Toaster}}":1}
+            """);
+        await model.LoadAsync();
+        Assert.Equal("3 open · 0 done · 2 skipped", model.SummaryText);
+        Assert.Equal("skipped", Row("Campfire").State);
+        Assert.Contains("too few leaves", Row("Campfire").Detail);
+        Assert.Equal("skipped", Row("Hermit").State);
+        Assert.Equal("open", Row("Internet Meme Shop").State);
+        Assert.Equal("open", Row("Bacons").State);
+        Assert.Equal("open", Row("Toaster").State);
+
+        kol.On("GET api.php?what=inventory", $$"""{"{{DailyRun.Ids.InflammableLeaf}}":{{leaves}}}""");
+        await model.LoadAsync();
+        Assert.Equal("open", Row("Campfire").State);
+        Assert.Equal("skipped", Row("Bacons").State);
+        Assert.Equal("no infinite BACON machine", Row("Bacons").Detail);
+    }
+
+    [Fact]
+    public async Task Briefing_replans_hermit_progress_and_meme_shop_from_the_last_snapshot()
+    {
+        var kol = new FakeKol().On("GET api.php?what=inventory", $$"""{"{{DailyRun.Ids.WorthlessTrinket}}":2}""");
+        await using var accounts = DesktopKit.Accounts(kol, DesktopKit.Store(AccountRole.Main));
+        using var provider = new DesktopLiveDataProvider(accounts);
+        var session = await accounts.RequireAsync(AccountRole.Main);
+        session.Daily.MarkDone(DailyRun.Markers.HermitClover(1));
+        using var model = new DailyBriefingViewModel(AccountRole.Main, provider);
+        DailyBriefingRow Row(string surface) => Assert.Single(model.Rows, row => row.Surface == surface);
+        await model.LoadAsync();
+        Assert.Equal("skipped", Row("Internet Meme Shop").State);
+        var before = kol.Requests.Count;
+
+        model.SetRunOptions(1, topUpBacon: false);
+        Assert.Equal("done", Row("Hermit").State);
+        model.SetRunOptions(20, topUpBacon: true);
+        Assert.Equal("open", Row("Hermit").State);
+        Assert.Contains("2 trade(s) planned", Row("Hermit").Detail);
+        Assert.Equal("open", Row("Internet Meme Shop").State);
+        Assert.Equal(before, kol.Requests.Count);
+
+        session.Daily.MarkDone(DailyRun.Markers.HermitCloversUnclear);
+        await model.LoadAsync();
+        Assert.Equal("skipped", Row("Hermit").State);
+        Assert.Contains("previous trade is unclear", Row("Hermit").Detail, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

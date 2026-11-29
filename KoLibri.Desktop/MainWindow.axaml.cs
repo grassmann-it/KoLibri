@@ -79,6 +79,8 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     private ProgressBar? _busyIndicator;
     private Button? _cancelRefreshButton;
     private CancellationTokenSource? _refreshCancellation;
+    private readonly CancellationTokenSource _windowLifetime = new();
+    private readonly CancellationToken _windowToken;
     private string _activeSection = "Adventure";
     private AccountRole _selectedRole = AccountRole.Mallbot;
     private readonly DesktopAccounts _accounts;
@@ -139,6 +141,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         DesktopAccounts? accounts = null, DesktopSettingsStore? settingsStore = null)
     {
         _settingsStore = settingsStore ?? new DesktopSettingsStore();
+        _windowToken = _windowLifetime.Token;
         _settings = _settingsStore.Load();
         // One library client for the window. The limiter comes from the settings (and the 0.4 environment knobs);
         // automatic log-in asks the saved setting before every attempt, so the Settings switch always wins.
@@ -268,17 +271,23 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         sessionTimer.Tick += (_, _) => CheckAdventureLoginExpiry();
         Opened += async (_, _) =>
         {
-            _accounts.SessionChanged += AccountSessionChanged;
+            _accounts.SessionReplaced += AccountSessionReplaced;
             sessionTimer.Start();
             await ChooseSingleConfiguredRoleAsync();
+            if (_windowToken.IsCancellationRequested) return;
             await StartupLoginAsync();
+            if (_windowToken.IsCancellationRequested) return;
             await OpenSectionAsync(_activeSection);
-            await OfferSignInIfNeededAsync();
+            if (!_windowToken.IsCancellationRequested) await OfferSignInIfNeededAsync();
         };
         Closed += (_, _) =>
         {
+            _windowLifetime.Cancel();
+            _windowLifetime.Dispose();
             sessionTimer.Stop();
-            _accounts.SessionChanged -= AccountSessionChanged;
+            _accounts.SessionReplaced -= AccountSessionReplaced;
+            foreach (var session in _confirmedSessions.Values) session.Events.Request -= ConfirmedSessionRequest;
+            _confirmedSessions.Clear();
             _sidebarVersion++;
             _navigationVersion++;
             _refreshCancellation?.Cancel();
@@ -683,6 +692,8 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     private readonly List<KoLChatMessage> _chatMessages = new();
     private long _chatCursor;
 
+    private readonly Dictionary<AccountRole, Account> _savedAccounts = new();
+
     private async Task LoadSavedAccountsAsync(CancellationToken cancellationToken = default)
     {
         try
@@ -704,21 +715,39 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     private async Task LoadSavedAccountAsync(AccountRole role, CancellationToken cancellationToken = default)
     {
         var account = await _accounts.FindAsync(role, cancellationToken);
-        if (account is null)
-            return;
+        cancellationToken.ThrowIfCancellationRequested();
+        UpdateSavedAccount(role, account);
+        if (account is null) return;
 
-        var username = account.PlayerName;
         var usernameBox = this.FindControl<TextBox>(role == AccountRole.Main ? "MainUsername" : "MallbotUsername");
         var passwordBox = this.FindControl<TextBox>(role == AccountRole.Main ? "MainPassword" : "MallbotPassword");
         var rememberBox = this.FindControl<CheckBox>(role == AccountRole.Main ? "MainRememberPassword" : "MallbotRememberPassword");
+        if (usernameBox is not null) usernameBox.Text = account.PlayerName;
+        if (passwordBox is not null) passwordBox.Text = string.Empty;
+        if (rememberBox is not null) rememberBox.IsChecked = account.HasPassword;
+    }
+
+    private void UpdateSavedAccount(AccountRole role, Account? account)
+    {
+        if (account is null) _savedAccounts.Remove(role);
+        else _savedAccounts[role] = account;
+        UpdateSettingsAccountStatus(role);
+    }
+
+    private void UpdateSettingsAccountStatus(AccountRole role)
+    {
         var status = this.FindControl<TextBlock>(role == AccountRole.Main ? "MainAccountStatus" : "MallbotAccountStatus");
-        if (usernameBox is null || passwordBox is null || rememberBox is null || status is null)
-            return;
-        usernameBox.Text = username;
-        passwordBox.Text = string.Empty;
-        rememberBox.IsChecked = account.HasPassword;
-        status.Text = rememberBox.IsChecked == true ? "Password saved · Sign in to reconnect" : "Session saved";
-        status.Foreground = ThemeBrush("WarningBrush", Brushes.DarkGoldenrod);
+        if (status is null) return;
+        var account = _savedAccounts.GetValueOrDefault(role);
+        var hasPassword = account?.HasPassword == true;
+        var connected = account is { HasSession: true }
+            && _confirmedSessions.GetValueOrDefault(role) is { IsExpired: false };
+        status.Text = connected
+            ? hasPassword ? "Connected · Password saved" : "Connected"
+            : account is null ? "Signed out"
+            : hasPassword ? "Password saved · Sign in to reconnect" : "Session saved";
+        if (account is null) status.ClearValue(TextBlock.ForegroundProperty);
+        else status.Foreground = connected ? ThemeBrush("SuccessBrush", Brushes.Green) : ThemeBrush("WarningBrush", Brushes.DarkGoldenrod);
     }
 
     /// <summary>Enter in a user name or password field signs in that role, like the button.</summary>
@@ -773,21 +802,22 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             _browserPanel?.StopForLogin(); // the old relay host still holds the previous login's cookie
             if (reuseStored)
             {
-                if (await _accounts.ReconnectAsync(role) is null)
+                if (await _accounts.ReconnectAsync(role, _windowToken) is null)
                     throw new KolibriException("Login failed: no stored password.");
             }
             else
             {
-                await _accounts.LoginAsync(role, username, password!, rememberPassword: rememberBox.IsChecked == true);
+                await _accounts.LoginAsync(role, username, password!, rememberPassword: rememberBox.IsChecked == true,
+                    cancellationToken: _windowToken);
             }
+            if (_windowToken.IsCancellationRequested) return;
             passwordBox.Text = string.Empty;
             ResetAccountViews();
             _ = RefreshSidebarAsync();
-            status.Text = "Connected";
-            status.Foreground = ThemeBrush("SuccessBrush", Brushes.LightGreen);
             SetStatus($"{role} is logged in at KoL. Read-only data can be loaded now.");
             await ReturnAfterSignInAsync(role);
         }
+        catch (OperationCanceledException) when (_windowToken.IsCancellationRequested) { }
         catch (KolibriException exception) when (exception.Message.StartsWith("Login failed", StringComparison.Ordinal))
         {
             passwordBox.Text = string.Empty;
@@ -856,7 +886,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             _statusBar.IsVisible = true;
     }
     private IBrush ThemeBrush(string key, IBrush fallback)
-        => this.FindResource(key) as IBrush ?? fallback;
+        => Application.Current?.FindResource(ActualThemeVariant, key) as IBrush ?? fallback;
     /// <summary>
     /// Wires the inventory browser: the list, the search box, the category
     /// strip and the detail pane all read from one view model so the

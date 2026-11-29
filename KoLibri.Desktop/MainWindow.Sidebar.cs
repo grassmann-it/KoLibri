@@ -15,6 +15,7 @@ public sealed partial class MainWindow
     private int _sidebarVersion;
     private Task? _forcedSidebarRefresh;
     private KolibriSession? _headerSession;
+    private readonly Dictionary<AccountRole, KolibriSession> _confirmedSessions = new();
     private KolibriSession? _adventureLogin;
     private string? _adventureLoginProblem;
 
@@ -29,7 +30,7 @@ public sealed partial class MainWindow
     {
         if (!Dispatcher.UIThread.CheckAccess())
             return Dispatcher.UIThread.InvokeAsync(() => RefreshSidebarAsync(forceRefresh, cancellationToken));
-        if (cancellationToken.IsCancellationRequested) return Task.CompletedTask;
+        if (_windowToken.IsCancellationRequested || cancellationToken.IsCancellationRequested) return Task.CompletedTask;
 
         // A navigation refresh can use the fresh snapshot already being fetched for an action.
         if (!forceRefresh && !cancellationToken.CanBeCanceled && _forcedSidebarRefresh is { IsCompleted: false } pending)
@@ -71,7 +72,7 @@ public sealed partial class MainWindow
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 if (version != _sidebarVersion || cancellationToken.IsCancellationRequested) return;
-                UpdateHeaderSession(IsTransientSidebarError(exception) ? _headerSession : null);
+                UpdateHeaderSession(IsTransientSidebarError(exception) ? _confirmedSessions.GetValueOrDefault(role) : null);
                 _adventureLogin = null;
                 _adventureLoginProblem = CharpaneState.DescribeError(exception);
                 UpdateEncounterActions();
@@ -104,16 +105,34 @@ public sealed partial class MainWindow
         UpdateEncounterActions();
     }
 
-    private void AccountSessionChanged(AccountRole role) => Dispatcher.UIThread.Post(() =>
+    private void AccountSessionReplaced(AccountRole role, KolibriSession? session) => Dispatcher.UIThread.Post(async () =>
     {
-        if (role != _selectedRole || !IsVisible) return;
-        InvalidateAdventureLogin();
-        _ = RefreshSidebarAsync();
+        if (_windowToken.IsCancellationRequested) return;
+        // Explicit sign-in and startup reconnect publish their live session here. Opening a saved cookie never does.
+        UpdateConfirmedSession(role, session);
+        if (role == _selectedRole)
+        {
+            InvalidateAdventureLogin();
+            _ = RefreshSidebarAsync();
+        }
+        if (session is not null || _settingsPanel?.IsVisible != true) return;
+        try
+        {
+            var account = await _accounts.FindAsync(role, _windowToken);
+            if (!_windowToken.IsCancellationRequested) UpdateSavedAccount(role, account);
+        }
+        catch (OperationCanceledException) when (_windowToken.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            _log.Error($"Could not refresh the saved {role} profile: {exception.GetType().Name}");
+        }
     });
 
     private void CheckAdventureLoginExpiry()
     {
         if (_headerSession?.IsExpired == true) UpdateHeaderSession(null);
+        foreach (var (role, session) in _confirmedSessions)
+            if (session.IsExpired) UpdateConfirmedSession(role, null);
         if (_adventureLogin?.IsExpired != true) return;
         _adventureLogin = null;
         _adventureLoginProblem = "The KoL session has expired. Sign in again in Settings.";
@@ -124,6 +143,39 @@ public sealed partial class MainWindow
     private void UpdateHeaderSession(KolibriSession? session)
     {
         _headerSession = session is { IsExpired: false } ? session : null;
+        UpdateConfirmedSession(_selectedRole, _headerSession);
         if (this.FindControl<Button>("SignInButton") is { } signIn) signIn.IsVisible = _headerSession is null;
+    }
+
+    private void UpdateConfirmedSession(AccountRole role, KolibriSession? session)
+    {
+        if (session?.IsExpired == true) session = null;
+        if (_confirmedSessions.TryGetValue(role, out var previous) && !ReferenceEquals(previous, session))
+        {
+            previous.Events.Request -= ConfirmedSessionRequest;
+            _confirmedSessions.Remove(role);
+        }
+        if (session is not null)
+        {
+            if (_confirmedSessions.TryAdd(role, session))
+                session.Events.Request += ConfirmedSessionRequest;
+            UpdateSavedAccount(role, session.Account);
+        }
+        else UpdateSettingsAccountStatus(role);
+    }
+
+    private void ConfirmedSessionRequest(object? sender, RequestEventArgs request)
+    {
+        if (request.Kind != PageKind.LoginRequired || DesktopAccounts.RoleOf(request.Account) is not { } role) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_windowToken.IsCancellationRequested
+                || !_confirmedSessions.TryGetValue(role, out var confirmed)
+                || !ReferenceEquals(confirmed.Events, sender)) return;
+            // A rejected request outside the status read can leave an otherwise fresh status in the cache.
+            confirmed.InvalidateAccountReads();
+            if (ReferenceEquals(_headerSession, confirmed)) UpdateHeaderSession(null);
+            else UpdateConfirmedSession(role, null);
+        });
     }
 }

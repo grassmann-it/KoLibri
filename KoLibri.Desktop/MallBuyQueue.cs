@@ -151,6 +151,7 @@ public sealed class MallBuyQueue : IDisposable
 
     /// <summary>Raised on the UI context whenever a ticket changes; the host refreshes totals.</summary>
     public event Action? Changed;
+    internal event Action? PurchaseCompleted;
 
     public string TotalText
     {
@@ -533,7 +534,13 @@ public sealed class MallBuyQueue : IDisposable
                 $"#{ticket.Number} {label}: {pendingMessage}", _account);
             lock (_gate) _unfinished.Remove(ticket);
         }
-        Ui(() => { ticket.State = state; ticket.Message = ticket.Reservation.IsEmpty ? message : pendingMessage; });
+        Ui(() =>
+        {
+            var completed = !ticket.IsFinal && (settled || state == MallBuyState.Unclear);
+            ticket.State = state;
+            ticket.Message = ticket.Reservation.IsEmpty ? message : pendingMessage;
+            if (completed) PurchaseCompleted?.Invoke();
+        });
         Notify();
     }
 

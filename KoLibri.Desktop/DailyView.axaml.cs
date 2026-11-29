@@ -11,7 +11,12 @@ public partial class DailyView : UserControl
     private IShellHost? _host;
     private IDailyViewHandlers? _handlers;
 
-    public DailyView() => InitializeComponent();
+    public DailyView()
+    {
+        InitializeComponent();
+        this.FindControl<NumericUpDown>("DailyHermitClovers")!.ValueChanged += (_, _) => SyncRunOptions();
+        this.FindControl<CheckBox>("DailyBaconTopUp")!.IsCheckedChanged += (_, _) => SyncRunOptions();
+    }
 
     /// <summary>The shell this view reports to (null until the shell attaches).</summary>
     public IShellHost? Host => _host;
@@ -49,6 +54,7 @@ public partial class DailyView : UserControl
         model.PropertyChanged += OnModelChanged;
         model.Rows.CollectionChanged += OnPlanChanged;
         model.Steps.CollectionChanged += OnPlanChanged;
+        SyncRunOptions();
         if (!_itemControlsLoaded)
         {
             var settings = model.CurrentSettings;
@@ -59,6 +65,13 @@ public partial class DailyView : UserControl
             ApplyItemSettings();
         }
         RenderPlan();
+    }
+
+    private void SyncRunOptions()
+    {
+        var hermitClovers = (int)(this.FindControl<NumericUpDown>("DailyHermitClovers")!.Value ?? 0);
+        var topUpBacon = this.FindControl<CheckBox>("DailyBaconTopUp")!.IsChecked == true;
+        _model?.SetRunOptions(hermitClovers, topUpBacon);
     }
 
     private void OnModelChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -114,6 +127,7 @@ public partial class DailyView : UserControl
         var error = this.FindControl<TextBlock>("DailyItemError")!;
         error.Text = _itemError;
         error.IsVisible = _itemError is not null;
+        if (_itemError is null) _model?.RebuildPlan();
         RenderPlan();
         return _itemError;
     }

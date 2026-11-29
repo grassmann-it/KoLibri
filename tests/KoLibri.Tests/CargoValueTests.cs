@@ -274,6 +274,9 @@ public sealed class CargoValueTests
         Assert.Contains("Pocket 4: onyx knight", rows[1].Description);
         Assert.Contains("1 × 25,000 = 25,000 Meat (Pricegun)", rows[1].Detail);
         Assert.Equal("candidate", rows[2].State);
+        using var briefing = new DailyBriefingViewModel();
+        foreach (var row in rows) briefing.Rows.Add(row);
+        Assert.Equal("0 open · 0 done", briefing.SummaryText);
     }
 
     [Fact]

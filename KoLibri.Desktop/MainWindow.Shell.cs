@@ -150,17 +150,25 @@ public partial class MainWindow
             var auto = _settings.ReloginAutomatically;
             var other = _selectedRole == AccountRole.Main ? AccountRole.Mallbot : AccountRole.Main;
             SetStatus($"Checking the saved {_selectedRole} session…");
-            var first = await StartupLogin.RunAsync(_accounts, _selectedRole, auto);
+            var first = await StartupLogin.RunAsync(_accounts, _selectedRole, auto, _windowToken);
+            if (_windowToken.IsCancellationRequested) return;
             ReportStartupLogin(first);
             _ = Task.Run(async () =>
             {
-                var second = await StartupLogin.RunAsync(_accounts, other, auto);
-                Dispatcher.UIThread.Post(() =>
+                try
                 {
-                    if (second.Outcome is StartupLoginOutcome.LoggedIn or StartupLoginOutcome.Failed) _log.Add(SessionLogKind.Info, second.Message);
-                });
+                    var second = await StartupLogin.RunAsync(_accounts, other, auto, _windowToken);
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (!_windowToken.IsCancellationRequested
+                            && second.Outcome is StartupLoginOutcome.LoggedIn or StartupLoginOutcome.Failed)
+                            _log.Add(SessionLogKind.Info, second.Message);
+                    });
+                }
+                catch (OperationCanceledException) when (_windowToken.IsCancellationRequested) { }
             });
         }
+        catch (OperationCanceledException) when (_windowToken.IsCancellationRequested) { }
         catch (Exception exception)
         {
             _log.Error($"Could not check the saved session: {exception.GetType().Name}");
@@ -191,7 +199,11 @@ public partial class MainWindow
         {
             var configured = new List<AccountRole>();
             foreach (var role in new[] { AccountRole.Main, AccountRole.Mallbot })
-                if (await _accounts.FindAsync(role) is not null) configured.Add(role);
+            {
+                var account = await _accounts.FindAsync(role, _windowToken);
+                if (_windowToken.IsCancellationRequested) return;
+                if (account is not null) configured.Add(role);
+            }
             var chosen = StartupRole.Resolve(null, null, configured);
             if (chosen == _selectedRole || _accountRoleSelector is null) return;
             _selectedRole = chosen;                       // set first: the selection handler then sees no change
@@ -199,9 +211,11 @@ public partial class MainWindow
             ResetAccountViews();
             UpdatePageState(_activeSection);
         }
+        catch (OperationCanceledException) when (_windowToken.IsCancellationRequested) { }
         catch (Exception exception)
         {
-            _log.Error($"Could not choose the start account: {exception.GetType().Name}");
+            if (!_windowToken.IsCancellationRequested)
+                _log.Error($"Could not choose the start account: {exception.GetType().Name}");
         }
     }
 
@@ -224,13 +238,15 @@ public partial class MainWindow
         try
         {
             // Only the stored account is read here; no request goes to KoL.
-            if (await _accounts.FindAsync(_selectedRole) is { HasSession: true }) return;
+            var account = await _accounts.FindAsync(_selectedRole, _windowToken);
+            if (_windowToken.IsCancellationRequested || account is { HasSession: true }) return;
             _signInReturnSection = _activeSection == "Settings" ? "Adventure" : _activeSection;
             await OpenSectionAsync("Settings");
             if (this.FindControl<Expander>("AccountsExpander") is { } accounts) accounts.IsExpanded = true;
             FocusSignInField(_selectedRole);
             SetStatus($"Sign in as {_selectedRole} to load the charpane, adventures and mall.");
         }
+        catch (OperationCanceledException) when (_windowToken.IsCancellationRequested) { }
         catch (Exception exception)
         {
             _log.Error($"Could not check the saved session: {exception.Message}");
@@ -302,6 +318,10 @@ public partial class MainWindow
         {
             queue = new MallBuyQueue(role.ToString(), _spendLedger, _log, action => Dispatcher.UIThread.Post(action),
                 currentOptions: () => DesktopMallPurchaseSettings.ToOptions(Volatile.Read(ref _settings)));
+            queue.PurchaseCompleted += () =>
+            {
+                if (_selectedRole == role) _ = RefreshSidebarAsync(forceRefresh: true, _windowToken);
+            };
             _mallQueues.Add(role, queue);
         }
         return new MallPurchaseCoordinator(

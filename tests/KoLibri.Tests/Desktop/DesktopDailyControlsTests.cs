@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using KoLibri.Daily;
 using KoLibri.Desktop;
 using Xunit;
 
@@ -23,6 +24,10 @@ public sealed partial class DesktopDailyControlsTests
     [X11Fact]
     public Task Daily_controls_validate_cargo_autosave_and_adventure_buttons_follow_the_selected_session()
         => RunOnAvaloniaAsync(CheckAsync);
+
+    [X11Fact]
+    public Task Daily_chess_and_cargo_controls_replan_the_loaded_briefing_without_http()
+        => RunOnAvaloniaAsync(CheckDailyItemReplanAsync);
 
     private static async Task RunOnAvaloniaAsync(Func<Task> check)
     {
@@ -47,12 +52,60 @@ public sealed partial class DesktopDailyControlsTests
         return completion.Task;
     }
 
+    private static async Task CheckDailyItemReplanAsync()
+    {
+        using var root = new TemporarySidebarDirectory();
+        CargoPocketState.Save(Path.Combine(root.Path, "cargo-pockets.json"), "main", KolDay.Of(DateTimeOffset.UtcNow),
+            new HashSet<int> { 621 }); // This pocket holds a fixed amount of Meat.
+        var kol = new FakeKol { StatusAdventures = DailyItems.ChessAdventuresNeeded }
+            .On("GET api.php?what=inventory", $$"""
+                {"{{DailyItems.Ids.CargoCultistShorts}}":1,"{{DailyItems.Ids.FancyChessSet}}":1,"{{DailyRun.Ids.WorthlessTrinket}}":1}
+                """);
+        var handler = new SidebarStatusHandler(kol);
+        var (window, accounts) = SidebarWindow(handler, root.Path);
+        await using var accountLease = accounts;
+        try
+        {
+            await WaitForSidebarAsync(() => window.FindControl<TextBlock>("SidebarName")!.Text == "Tester");
+            await ((IShellHost)window).NavigateToAsync("Daily");
+            var list = window.FindControl<ListBox>("DailyRows")!;
+            IEnumerable<DailyBriefingRow> Rows() => list.ItemsSource!.Cast<DailyBriefingRow>();
+            DailyBriefingRow Row(string surface) => Assert.Single(Rows(), row => row.Surface == surface);
+            static bool IsRanking(DailyBriefingRow row) => row.Surface == "Cargo value" || row.Surface.StartsWith("Cargo #", StringComparison.Ordinal);
+            var cargo = window.FindControl<ComboBox>("DailyCargoMode")!;
+            var summary = window.FindControl<TextBlock>("DailySummaryText")!;
+            Assert.Equal(0, cargo.SelectedIndex); // By value
+            Assert.Equal("skipped", Row("Chess set").State);
+            Assert.Equal("open", Row("Cargo Shorts").State);
+            Assert.Contains(Rows(), row => row.State == "chosen" && row.Description.StartsWith("Pocket 621:", StringComparison.Ordinal));
+            Assert.StartsWith("1 open", summary.Text);
+            var requests = kol.Requests.Count;
+            var statusRequests = Volatile.Read(ref handler.StatusRequests);
+
+            window.FindControl<CheckBox>("DailyPlayChess")!.IsChecked = true;
+            Assert.Equal("open", Row("Chess set").State);
+            Assert.StartsWith("2 open", summary.Text);
+            cargo.SelectedIndex = 2; // Off
+            Assert.Equal("skipped", Row("Cargo Shorts").State);
+            Assert.DoesNotContain(Rows(), IsRanking);
+            Assert.StartsWith("1 open", summary.Text);
+            window.FindControl<NumericUpDown>("DailyHermitClovers")!.Value = 1;
+            Assert.Equal("open", Row("Hermit").State);
+            Assert.Equal("open", Row("Chess set").State);
+            Assert.DoesNotContain(Rows(), IsRanking);
+            Assert.StartsWith("2 open", summary.Text);
+            Assert.Equal(requests, kol.Requests.Count);
+            Assert.Equal(statusRequests, Volatile.Read(ref handler.StatusRequests));
+        }
+        finally { window.Close(); }
+    }
+
     private static async Task CheckAsync()
     {
         var root = Directory.CreateTempSubdirectory("kolibri-daily-controls-");
         try
         {
-            var kol = new FakeKol();
+            var kol = new FakeKol().On("GET api.php?what=inventory", """{"43":1}""");
             var accountsStore = DesktopKit.Store(AccountRole.Main);
             var expired = DesktopKit.Store(AccountRole.Mallbot, expired: true);
             await accountsStore.SaveAsync(expired.Records["mallbot"], default);
@@ -75,6 +128,21 @@ public sealed partial class DesktopDailyControlsTests
                 Assert.Equal(1500, price.Value);
                 Assert.True(topUp.IsEffectivelyVisible && price.IsEffectivelyVisible);
                 Assert.True(window.FindControl<Button>("DailyRunButton")!.IsEffectivelyVisible);
+
+                var briefing = window.FindControl<ListBox>("DailyRows")!;
+                DailyBriefingRow? Row(string surface) => briefing.ItemsSource?.Cast<DailyBriefingRow>().SingleOrDefault(row => row.Surface == surface);
+                await WaitUntil(() => Row("Hermit")?.State == "skipped");
+                Assert.Equal("skipped", Row("Internet Meme Shop")?.State);
+                var requests = kol.Requests.Count;
+                hermit.Value = 1;
+                topUp.IsChecked = true;
+                Assert.Equal("open", Row("Hermit")?.State);
+                Assert.Equal("open", Row("Internet Meme Shop")?.State);
+                hermit.Value = 0;
+                topUp.IsChecked = false;
+                Assert.Equal("skipped", Row("Hermit")?.State);
+                Assert.Equal("skipped", Row("Internet Meme Shop")?.State);
+                Assert.Equal(requests, kol.Requests.Count);
 
                 var mode = window.FindControl<ComboBox>("DailyCargoMode")!;
                 var pockets = window.FindControl<TextBox>("DailyCargoPockets")!;
