@@ -302,6 +302,11 @@ public partial class MainWindow
         {
             queue = new MallBuyQueue(role.ToString(), _spendLedger, _log, action => Dispatcher.UIThread.Post(action),
                 currentOptions: () => DesktopMallPurchaseSettings.ToOptions(Volatile.Read(ref _settings)));
+            var windowToken = _windowLifetime.Token;
+            queue.PurchaseCompleted += () =>
+            {
+                if (_selectedRole == role) _ = RefreshSidebarAsync(forceRefresh: true, windowToken);
+            };
             _mallQueues.Add(role, queue);
         }
         return new MallPurchaseCoordinator(

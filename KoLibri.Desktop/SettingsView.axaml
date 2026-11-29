@@ -102,24 +102,24 @@
       <TextBlock Text="Game and UI" FontWeight="SemiBold"/>
       <WrapPanel>
         <StackPanel Spacing="3" Width="240" Margin="0,0,12,8">
-          <TextBlock Text="Turn budget (turns)" FontSize="12" Opacity="0.8"/>
+          <TextBlock Text="Turn budget (turns)" FontSize="12" Opacity="0.8" TextWrapping="Wrap"/>
           <NumericUpDown Value="{Binding TurnBudget}" Minimum="{Binding TurnBudgetMin}" Maximum="{Binding TurnBudgetMax}" FormatString="N0" AutomationProperties.Name="Turn budget (turns)"/>
         </StackPanel>
         <StackPanel Spacing="3" Width="240" Margin="0,0,12,8">
-          <TextBlock Text="HP stop (% of max HP)" FontSize="12" Opacity="0.8"/>
+          <TextBlock Text="HP stop (% of max HP)" FontSize="12" Opacity="0.8" TextWrapping="Wrap"/>
           <NumericUpDown Value="{Binding HpStopPercent}" Minimum="{Binding HpStopPercentMin}" Maximum="{Binding HpStopPercentMax}" FormatString="N0" AutomationProperties.Name="HP stop (% of max HP)"/>
         </StackPanel>
         <StackPanel Spacing="3" Width="240" Margin="0,0,12,8">
-          <TextBlock Text="Max combat rounds (the game ends a fight at 50)" FontSize="12" Opacity="0.8"/>
+          <TextBlock Text="Max combat rounds (the game ends a fight at 50)" FontSize="12" Opacity="0.8" TextWrapping="Wrap"/>
           <NumericUpDown Value="{Binding MaxCombatRounds}" Minimum="{Binding MaxCombatRoundsMin}" Maximum="{Binding MaxCombatRoundsMax}" FormatString="N0" AutomationProperties.Name="Max combat rounds (the game ends a fight at 50)"/>
         </StackPanel>
       </WrapPanel>
       <CheckBox IsChecked="{Binding ExperimentalTools}" Content="Show experimental tools (Arbitrage, clan lounge and stash, farm figures)"
                 AutomationProperties.Name="Show experimental tools"/>
       <TextBlock IsVisible="{Binding ExperimentalFromEnvironment}" Text="KOLIBRI_EXPERIMENTAL is set: experimental tools are on."
-                 FontSize="12" Opacity="0.8"/>
+                 FontSize="12" Opacity="0.8" TextWrapping="Wrap"/>
       <StackPanel Spacing="3" Width="240">
-        <TextBlock Text="Theme (saved with the header button too)" FontSize="12" Opacity="0.8"/>
+        <TextBlock Text="Theme (saved with the header button too)" FontSize="12" Opacity="0.8" TextWrapping="Wrap"/>
         <ComboBox ItemsSource="{Binding Themes}" SelectedItem="{Binding Theme}" HorizontalAlignment="Stretch" AutomationProperties.Name="Theme"/>
       </StackPanel>
     </StackPanel>

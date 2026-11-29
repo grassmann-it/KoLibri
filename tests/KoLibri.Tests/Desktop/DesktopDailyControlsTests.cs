@@ -52,7 +52,7 @@ public sealed partial class DesktopDailyControlsTests
         var root = Directory.CreateTempSubdirectory("kolibri-daily-controls-");
         try
         {
-            var kol = new FakeKol();
+            var kol = new FakeKol().On("GET api.php?what=inventory", """{"43":1}""");
             var accountsStore = DesktopKit.Store(AccountRole.Main);
             var expired = DesktopKit.Store(AccountRole.Mallbot, expired: true);
             await accountsStore.SaveAsync(expired.Records["mallbot"], default);
@@ -75,6 +75,21 @@ public sealed partial class DesktopDailyControlsTests
                 Assert.Equal(1500, price.Value);
                 Assert.True(topUp.IsEffectivelyVisible && price.IsEffectivelyVisible);
                 Assert.True(window.FindControl<Button>("DailyRunButton")!.IsEffectivelyVisible);
+
+                var briefing = window.FindControl<ListBox>("DailyRows")!;
+                DailyBriefingRow? Row(string surface) => briefing.ItemsSource?.Cast<DailyBriefingRow>().SingleOrDefault(row => row.Surface == surface);
+                await WaitUntil(() => Row("Hermit")?.State == "skipped");
+                Assert.Equal("skipped", Row("Internet Meme Shop")?.State);
+                var requests = kol.Requests.Count;
+                hermit.Value = 1;
+                topUp.IsChecked = true;
+                Assert.Equal("open", Row("Hermit")?.State);
+                Assert.Equal("open", Row("Internet Meme Shop")?.State);
+                hermit.Value = 0;
+                topUp.IsChecked = false;
+                Assert.Equal("skipped", Row("Hermit")?.State);
+                Assert.Equal("skipped", Row("Internet Meme Shop")?.State);
+                Assert.Equal(requests, kol.Requests.Count);
 
                 var mode = window.FindControl<ComboBox>("DailyCargoMode")!;
                 var pockets = window.FindControl<TextBox>("DailyCargoPockets")!;

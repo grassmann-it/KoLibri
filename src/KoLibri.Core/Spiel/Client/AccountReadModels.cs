@@ -113,6 +113,7 @@ public sealed class KoLAccountReadClient : IAccountReadClient
     private readonly object _cacheGate = new();
     private DateTimeOffset? _lastRequest;
     private KoLStatusSnapshot? _status;
+    private int _statusEpoch;
     private KoLInventorySnapshot? _inventory;
     private readonly Func<string, string?>? _itemNameResolver;
 
@@ -139,10 +140,12 @@ public sealed class KoLAccountReadClient : IAccountReadClient
     public async Task<KoLStatusSnapshot> FetchStatusAsync(bool forceRefresh = false, CancellationToken cancellationToken = default)
     {
         var now = _clock.GetUtcNow();
+        int epoch;
         lock (_cacheGate)
         {
             if (!forceRefresh && _status is { } cached && now - cached.FetchedAt <= _policy.CacheTtl)
                 return cached;
+            epoch = _statusEpoch;
         }
 
         try
@@ -151,13 +154,20 @@ public sealed class KoLAccountReadClient : IAccountReadClient
             var snapshot = ParseStatus(json, _clock.GetUtcNow());
             if (snapshot.Skills is null && ReadCharsheetForOrganLimits) snapshot = snapshot with { Skills = await ReadSkillsFromCharsheetAsync(cancellationToken).ConfigureAwait(false) };
             snapshot = OrganLimitDeriver.Apply(snapshot);
-            lock (_cacheGate) _status = snapshot;
+            lock (_cacheGate)
+            {
+                if (_statusEpoch == epoch) _status = snapshot;
+            }
             return snapshot;
         }
         catch (HttpRequestException exception) when (exception.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
             // The server rejected the session. A cached status cannot confirm it anymore.
-            lock (_cacheGate) _status = null;
+            lock (_cacheGate)
+            {
+                _statusEpoch++;
+                _status = null;
+            }
             throw;
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
@@ -703,6 +713,7 @@ public sealed class KoLAccountReadClient : IAccountReadClient
     {
         lock (_cacheGate)
         {
+            _statusEpoch++;
             _status = null;
             _inventory = null;
         }

@@ -33,6 +33,28 @@ public sealed class EncounterBrowserPaneTests
     }
 
     [Fact]
+    public void Selecting_an_account_after_disposal_preserves_the_session()
+    {
+        var root = Directory.CreateTempSubdirectory("kolibri-pane-disposed-");
+        try
+        {
+            using var pane = new EncounterBrowserPane((_, _) => Task.FromResult<KolibriSession?>(null), _ => { });
+            pane.Initialise(AdventureKit.CatalogDirectory, root.FullName);
+            pane.SelectAccount(AccountRole.Main);
+            var session = pane.Session;
+            var changes = 0;
+            pane.OperationChanged += () => changes++;
+
+            pane.Dispose();
+            pane.SelectAccount(AccountRole.Mallbot);
+
+            Assert.Same(session, pane.Session);
+            Assert.Equal(0, changes);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task Pane_persists_and_loads_token_via_its_own_store()
     {
         var root = Directory.CreateTempSubdirectory("kolibri-pane-");

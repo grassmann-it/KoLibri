@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using KoLibri.Desktop;
+using KoLibri.Extras;
 using Xunit;
 
 namespace KoLibri.Tests.Desktop;
@@ -16,6 +17,139 @@ public sealed partial class DesktopDailyControlsTests
     [X11Fact]
     public Task Cancel_end_run_and_close_interrupt_the_final_adventure_or_character_status_read()
         => RunOnAvaloniaAsync(CheckFinalStatusCancellationAsync);
+
+    [X11Fact]
+    public Task Settings_distinguishes_connected_accounts_from_saved_credentials()
+        => RunOnAvaloniaAsync(CheckSettingsAccountStatusAsync);
+
+    [X11Fact]
+    public Task Settled_mall_buy_refreshes_the_active_charpane()
+        => RunOnAvaloniaAsync(() => CheckMallPurchaseSidebarAsync(itemArrives: true));
+
+    [X11Fact]
+    public Task Unclear_mall_buy_refreshes_the_active_charpane()
+        => RunOnAvaloniaAsync(() => CheckMallPurchaseSidebarAsync(itemArrives: false));
+
+    [X11Fact]
+    public Task Closing_the_window_cancels_the_post_cast_sidebar_refresh()
+        => RunOnAvaloniaAsync(CheckSkillsEffectsRefreshCancellationAsync);
+
+    private static async Task CheckSettingsAccountStatusAsync()
+    {
+        using var root = new TemporarySidebarDirectory();
+        var store = DesktopKit.Store(AccountRole.Main);
+        await store.SaveAsync(DesktopKit.Store(AccountRole.Mallbot, password: null).Records["mallbot"], default);
+        var handler = new SidebarStatusHandler(new FakeKol());
+        var (window, accounts) = SidebarWindow(handler, root.Path, store: store);
+        await using var accountLease = accounts;
+        try
+        {
+            await WaitForSidebarAsync(() => window.FindControl<TextBlock>("SidebarName")!.Text == "Tester");
+            var main = window.FindControl<TextBlock>("MainAccountStatus")!;
+            var mallbot = window.FindControl<TextBlock>("MallbotAccountStatus")!;
+            var host = (IShellHost)window;
+
+            await host.NavigateToAsync("Settings");
+            Assert.Equal("Connected · Password saved", main.Text);
+            Assert.Equal("Connected", mallbot.Text);
+            var app = Application.Current!;
+            var successBrush = app.FindResource(window.ActualThemeVariant, "SuccessBrush");
+            Assert.Equal(successBrush, main.Foreground);
+            Assert.Equal(successBrush, mallbot.Foreground);
+
+            handler.StatusResponse = () => FakeKol.Html("", HttpStatusCode.Forbidden);
+            await host.RefreshStatusAsync(forceRefresh: true);
+            await host.NavigateToAsync("Settings");
+            Assert.Equal("Password saved · Sign in to reconnect", main.Text);
+            Assert.Equal(app.FindResource(window.ActualThemeVariant, "WarningBrush"), main.Foreground);
+            Assert.Equal("Connected", mallbot.Text);
+        }
+        finally { window.Close(); }
+    }
+
+    private static async Task CheckMallPurchaseSidebarAsync(bool itemArrives)
+    {
+        using var root = new TemporarySidebarDirectory();
+        const long originalMeat = 1_000_000;
+        const long price = 25_000;
+        var kol = new FakeKol { Meat = originalMeat }
+            .On("POST mall.php", MallKit.SearchPage(price));
+        kol.On("GET api.php?what=inventory", (_, _) => FakeKol.Html(
+            itemArrives && kol.Meat < originalMeat ? """{"10881":1}""" : "{}"));
+        kol.On("POST mallstore.php", (_, _) =>
+        {
+            kol.Meat -= price;
+            return FakeKol.Html("You acquire an item: <b>11-leaf clover</b>. You spent 25,000 Meat.");
+        });
+        var handler = new SidebarStatusHandler(kol);
+        var (window, accounts) = SidebarWindow(handler, root.Path);
+        await using var accountLease = accounts;
+        try
+        {
+            var meat = window.FindControl<TextBlock>("SidebarMeat")!;
+            await WaitForSidebarAsync(() => meat.Text == $"Meat {originalMeat:N0}");
+            var host = (IShellHost)window;
+            await host.NavigateToAsync("Mall & Shop");
+            var view = window.FindControl<MallSearchView>("MallSearch")!;
+            var model = Assert.IsType<MallSearchViewModel>(view.DataContext);
+            var queue = model.Reconciler!.Queue;
+            var readsAtCompletion = 0;
+            queue.Tickets.CollectionChanged += (_, args) =>
+            {
+                if (args.NewItems?[0] is MallBuyTicket ticket)
+                    ticket.PropertyChanged += (_, change) =>
+                    {
+                        if (change.PropertyName == nameof(MallBuyTicket.State) && ticket.IsFinal)
+                            readsAtCompletion = Volatile.Read(ref handler.StatusRequests);
+                    };
+            };
+            var offer = new MallOfferRow
+            {
+                Rank = 1, ItemId = "10881", ItemName = "11-leaf clover", ShopId = "56226", ShopName = "Crazy Gordon",
+                UnitPrice = price, Stock = 10, LimitKind = MallLimitKind.Unlimited
+            };
+            await model.Reconciler.RequestAsync(offer, CancellationToken.None, quantity: 1);
+            await WaitForSidebarAsync(() => meat.Text == $"Meat {originalMeat - price:N0}");
+            Assert.Equal(itemArrives ? MallBuyState.Settled : MallBuyState.Unclear, Assert.Single(queue.Tickets).State);
+            Assert.True(Volatile.Read(ref handler.StatusRequests) > readsAtCompletion);
+            Assert.True(view.IsEffectivelyVisible);
+            Assert.Single(MallKit.Purchases(kol));
+        }
+        finally { window.Close(); }
+    }
+
+    private static async Task CheckSkillsEffectsRefreshCancellationAsync()
+    {
+        using var root = new TemporarySidebarDirectory();
+        var kol = new FakeKol().On("POST runskillz.php", "You acquire an effect: <b>Polka of Plenty</b>");
+        var handler = new SidebarStatusHandler(kol)
+        {
+            StatusResponse = () => FakeKol.Html(kol.StatusJson()[..^1] + ""","skills":["The Polka of Plenty"]}""")
+        };
+        var (window, accounts) = SidebarWindow(handler, root.Path);
+        await using var accountLease = accounts;
+        try
+        {
+            var skills = window.FindControl<ListBox>("SkillList")!;
+            await WaitForSidebarAsync(() => skills.ItemCount > 0);
+            skills.SelectedIndex = 0;
+            window.FindControl<Button>("SkillCastButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var confirm = window.FindControl<Button>("SkillConfirmButton")!;
+            Assert.True(window.FindControl<Border>("SkillConfirmPanel")!.IsVisible);
+            var finalRead = new BlockedStatus();
+            window.FindControl<TextBlock>("SkillResultText")!.PropertyChanged += (_, change) =>
+            {
+                if (change.Property == TextBlock.TextProperty) handler.NextBlock = finalRead;
+            };
+
+            confirm.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await finalRead.Reached.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(1, kol.Count("POST", "runskillz.php"));
+            window.Close();
+            await finalRead.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        finally { if (window.IsVisible) window.Close(); }
+    }
 
     private static async Task CheckSidebarAuthAsync()
     {
@@ -150,14 +284,14 @@ public sealed partial class DesktopDailyControlsTests
     }
 
     private static (MainWindow Window, DesktopAccounts Accounts) SidebarWindow(SidebarStatusHandler handler, string root,
-        Func<DesktopAccounts, Action<string>, EncounterBrowserPane>? createPane = null)
+        Func<DesktopAccounts, Action<string>, EncounterBrowserPane>? createPane = null, MemoryAccountStore? store = null)
     {
         var settings = new DesktopSettingsStore(Path.Combine(root, "settings.json"));
         settings.Save(new DesktopSettings { DefaultAccount = "Main", ReloginAutomatically = false });
         var accounts = new DesktopAccounts(new KolibriOptions
         {
             HttpHandler = handler,
-            AccountStore = DesktopKit.Store(AccountRole.Main),
+            AccountStore = store ?? DesktopKit.Store(AccountRole.Main),
             StateDirectory = root,
             DataDirectory = AdventureKit.CatalogDirectory,
             AutoReconnect = () => false,
@@ -192,12 +326,14 @@ public sealed partial class DesktopDailyControlsTests
     {
         public volatile Func<HttpResponseMessage>? StatusResponse;
         public BlockedStatus? NextBlock;
+        public int StatusRequests;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (request.Method == HttpMethod.Get && request.RequestUri is { AbsolutePath: "/api.php" } uri
                 && System.Web.HttpUtility.ParseQueryString(uri.Query)["what"] == "status")
             {
+                Interlocked.Increment(ref StatusRequests);
                 if (Interlocked.Exchange(ref NextBlock, null) is { } block)
                 {
                     block.Reached.SetResult();

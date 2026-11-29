@@ -12,7 +12,7 @@ public partial class MainWindow
         _skillsEffectsModel = new SkillsEffectsViewModel(
             _catalog is null ? [] : SkillsEffectsViewModel.FromCatalog(_catalog.Skills));
         _skillsEffectsView.AttachModel(_skillsEffectsModel, CastSkillAsync,
-            () => RefreshSidebarAsync(forceRefresh: true));
+            token => RefreshSidebarAsync(forceRefresh: true, token), _windowLifetime.Token);
     }
 
     /// <summary>One explicit, user-confirmed cast through the library session.</summary>

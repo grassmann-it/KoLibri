@@ -79,6 +79,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     private ProgressBar? _busyIndicator;
     private Button? _cancelRefreshButton;
     private CancellationTokenSource? _refreshCancellation;
+    private readonly CancellationTokenSource _windowLifetime = new();
     private string _activeSection = "Adventure";
     private AccountRole _selectedRole = AccountRole.Mallbot;
     private readonly DesktopAccounts _accounts;
@@ -277,6 +278,8 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         };
         Closed += (_, _) =>
         {
+            _windowLifetime.Cancel();
+            _windowLifetime.Dispose();
             sessionTimer.Stop();
             _accounts.SessionChanged -= AccountSessionChanged;
             _sidebarVersion++;
@@ -714,11 +717,17 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         var status = this.FindControl<TextBlock>(role == AccountRole.Main ? "MainAccountStatus" : "MallbotAccountStatus");
         if (usernameBox is null || passwordBox is null || rememberBox is null || status is null)
             return;
+        var connected = role == _selectedRole
+            ? _headerSession is { IsExpired: false }
+            : await _accounts.TryOpenAsync(role, cancellationToken) is { IsExpired: false }
+                && !await _live.HasExpiredSessionAsync(role, cancellationToken);
         usernameBox.Text = username;
         passwordBox.Text = string.Empty;
         rememberBox.IsChecked = account.HasPassword;
-        status.Text = rememberBox.IsChecked == true ? "Password saved · Sign in to reconnect" : "Session saved";
-        status.Foreground = ThemeBrush("WarningBrush", Brushes.DarkGoldenrod);
+        status.Text = connected
+            ? account.HasPassword ? "Connected · Password saved" : "Connected"
+            : account.HasPassword ? "Password saved · Sign in to reconnect" : "Session saved";
+        status.Foreground = connected ? ThemeBrush("SuccessBrush", Brushes.Green) : ThemeBrush("WarningBrush", Brushes.DarkGoldenrod);
     }
 
     /// <summary>Enter in a user name or password field signs in that role, like the button.</summary>
@@ -856,7 +865,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             _statusBar.IsVisible = true;
     }
     private IBrush ThemeBrush(string key, IBrush fallback)
-        => this.FindResource(key) as IBrush ?? fallback;
+        => Application.Current?.FindResource(ActualThemeVariant, key) as IBrush ?? fallback;
     /// <summary>
     /// Wires the inventory browser: the list, the search box, the category
     /// strip and the detail pane all read from one view model so the

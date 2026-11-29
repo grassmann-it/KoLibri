@@ -11,7 +11,8 @@ public partial class SkillsEffectsView : UserControl
     private ISkillsEffectsViewHandlers? _handlers;
     private SkillsEffectsViewModel? _model;
     private Func<int, int, CancellationToken, Task<ActionResult>>? _cast;
-    private Func<Task>? _afterCast;
+    private Func<CancellationToken, Task>? _afterCast;
+    private CancellationToken _windowToken;
 
     public SkillsEffectsView() => InitializeComponent();
 
@@ -30,10 +31,16 @@ public partial class SkillsEffectsView : UserControl
     /// <summary>Binds the page to its model. <paramref name="cast"/> sends one confirmed cast; <paramref name="afterCast"/> refreshes the charpane.</summary>
     public void AttachModel(SkillsEffectsViewModel model,
         Func<int, int, CancellationToken, Task<ActionResult>> cast, Func<Task> afterCast)
+        => AttachModel(model, cast, _ => afterCast(), CancellationToken.None);
+
+    internal void AttachModel(SkillsEffectsViewModel model,
+        Func<int, int, CancellationToken, Task<ActionResult>> cast,
+        Func<CancellationToken, Task> afterCast, CancellationToken windowToken)
     {
         _model = model;
         _cast = cast;
         _afterCast = afterCast;
+        _windowToken = windowToken;
         var skills = this.FindControl<ListBox>("SkillList")!;
         var effects = this.FindControl<ListBox>("EffectList")!;
         skills.ItemsSource = model.Skills;
@@ -86,14 +93,15 @@ public partial class SkillsEffectsView : UserControl
 
     private async void SkillConfirmClick(object? sender, RoutedEventArgs e)
     {
-        if (_model is null || _cast is null) return;
-        var report = await _model.ConfirmCastAsync(_cast);
+        if (_model is null || _cast is null || _windowToken.IsCancellationRequested) return;
+        var report = await _model.ConfirmCastAsync(_cast, _windowToken);
+        if (_windowToken.IsCancellationRequested) return;
         if (report is not null)
         {
             _host?.SessionLog.Add(report.Confirmed ? SessionLogKind.Info : SessionLogKind.Error, report.Message);
             _host?.ShowMessage(report.Message);
         }
-        if (_afterCast is not null) await _afterCast();
+        if (_afterCast is not null) await _afterCast(_windowToken);
     }
 
     private void InitializeComponent() => Avalonia.Markup.Xaml.AvaloniaXamlLoader.Load(this);

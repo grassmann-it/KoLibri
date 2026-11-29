@@ -40,7 +40,7 @@ public sealed class EncounterBrowserPane : IDisposable
 
     public void SelectAccount(AccountRole role)
     {
-        if (_tokenStore is null) return;
+        if (_disposed || _tokenStore is null) return;
         if (_selectedAccount != role) _observedAscension = null;
         _selectedAccount = role;
         _operationCancellation?.Cancel();
