@@ -38,7 +38,7 @@
               <TextBox x:Name="EncounterFilterBox" Watermark="Search by name, zone or number"
                        AutomationProperties.Name="Search locations" />
               <TextBlock x:Name="LocationPickerEmpty" Classes="muted" FontSize="12" IsVisible="False" TextWrapping="Wrap" />
-              <ListBox x:Name="EncounterLocationsGrid" MinHeight="150" MaxHeight="260" AutomationProperties.Name="Locations">
+              <ListBox x:Name="EncounterLocationsGrid" MinHeight="150" MaxHeight="320" AutomationProperties.Name="Locations">
                 <ListBox.Styles>
                   <Style Selector="ListBoxItem" x:DataType="local:LocationPickerEntry">
                     <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
@@ -83,7 +83,17 @@
               <NumericUpDown x:Name="EncounterBatchTurns" Minimum="1" Maximum="1000" ParsingNumberStyle="Integer"
                              HorizontalAlignment="Stretch" AutomationProperties.Name="Adventure turn budget" />
               <TextBlock Text="Stop when this item is owned (optional)" Classes="muted" TextWrapping="Wrap" />
-              <TextBox x:Name="EncounterBatchItem" Watermark="Item ID" AutomationProperties.Name="Stop item" />
+              <TextBox x:Name="EncounterBatchItem" Watermark="Item name or ID (optional)" AutomationProperties.Name="Stop item" />
+              <ListBox x:Name="EncounterBatchItemSuggestions" MaxHeight="140" IsVisible="False"
+                       AutomationProperties.Name="Stop item suggestions">
+                <ListBox.Styles>
+                  <Style Selector="ListBoxItem">
+                    <Setter Property="Padding" Value="6,3" />
+                    <Setter Property="MinHeight" Value="0" />
+                    <Setter Property="FontSize" Value="12" />
+                  </Style>
+                </ListBox.Styles>
+              </ListBox>
               <WrapPanel>
                 <Button x:Name="EncounterBatchStart" IsEnabled="False"
                         ToolTip.ShowOnDisabled="True" ToolTip.Tip="Select a location and finish any open encounter to run turns."

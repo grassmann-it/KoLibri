@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Net;
 
 namespace KoLibri.Desktop;
 
@@ -24,7 +25,9 @@ public sealed record LocationPickerEntry(
     bool IsLocked = false,
     string? LockReason = null,
     bool IsExpanded = true,
-    int Count = 0)
+    int Count = 0,
+    bool IsHighStatWarning = false,
+    string? StatWarningTip = null)
 {
     public bool IsHeader => Kind == LocationPickerEntryKind.Header;
     public bool IsLocation => Kind == LocationPickerEntryKind.Location;
@@ -32,7 +35,7 @@ public sealed record LocationPickerEntry(
     public string Star => IsFavorite ? "★" : "☆";
     public string StarTip => IsFavorite ? "Remove from favorites" : "Add to favorites";
     public double RowOpacity => IsLocked ? 0.45 : 1.0;
-    public string? Tip => IsLocked ? LockReason ?? "Not accessible right now" : null;
+    public string? Tip => IsLocked ? LockReason ?? "Not accessible right now" : StatWarningTip;
     public string CountText => Count.ToString(CultureInfo.InvariantCulture);
 
     /// <summary>"The Skeleton Store · 439": the name with the snarfblat as secondary id.</summary>
@@ -54,8 +57,9 @@ public sealed class LocationPickerViewModel : DesktopViewModel
 {
     public const string FavoritesSection = "Favorites";
     public const string RecentSection = "Recently used";
+    public const string RequiresAccessSection = "Requires access item";
     public const string ArchiveSection = "Archive & special routes";
-    public const int RecentLimit = 5;
+    public const int RecentLimit = 10;
     public const int FavoriteLimit = 50;
 
     private readonly IReadOnlyList<EncounterBrowserLocationRow> _all;
@@ -65,6 +69,8 @@ public sealed class LocationPickerViewModel : DesktopViewModel
     private readonly List<string> _recent;
     private readonly HashSet<string> _collapsed = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (bool Accessible, string? Reason)> _access = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _ownedInventoryItems = new(StringComparer.OrdinalIgnoreCase);
+    private int? _characterMainStat;
     private string _searchText = string.Empty;
     private bool _showAllLocations;
     private LocationPickerEntry? _selected;
@@ -196,6 +202,45 @@ public sealed class LocationPickerViewModel : DesktopViewModel
         if (changed) Rebuild();
     }
 
+    /// <summary>Replaces favorites and recently used locations for another account without raising <see cref="ListsChanged"/>.</summary>
+    public void SetAccountLists(IEnumerable<string>? favorites, IEnumerable<string>? recent)
+    {
+        _favorites.Clear();
+        _favorites.AddRange(Known(favorites).Take(FavoriteLimit));
+        _recent.Clear();
+        _recent.AddRange(Known(recent).Take(RecentLimit));
+        Rebuild();
+    }
+
+    /// <summary>Updates owned inventory item names (quantity &gt; 0) to sort owned access-item locations first without hiding others.</summary>
+    public void SetOwnedInventoryItems(IEnumerable<string>? ownedItemNames)
+    {
+        var next = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (ownedItemNames is not null)
+        {
+            foreach (var name in ownedItemNames)
+            {
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                var trimmed = name.Trim();
+                next.Add(trimmed);
+                var decoded = WebUtility.HtmlDecode(trimmed);
+                if (!string.IsNullOrWhiteSpace(decoded)) next.Add(decoded);
+            }
+        }
+        if (_ownedInventoryItems.SetEquals(next)) return;
+        _ownedInventoryItems = next;
+        Rebuild();
+    }
+
+    /// <summary>Updates the active character's buffed main stat for difficulty hints (non-positive clears).</summary>
+    public void SetCharacterMainStat(int? buffedMainStat)
+    {
+        var normalized = buffedMainStat is > 0 ? buffedMainStat : null;
+        if (_characterMainStat == normalized) return;
+        _characterMainStat = normalized;
+        Rebuild();
+    }
+
     /// <summary>Forgets every known access result (another account or a new ascension).</summary>
     public void ClearAccess()
     {
@@ -286,8 +331,21 @@ public sealed class LocationPickerViewModel : DesktopViewModel
 
     private static bool IsHiddenByDefault(EncounterBrowserLocationRow row) => row.IsArchived || row.Snarfblat <= 0;
 
+    private static bool RequiresAccessItem(EncounterBrowserLocationRow row)
+        => !IsHiddenByDefault(row) && !string.IsNullOrWhiteSpace(row.AccessItem);
+
+    private bool HasAccessItem(EncounterBrowserLocationRow row)
+    {
+        if (string.IsNullOrWhiteSpace(row.AccessItem)) return false;
+        var trimmed = row.AccessItem.Trim();
+        return _ownedInventoryItems.Contains(trimmed)
+            || _ownedInventoryItems.Contains(WebUtility.HtmlDecode(trimmed));
+    }
+
     private static string SectionOf(EncounterBrowserLocationRow row)
-        => IsHiddenByDefault(row) ? ArchiveSection : row.RootZone ?? ZoneOf(row);
+        => IsHiddenByDefault(row) ? ArchiveSection
+            : RequiresAccessItem(row) ? RequiresAccessSection
+            : row.RootZone ?? ZoneOf(row);
 
     private IEnumerable<string> Known(IEnumerable<string>? ids)
         => (ids ?? Array.Empty<string>())
@@ -323,11 +381,15 @@ public sealed class LocationPickerViewModel : DesktopViewModel
         AddSection(FavoritesSection, _favorites.Select(id => _byId[id]).Where(InShortcutSection), collapsible: false);
         AddSection(RecentSection, _recent.Select(id => _byId[id]).Where(InShortcutSection), collapsible: false);
         var matches = _all.Where(r => Matches(r, _searchText)).ToArray();
-        foreach (var area in matches.Where(r => !IsHiddenByDefault(r))
+        foreach (var area in matches.Where(r => !IsHiddenByDefault(r) && !RequiresAccessItem(r))
                      .GroupBy(SectionOf, StringComparer.OrdinalIgnoreCase)
                      .OrderBy(g => g.Min(r => r.RootZoneOrder))
                      .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase))
             AddSection(area.Key, area.OrderBy(r => SortName(r.DisplayName), StringComparer.OrdinalIgnoreCase), collapsible: true);
+        AddSection(RequiresAccessSection, matches.Where(RequiresAccessItem)
+            .OrderByDescending(HasAccessItem)
+            .ThenBy(r => ZoneOf(r), StringComparer.OrdinalIgnoreCase)
+            .ThenBy(r => SortName(r.DisplayName), StringComparer.OrdinalIgnoreCase), collapsible: true);
         if (ShowAllLocations || IsSearching)
             AddSection(ArchiveSection, matches.Where(IsHiddenByDefault)
                 .OrderBy(r => ZoneOf(r), StringComparer.OrdinalIgnoreCase)
@@ -357,10 +419,27 @@ public sealed class LocationPickerViewModel : DesktopViewModel
         var detail = row.Snarfblat > 0 ? $"· {row.Snarfblat.ToString(CultureInfo.InvariantCulture)}" : "· Special route";
         if (!string.Equals(section, ZoneOf(row), StringComparison.OrdinalIgnoreCase)) detail += $" · {ZoneOf(row)}";
         if (row.IsArchived) detail += " · Archive";
-        if (!string.IsNullOrWhiteSpace(row.AccessItem)) detail += $" · Requires {row.AccessItem}";
+        if (!string.IsNullOrWhiteSpace(row.AccessItem))
+            detail += HasAccessItem(row) ? $" · Has {row.AccessItem}" : $" · Requires {row.AccessItem}";
+        var isHighStatWarning = false;
+        string? statWarningTip = null;
+        if (row.RecommendedStat is { } req and > 0)
+        {
+            if (_characterMainStat is { } mainStat && mainStat < req)
+            {
+                detail += $" · ⚠ Stat {req.ToString(CultureInfo.InvariantCulture)} (yours {mainStat.ToString(CultureInfo.InvariantCulture)})";
+                isHighStatWarning = true;
+                statWarningTip = $"Recommended main stat is {req.ToString(CultureInfo.InvariantCulture)}; your current main stat is {mainStat.ToString(CultureInfo.InvariantCulture)}.";
+            }
+            else
+            {
+                detail += $" · Stat {req.ToString(CultureInfo.InvariantCulture)}";
+            }
+        }
         var locked = _access.TryGetValue(row.LocationId, out var access) && !access.Accessible;
         return new LocationPickerEntry(LocationPickerEntryKind.Location, section, row.DisplayName, detail, row,
-            IsFavorite: IsFavorite(row.LocationId), IsLocked: locked, LockReason: locked ? access.Reason : null);
+            IsFavorite: IsFavorite(row.LocationId), IsLocked: locked, LockReason: locked ? access.Reason : null,
+            IsHighStatWarning: isHighStatWarning, StatWarningTip: statWarningTip);
     }
 
     /// <summary>"The Skeleton Store" sorts under S.</summary>

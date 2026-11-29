@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace KoLibri.Desktop;
 
@@ -18,6 +20,7 @@ public sealed record EncounterBrowserLocationRow(
     public int RootZoneOrder { get; init; } = int.MaxValue;
     public bool IsArchived { get; init; }
     public string? AccessItem { get; init; }
+    public int? RecommendedStat { get; init; } = EncounterBrowserViewModel.ParseRecommendedStat(Description);
 }
 
 /// <summary>One row in the monster list of the selected location.</summary>
@@ -214,6 +217,19 @@ public sealed class EncounterBrowserViewModel : DesktopViewModel
         Actions.Add(new EncounterBrowserActionRow("run", "run", "Run away", "Flee this encounter."));
     }
 
+    private static readonly Regex RecommendedStatRegex = new(@"Stat:\s*(\d+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    /// <summary>Parses a positive recommended main stat from a KoLmafia adventure description (e.g. "Stat: 250"); returns null for "Stat: 0" or missing.</summary>
+    public static int? ParseRecommendedStat(string? description)
+    {
+        if (string.IsNullOrWhiteSpace(description)) return null;
+        var match = RecommendedStatRegex.Match(description);
+        if (!match.Success) return null;
+        return int.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var stat) && stat > 0
+            ? stat
+            : null;
+    }
+
     private static IEnumerable<EncounterBrowserLocationRow> BuildLocations(KoLmafiaCatalog catalog)
     {
         var byZone = catalog.Zones.Select((zone, order) => (Zone: zone, Order: order))
@@ -249,7 +265,8 @@ public sealed class EncounterBrowserViewModel : DesktopViewModel
                 RootZone = area.Root?.Name,
                 RootZoneOrder = area.Root is null ? int.MaxValue : area.Order,
                 IsArchived = string.Equals(area.Root?.Id, "Removed", StringComparison.OrdinalIgnoreCase),
-                AccessItem = area.AccessItem
+                AccessItem = area.AccessItem,
+                RecommendedStat = ParseRecommendedStat(adventure.Desc)
             };
         }
     }

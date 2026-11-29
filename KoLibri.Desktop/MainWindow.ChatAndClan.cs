@@ -507,6 +507,8 @@ public partial class MainWindow
 
     private void ShowClanDepositInventory(DesktopInventorySnapshot inventory)
     {
+        if (inventory.HasSession && !inventory.IsStale && inventory.Role == _selectedRole)
+            SyncLocationPickerInventory(inventory.Role, inventory.Items);
         var picker = this.FindControl<ComboBox>("ClanStashDepositItems")!;
         picker.ItemsSource = inventory.HasSession && !inventory.IsStale
             ? inventory.Items.OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase).ToArray()

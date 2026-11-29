@@ -41,7 +41,7 @@ public partial class MainWindow
             _encounterActionsGrid!.ItemsSource = catalogBrowser.Actions;
             // The picker holds every catalog location (the browser's own filter stays empty).
             _locationPicker = new LocationPickerViewModel(catalogBrowser.Locations.ToList(),
-                _settings.FavoriteLocations, _settings.RecentLocations);
+                _settings.GetFavoriteLocations(_selectedRole), _settings.GetRecentLocations(_selectedRole));
             _locationPicker.ListsChanged += (_, _) => SaveLocationPickerLists();
             _locationPicker.PropertyChanged += (_, e) =>
             {
@@ -50,6 +50,7 @@ public partial class MainWindow
                 UpdateEncounterActions();
             };
             _adventuresView?.AttachLocationPicker(_locationPicker);
+            _adventuresView?.AttachStopItemCatalog(_catalog ?? _encounterBrowser.Catalog);
             if (_adventuresView is not null)
                 // Enter in the picker: the location is set; go on to the run buttons.
                 _adventuresView.LocationChosen = _ => this.FindControl<Button>("EncounterBatchStart")?.Focus();
@@ -135,13 +136,28 @@ public partial class MainWindow
         {
             _adventuresView.AdventureHere = (target, turns) => _ = AdventureAtAsync(target, turns);
             _adventuresView.CurrentJob = () => ReadAdventureTurns() is { } turns
-                ? AdventureJob.TryCreate(turns, this.FindControl<TextBox>("EncounterBatchItem")?.Text, 0, 0, out _)
+                ? AdventureJob.TryCreate(turns, this.FindControl<TextBox>("EncounterBatchItem")?.Text, 0, 0, out _,
+                    _catalog ?? _encounterBrowser?.Catalog)
                 : null;
         }
     }
 
     private const string AdventureTurnsRequired = "Enter a whole number from 1 to 1,000.";
-    private const string SpecialRouteMessage = "This location cannot be started directly (special route).";
+    internal const string SpecialRouteMessage = "This location cannot be started directly (special route).";
+
+    internal static string? ResolveStartProblem(
+        EncounterBrowserLocationRow? location,
+        string? loginProblem,
+        bool hasPane,
+        bool isIdle,
+        bool hasActiveSession)
+        => location is { Snarfblat: <= 0 }
+            ? SpecialRouteMessage
+            : loginProblem
+            ?? (!hasPane ? "The adventure catalog is not loaded."
+                : !isIdle ? "Wait for the current adventure operation to finish."
+                : hasActiveSession ? "Resolve the current adventure before starting another one."
+                : location is null ? "Select an adventure location." : null);
 
     private int? ReadAdventureTurns()
         => this.FindControl<NumericUpDown>("EncounterBatchTurns") is { } field
@@ -185,7 +201,7 @@ public partial class MainWindow
             return;
         }
         var job = AdventureJob.TryCreate(budget, this.FindControl<TextBox>("EncounterBatchItem")?.Text,
-            _autoCombat.MaxRounds, _autoCombat.AbortHpPercent, out var error);
+            _autoCombat.MaxRounds, _autoCombat.AbortHpPercent, out var error, _catalog ?? _encounterBrowser?.Catalog);
         if (job is null)
         {
             UpdateEncounterStatus(error ?? "The adventure settings are not valid.");
@@ -220,18 +236,40 @@ public partial class MainWindow
     private void ObserveLocationAccess(int snarfblat, bool accessible, string? reason)
         => Dispatcher.UIThread.Post(() => _locationPicker?.SetAccess(snarfblat, accessible, reason));
 
-    /// <summary>Saves the picker's favorites and recent list into the desktop settings (fresh load, so other edits survive).</summary>
+    /// <summary>Updates the picker's owned access-item cache when inventory changes for the active role.</summary>
+    private void SyncLocationPickerInventory(AccountRole role, IEnumerable<DesktopInventoryItem>? items)
+    {
+        if (role != _selectedRole || _locationPicker is null) return;
+        _locationPicker.SetOwnedInventoryItems(items?
+            .Where(item => item.Quantity > 0 && !string.IsNullOrWhiteSpace(item.Name))
+            .Select(item => item.Name));
+    }
+
+    /// <summary>Derives the active character's current buffed main stat (max buffed Muscle/Mysticality/Moxie).</summary>
+    internal static int? BuffedMainStatOf(Status? status)
+    {
+        if (status is null) return null;
+        int? max = null;
+        foreach (var stat in new[] { status.Muscle, status.Mysticality, status.Moxie })
+        {
+            if (stat is { Buffed: > 0 } value && (max is null || value.Buffed > max.Value))
+                max = value.Buffed;
+        }
+        return max;
+    }
+
+    /// <summary>Saves the picker's favorites and recent list for the active role into the desktop settings.</summary>
     private void SaveLocationPickerLists()
     {
         if (_locationPicker is null) return;
         try
         {
             var fresh = _settingsStore.Load();
-            fresh.FavoriteLocations = _locationPicker.Favorites.ToList();
-            fresh.RecentLocations = _locationPicker.Recent.ToList();
+            fresh.SetFavoriteLocations(_selectedRole, _locationPicker.Favorites);
+            fresh.SetRecentLocations(_selectedRole, _locationPicker.Recent);
             _settingsStore.Save(fresh);
-            _settings.FavoriteLocations = fresh.FavoriteLocations;
-            _settings.RecentLocations = fresh.RecentLocations;
+            _settings.SetFavoriteLocations(_selectedRole, _locationPicker.Favorites);
+            _settings.SetRecentLocations(_selectedRole, _locationPicker.Recent);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -320,13 +358,12 @@ public partial class MainWindow
         var idle = pane is { IsOperating: false };
         var location = _locationPicker?.SelectedLocation;
         var turns = ReadAdventureTurns();
-        var startProblem = location is { Snarfblat: <= 0 }
-            ? SpecialRouteMessage
-            : AdventureLoginProblem()
-            ?? (pane is null ? "The adventure catalog is not loaded."
-                : !idle ? "Wait for the current adventure operation to finish."
-                : session is not { IsSessionActive: false } ? "Resolve the current adventure before starting another one."
-                : location is null ? "Select an adventure location." : null);
+        var startProblem = ResolveStartProblem(
+            location,
+            AdventureLoginProblem(),
+            hasPane: pane is not null,
+            isIdle: idle,
+            hasActiveSession: session is not { IsSessionActive: false });
         var canFight = idle && session?.CanFight == true;
         if (this.FindControl<TextBlock>("EncounterBatchStartLabel") is { } label)
         {

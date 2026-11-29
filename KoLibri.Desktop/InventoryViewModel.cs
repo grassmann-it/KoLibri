@@ -251,6 +251,12 @@ public sealed class InventoryViewModel : DesktopViewModel
     /// <summary>Total number of distinct rows, before filtering.</summary>
     public int TotalCount => _allItems.Count;
 
+    /// <summary>All loaded inventory items before filtering.</summary>
+    public IReadOnlyList<DesktopInventoryItem> AllItems => _allItems;
+
+    /// <summary>Raised whenever a new inventory snapshot is applied.</summary>
+    public event EventHandler? SnapshotApplied;
+
     public string SummaryText => LoadState switch
     {
         DesktopLoadState.Error => ErrorMessage ?? "Inventory could not be loaded.",
@@ -272,6 +278,7 @@ public sealed class InventoryViewModel : DesktopViewModel
         ApplyFilter();
         OnPropertyChanged(nameof(TotalCount));
         OnPropertyChanged(nameof(SummaryText));
+        SnapshotApplied?.Invoke(this, EventArgs.Empty);
     }
 
     private DesktopInventoryItem EnrichItem(DesktopInventoryItem item)
