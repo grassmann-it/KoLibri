@@ -2,6 +2,7 @@ using System.Net;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
 using KoLibri.Desktop;
 using KoLibri.Extras;
 using Xunit;
@@ -23,6 +24,14 @@ public sealed partial class DesktopDailyControlsTests
         => RunOnAvaloniaAsync(CheckSettingsAccountStatusAsync);
 
     [X11Fact]
+    public Task Switching_roles_in_settings_updates_the_status_when_the_sidebar_read_finishes()
+        => RunOnAvaloniaAsync(CheckSettingsRoleSwitchAsync);
+
+    [X11Fact]
+    public Task Closing_during_startup_account_discovery_prevents_a_late_role_change()
+        => RunOnAvaloniaAsync(CheckCloseDuringAccountDiscoveryAsync);
+
+    [X11Fact]
     public Task Settled_mall_buy_refreshes_the_active_charpane()
         => RunOnAvaloniaAsync(() => CheckMallPurchaseSidebarAsync(itemArrives: true));
 
@@ -38,33 +47,126 @@ public sealed partial class DesktopDailyControlsTests
     {
         using var root = new TemporarySidebarDirectory();
         var store = DesktopKit.Store(AccountRole.Main);
-        await store.SaveAsync(DesktopKit.Store(AccountRole.Mallbot, password: null).Records["mallbot"], default);
+        await store.SaveAsync(DesktopKit.Store(AccountRole.Mallbot, password: null, cookie: "PHPSESSID=mallbot").Records["mallbot"], default);
+        var kol = new FakeKol().WithLogin().On("GET api.php?what=status", (request, _) =>
+            request.Headers.GetValues("Cookie").Contains("PHPSESSID=mallbot")
+                ? FakeKol.Html("", HttpStatusCode.Forbidden)
+                : FakeKol.Html("""{"name":"Tester","skills":[]}"""));
+        var handler = new SidebarStatusHandler(kol);
+        var (window, accounts) = SidebarWindow(handler, root.Path, store: store);
+        await using var accountLease = accounts;
+        try
+        {
+            await WaitForSidebarAsync(() => window.FindControl<TextBlock>("SidebarName")!.Text == "Tester");
+            var mallbotSession = await accounts.RequireAsync(AccountRole.Mallbot);
+            var error = await Assert.ThrowsAsync<HttpRequestException>(() => mallbotSession.Character.GetStatusAsync(refresh: true));
+            Assert.Equal(HttpStatusCode.Forbidden, error.StatusCode);
+
+            var main = window.FindControl<TextBlock>("MainAccountStatus")!;
+            var mallbot = window.FindControl<TextBlock>("MallbotAccountStatus")!;
+            var host = (IShellHost)window;
+
+            await host.NavigateToAsync("Settings");
+            window.FindControl<Expander>("AccountsExpander")!.IsExpanded = true;
+            Assert.Equal("Connected · Password saved", main.Text);
+            Assert.Equal("Session saved", mallbot.Text);
+            var app = Application.Current!;
+            var successBrush = app.FindResource(window.ActualThemeVariant, "SuccessBrush");
+            var warningBrush = app.FindResource(window.ActualThemeVariant, "WarningBrush");
+            Assert.Equal(successBrush, main.Foreground);
+            Assert.Equal(warningBrush, mallbot.Foreground);
+
+            handler.StatusResponse = () => FakeKol.Html("", HttpStatusCode.Forbidden);
+            await host.RefreshStatusAsync(forceRefresh: true);
+            Assert.Equal("Password saved · Sign in to reconnect", main.Text);
+            Assert.Equal(warningBrush, main.Foreground);
+            Assert.Equal("Session saved", mallbot.Text);
+
+            handler.StatusResponse = null;
+            window.FindControl<TextBox>("MallbotPassword")!.Text = "new-password";
+            window.FindControl<Button>("MallbotSignInButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitForSidebarAsync(() => mallbot.Text == "Connected");
+            Assert.Equal(successBrush, mallbot.Foreground);
+            Assert.Equal(AccountRole.Main, host.ActiveRole);
+            Assert.Equal(1, kol.Count("POST", "login.php"));
+        }
+        finally { window.Close(); }
+    }
+
+    private static async Task CheckSettingsRoleSwitchAsync()
+    {
+        using var root = new TemporarySidebarDirectory();
+        var store = DesktopKit.Store(AccountRole.Main);
+        await store.SaveAsync(DesktopKit.Store(AccountRole.Mallbot, cookie: "PHPSESSID=mallbot").Records["mallbot"], default);
         var handler = new SidebarStatusHandler(new FakeKol());
         var (window, accounts) = SidebarWindow(handler, root.Path, store: store);
         await using var accountLease = accounts;
         try
         {
             await WaitForSidebarAsync(() => window.FindControl<TextBlock>("SidebarName")!.Text == "Tester");
+            await ((IShellHost)window).NavigateToAsync("Settings");
+            window.FindControl<Expander>("AccountsExpander")!.IsExpanded = true;
             var main = window.FindControl<TextBlock>("MainAccountStatus")!;
             var mallbot = window.FindControl<TextBlock>("MallbotAccountStatus")!;
-            var host = (IShellHost)window;
+            var block = new BlockedStatus();
+            handler.NextBlock = block;
+            window.FindControl<ComboBox>("AccountRoleSelector")!.SelectedIndex = 1;
+            try
+            {
+                await block.Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True(mallbot.IsEffectivelyVisible);
+                Assert.Equal("Password saved · Sign in to reconnect", mallbot.Text);
+            }
+            finally { block.Release.TrySetResult(); }
 
-            await host.NavigateToAsync("Settings");
+            await WaitForSidebarAsync(() => mallbot.Text == "Connected · Password saved");
             Assert.Equal("Connected · Password saved", main.Text);
-            Assert.Equal("Connected", mallbot.Text);
-            var app = Application.Current!;
-            var successBrush = app.FindResource(window.ActualThemeVariant, "SuccessBrush");
-            Assert.Equal(successBrush, main.Foreground);
-            Assert.Equal(successBrush, mallbot.Foreground);
+            Assert.Equal(Application.Current!.FindResource(window.ActualThemeVariant, "SuccessBrush"), mallbot.Foreground);
 
             handler.StatusResponse = () => FakeKol.Html("", HttpStatusCode.Forbidden);
-            await host.RefreshStatusAsync(forceRefresh: true);
-            await host.NavigateToAsync("Settings");
-            Assert.Equal("Password saved · Sign in to reconnect", main.Text);
-            Assert.Equal(app.FindResource(window.ActualThemeVariant, "WarningBrush"), main.Foreground);
-            Assert.Equal("Connected", mallbot.Text);
+            var mainSession = await accounts.RequireAsync(AccountRole.Main);
+            await Assert.ThrowsAsync<HttpRequestException>(() => mainSession.Character.GetStatusAsync(refresh: true));
+            await WaitForSidebarAsync(() => main.Text == "Password saved · Sign in to reconnect");
+            Assert.Equal("Connected · Password saved", mallbot.Text);
+
+            await accounts.LogoutAsync(AccountRole.Main);
+            await WaitForSidebarAsync(() => main.Text == "Session saved");
+            Assert.Equal(Application.Current!.FindResource(window.ActualThemeVariant, "WarningBrush"), main.Foreground);
         }
         finally { window.Close(); }
+    }
+
+    private static async Task CheckCloseDuringAccountDiscoveryAsync()
+    {
+        using var root = new TemporarySidebarDirectory();
+        var settings = new DesktopSettingsStore(Path.Combine(root.Path, "settings.json"));
+        var store = new BlockedAccountStore(DesktopKit.Store(AccountRole.Mallbot));
+        await using var accounts = new DesktopAccounts(new KolibriOptions
+        {
+            AccountStore = store, HttpHandler = new FakeKol(), StateDirectory = root.Path, DisableLimiterForTests = true
+        });
+        var window = new MainWindow(null, root.Path, accounts, settings);
+        var host = (IShellHost)window;
+        window.Show();
+        try
+        {
+            await store.Reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(AccountRole.Main, host.ActiveRole);
+            window.Close();
+
+            // Release the account-store continuations on a worker, then drain the queued startup continuation on the UI.
+            await Task.Run(store.Release.SetResult);
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            Assert.Equal(AccountRole.Main, host.ActiveRole);
+            Assert.Equal(0, window.FindControl<ComboBox>("AccountRoleSelector")!.SelectedIndex);
+            Assert.DoesNotContain(host.SessionLog.Entries, entry => entry.Kind == SessionLogKind.Error);
+            Assert.Equal(2, store.Reads);
+        }
+        finally
+        {
+            if (window.IsVisible) window.Close();
+            store.Release.TrySetResult();
+        }
     }
 
     private static async Task CheckMallPurchaseSidebarAsync(bool itemArrives)
@@ -313,7 +415,28 @@ public sealed partial class DesktopDailyControlsTests
     private sealed class BlockedStatus
     {
         public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Cancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class BlockedAccountStore(MemoryAccountStore store) : IAccountStore
+    {
+        public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new();
+        public int Reads;
+
+        public async Task<IReadOnlyList<AccountRecord>> LoadAsync(CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref Reads) == 2)
+            {
+                Reached.SetResult();
+                await Release.Task.ConfigureAwait(false);
+            }
+            return await store.LoadAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        public Task SaveAsync(AccountRecord record, CancellationToken cancellationToken) => store.SaveAsync(record, cancellationToken);
+        public Task DeleteAsync(AccountId id, CancellationToken cancellationToken) => store.DeleteAsync(id, cancellationToken);
     }
 
     private sealed class TemporarySidebarDirectory : IDisposable
@@ -337,7 +460,7 @@ public sealed partial class DesktopDailyControlsTests
                 if (Interlocked.Exchange(ref NextBlock, null) is { } block)
                 {
                     block.Reached.SetResult();
-                    try { await Task.Delay(Timeout.Infinite, cancellationToken); }
+                    try { await block.Release.Task.WaitAsync(cancellationToken); }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
                         block.Cancelled.SetResult();

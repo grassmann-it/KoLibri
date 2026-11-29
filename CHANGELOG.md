@@ -81,7 +81,7 @@ auto-combat loop, and write your own tools with `using KoLibri;`. Usable, not st
 - Desktop adventure runs use the initiating click as their entire approval, without a user-issued token (audit #7).
 - Windows and macOS builds are validated manually. CI build or test failures on those platforms are tolerated (audit #15).
 - CLI gaps: equip and item use are desktop and MCP only; combat macros are not implemented.
-- The own shop is read-only in the Desktop UI. Change prices with CLI `reprice` or `apply-prices` using `--experimental`. Desktop Arbitrage is behind **Show experimental tools**.
+- The own shop is read-only in the Desktop UI. With `--experimental`, CLI `apply-prices --commit` changes prices and `reprice` generates a price report. Desktop Arbitrage is behind **Show experimental tools**.
 - The desktop client has not been live-tested broadly.
 - Live use needs your own account, one session per account; agents must get user confirmation.
 

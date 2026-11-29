@@ -35,6 +35,9 @@ public sealed class DesktopAccounts : IAsyncDisposable
     /// <summary>Raised after a login, logout or reconnect changed the session of a role.</summary>
     public event Action<AccountRole>? SessionChanged;
 
+    // Published in replacement order. Subscribers post the update without reentering the account gate.
+    internal event Action<AccountRole, KolibriSession?>? SessionReplaced;
+
     public static string IdOf(AccountRole role) => role == AccountRole.Main ? "main" : "mallbot";
 
     public static AccountRole? RoleOf(AccountId id) => id.Value switch
@@ -163,6 +166,7 @@ public sealed class DesktopAccounts : IAsyncDisposable
         {
             _sessions.TryGetValue(role, out old);
             if (session is null) _sessions.Remove(role); else _sessions[role] = session;
+            SessionReplaced?.Invoke(role, session);
         }
         finally { _gate.Release(); }
         if (old is not null && !ReferenceEquals(old, session)) await old.DisposeAsync().ConfigureAwait(false);

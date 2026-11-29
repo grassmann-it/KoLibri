@@ -172,6 +172,11 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
         if (_hermitCloversWanted == hermitCloversWanted && _topUpBacon == topUpBacon) return;
         _hermitCloversWanted = hermitCloversWanted;
         _topUpBacon = topUpBacon;
+        RebuildPlan();
+    }
+
+    internal void RebuildPlan()
+    {
         RebuildRows();
         OnPropertyChanged(nameof(SummaryText));
     }
@@ -188,7 +193,8 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
         Rows.Add(HermitRow(run, options, plan.Count(step => step.Id == "choice-clover")));
         Rows.Add(MemeShopRow(run, plan.Count(step => step.Id == DailyInternetShopPlanner.BuyChoiceId), _topUpBacon));
         foreach (var row in ItemRows(run, options, plan)) Rows.Add(row);
-        foreach (var row in _cargoRows) Rows.Add(row);
+        if (CanRankCargo(run, options))
+            foreach (var row in _cargoRows) Rows.Add(row);
         if (ExperimentalFeatures.IsEnabled(settings))
             Rows.Add(BuildRow("Arbitrage", "Restock clovers",
                 "buy 11-leaf clovers below the price ceiling", "info"));
@@ -202,7 +208,7 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
     private static DailyBriefingRow CampfireRow(DailyRunLive run, DailyRunOptions options, bool planned)
     {
         const string description = "Make a Day Shortener";
-        if (run.DayShortenerDoneToday || run.CampfireLeafDoneToday)
+        if (run.DayShortenerDoneToday)
             return BuildRow("Campfire", description, "campfire action already completed today", "done");
         if (planned)
             return BuildRow("Campfire", description, $"{run.Leaves} leaves available", "open");
@@ -273,10 +279,13 @@ public sealed class DailyBriefingViewModel : DesktopViewModel
     /// <summary>Pricegun lookups while loading the tab (the run itself may do more); cached prices of the KoL day are free.</summary>
     internal const int BriefingPriceLookups = 10;
 
+    private static bool CanRankCargo(DailyRunLive run, DailyRunOptions options)
+        => run.HasCargoShorts && !run.CargoPocketDoneToday && DailyItems.CargoModeOf(options) == CargoPocketMode.Auto;
+
     private async Task<IReadOnlyList<DailyBriefingRow>> CargoTopRowsAsync(KolibriSession session, global::KoLibri.Daily.DailyRunLive run, CancellationToken ct)
     {
         var options = DesktopDailyItems.Options(_settings(), stateDirectory: _provider is null ? null : DesktopDailyItems.StateDirectoryOf(_provider));
-        if (!run.HasCargoShorts || run.CargoPocketDoneToday || global::KoLibri.Daily.DailyItems.CargoModeOf(options) != global::KoLibri.Daily.CargoPocketMode.Auto)
+        if (!CanRankCargo(run, options))
             return Array.Empty<DailyBriefingRow>();
         try
         {

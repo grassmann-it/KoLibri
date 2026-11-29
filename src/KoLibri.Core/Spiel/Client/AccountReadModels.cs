@@ -190,7 +190,7 @@ public sealed class KoLAccountReadClient : IAccountReadClient
     private DateTimeOffset _charsheetSkillsAt;
 
     /// <summary>When api.php status has no skill list, the character's skills come from charsheet.php (cached for an hour;
-    /// skills change rarely). A failed read leaves the last good list, or null: the limits then stay Unknown.</summary>
+    /// skills change rarely). Session rejection propagates. Other failures leave the last good list, or null.</summary>
     private async Task<IReadOnlyList<string>?> ReadSkillsFromCharsheetAsync(CancellationToken cancellationToken)
     {
         var now = _clock.GetUtcNow();
@@ -203,6 +203,10 @@ public sealed class KoLAccountReadClient : IAccountReadClient
                 _charsheetSkills = skills;
                 _charsheetSkillsAt = now;
             }
+        }
+        catch (HttpRequestException exception) when (exception.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            throw;
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
             && KoLHtmlResponseClassifier.IsActionFailure(exception, cancellationToken)) { }

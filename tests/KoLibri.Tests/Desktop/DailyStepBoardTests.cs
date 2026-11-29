@@ -217,10 +217,17 @@ public sealed class DailyStepBoardTests : IDisposable
     [InlineData(AccountRole.Mallbot, DailyRun.Markers.CampfireLeaf)]
     public async Task Briefing_uses_daily_run_markers_and_replans_after_rollover(AccountRole role, string campfireMarker)
     {
-        var leaves = DailyRun.DayShortenerLeafCost + new DailyRunOptions().CampfireReserve;
+        const int leaves = 225;
         var kol = new FakeKol().On("GET api.php?what=inventory", $$"""
             {"{{DailyRun.Ids.InflammableLeaf}}":{{leaves}},"{{DailyRun.Ids.BaconMachine}}":1,"{{DailyItems.Ids.Toaster}}":1}
-            """);
+            """)
+            .On("GET campground.php", $$"""
+                <html><body>You have <b>{{leaves}}</b> leaves.
+                <form method="post" action="choice.php"><input type=hidden name=whichchoice value=1510>
+                <input type=hidden name=option value=1><input type=number name=leaves><input type=submit value="Burn Them!">
+                </form></body></html>
+                """)
+            .On("POST choice.php", "<html><body>You acquire an item: <b>day shortener</b></body></html>");
         await using var accounts = new DesktopAccounts(new KolibriOptions
         {
             HttpHandler = kol,
@@ -236,18 +243,30 @@ public sealed class DailyStepBoardTests : IDisposable
         foreach (var (name, _) in MemeShopCatalog.DailyItems)
             session.Daily.MarkDone(DailyRun.Markers.MemeBuy(name));
 
-        using var model = new DailyBriefingViewModel(role, provider,
-            () => new DesktopSettings { ExperimentalTools = role == AccountRole.Mallbot });
+        var settings = new DesktopSettings { ExperimentalTools = role == AccountRole.Mallbot };
+        using var model = new DailyBriefingViewModel(role, provider, () => settings);
         DailyBriefingRow Row(string surface) => Assert.Single(model.Rows, row => row.Surface == surface);
         await model.LoadAsync();
-        Assert.DoesNotContain(model.Rows, row => row.IsOpen);
-        Assert.Equal("0 open · 4 done · 1 skipped", model.SummaryText);
-        Assert.Equal("done", Row("Campfire").State);
+        var shortened = campfireMarker == DailyRun.Markers.DayShortener;
+        Assert.Equal(shortened ? "0 open · 4 done · 1 skipped" : "1 open · 3 done · 1 skipped", model.SummaryText);
+        Assert.Equal(shortened ? "done" : "open", Row("Campfire").State);
         Assert.Equal("done", Row("Internet Meme Shop").State);
         Assert.Equal("done", Row("Bacons").State);
         Assert.Equal("done", Row("Toaster").State);
         Assert.Equal("skipped", Row("Hermit").State);
         Assert.Contains("0 clovers requested", Row("Hermit").Detail);
+
+        var options = DesktopDailyItems.Options(settings);
+        var live = await DailyRun.ReadAsync(session);
+        var plan = DailyRun.Plan(live, options);
+        if (shortened)
+            Assert.DoesNotContain(plan, step => step.Id is "choice-day-shortner" or "choice-campfire");
+        else
+            Assert.Equal("choice-day-shortner", Assert.Single(plan).Id);
+        Assert.Empty((await DailyRun.ExecuteAsync(session, plan, options)).FailedSteps);
+        Assert.Equal(shortened ? 0 : 1, kol.Requests.Count(request => request.Method == "POST"
+            && request.Form.Contains("whichchoice=1510", StringComparison.Ordinal)
+            && request.Form.Contains("leaves=", StringComparison.Ordinal)));
 
         var markerPath = Path.Combine(_dir, "daily-done.json");
         var markers = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(markerPath))!;

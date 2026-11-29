@@ -68,6 +68,11 @@ namespace KoLibri
         internal CoreSpiel.KoLAccountReadClient Reader { get { lock (_gate) { ThrowIfDisposed(); return _read; } } }
         internal CoreMarkt.KoLMallReadClient MallReader { get { lock (_gate) { ThrowIfDisposed(); return _mallRead; } } }
 
+        internal void InvalidateAccountReads()
+        {
+            lock (_gate) _read.Invalidate();
+        }
+
         internal (HttpClient Http, CoreBasis.AccountCredentials Credentials) GetTransport()
         {
             lock (_gate)

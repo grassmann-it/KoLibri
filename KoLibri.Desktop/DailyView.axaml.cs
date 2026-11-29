@@ -127,6 +127,7 @@ public partial class DailyView : UserControl
         var error = this.FindControl<TextBlock>("DailyItemError")!;
         error.Text = _itemError;
         error.IsVisible = _itemError is not null;
+        if (_itemError is null) _model?.RebuildPlan();
         RenderPlan();
         return _itemError;
     }
