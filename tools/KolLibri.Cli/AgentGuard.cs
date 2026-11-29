@@ -35,13 +35,20 @@ internal static class AgentGuard
 
     /// <summary>
     /// True only when <paramref name="supplied"/> equals the token stored in the user's approval-token file.
-    /// Nothing is sent over HTTP before this passes.
+    /// Nothing is sent over HTTP before this passes. Does not create directories when no token file exists.
     /// </summary>
     public static async Task<bool> ApprovalTokenValidAsync(string? supplied, ApprovalTokenStore? store = null)
     {
         if (string.IsNullOrWhiteSpace(supplied)) return false;
+        string? root = null;
+        if (store is null)
+        {
+            root = TokenRoot;
+            if (!Directory.Exists(root)) return false;
+            if (!File.Exists(Path.Combine(root, "approval-token.json"))) return false;
+        }
         using var own = store is null
-            ? new ApprovalTokenStore(TokenRoot)
+            ? new ApprovalTokenStore(root!)
             : null;
         var stored = await (store ?? own!).LoadAsync().ConfigureAwait(false);
         if (stored is null || string.IsNullOrWhiteSpace(stored.Token)) return false;
@@ -77,7 +84,7 @@ internal static class AgentGuard
         if (!IsWrite(args) || unattendedAllowed) return null;
         if (!LooksLikeAgent(env, stdinRedirected, stdoutRedirected)) return null;
 
-        var answer = confirm("An agent/script wants to change something in the game: kolibri " + string.Join(' ', args.Select(Shorten))
+        var answer = confirm("An agent/script wants to change something in the game: kolibri " + FormatPromptArgs(args)
             + "\nAllow? (yes/no): ");
         if (answer is true) return null;
         error.WriteLine(answer is null
@@ -149,6 +156,32 @@ internal static class AgentGuard
         File.WriteAllText(path, JsonSerializer.Serialize(new { allowUnattended = verb == "allow" }));
         Console.WriteLine("ok");
         return 0;
+    }
+
+    private static string FormatPromptArgs(string[] args)
+    {
+        var formatted = new List<string>(args.Length);
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (string.Equals(arg, "--approval-token", StringComparison.OrdinalIgnoreCase))
+            {
+                formatted.Add(arg);
+                if (i + 1 < args.Length)
+                {
+                    i++;
+                    formatted.Add("[redacted]");
+                }
+                continue;
+            }
+            if (arg.StartsWith("--approval-token=", StringComparison.OrdinalIgnoreCase))
+            {
+                formatted.Add("--approval-token=[redacted]");
+                continue;
+            }
+            formatted.Add(Shorten(arg));
+        }
+        return string.Join(' ', formatted);
     }
 
     private static string Shorten(string a) => a.Length > 60 ? a[..60] + "…" : a;

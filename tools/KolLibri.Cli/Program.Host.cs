@@ -1,5 +1,6 @@
 using System.Globalization;
 using KoLibri;
+using KoLibri.Safety;
 
 namespace KoLibri.Cli
 {
@@ -12,25 +13,77 @@ internal static partial class KolibriCli
     /// <summary>For tests: replaces the options the CLI builds its <see cref="KolibriClient"/> from.</summary>
     internal static Func<KolibriOptions>? OptionsOverride { get; set; }
 
+    /// <summary>For tests: replaces options while accepting an extra <see cref="IActionGuard"/> (e.g. AuditJournal) so test-only settings stay intact.</summary>
+    internal static Func<IActionGuard?, KolibriOptions>? GuardedOptionsOverride { get; set; }
+
+    /// <summary>For tests: deterministic UTC clock for KoL-day rollover and 30-day Pricegun window calculations.</summary>
+    internal static TimeProvider? ClockOverride { get; set; }
+
     internal static string AccountIdOf(AccountRole role) => role == AccountRole.Main ? "main" : "mallbot";
 
-    internal static string? ConfiguredStateDirectory => OptionsOverride?.Invoke().StateDirectory;
+    internal static string? ConfiguredStateDirectory
+        => OptionsOverride?.Invoke().StateDirectory ?? GuardedOptionsOverride?.Invoke(null).StateDirectory;
 
     private static string AgentConfigPath() => ConfiguredStateDirectory is { } state
         ? Path.Combine(state, "agent-mode.json") : AgentGuard.ConfigPath;
 
     /// <summary>One client per command; the limiter comes from the same environment variables as in 0.4.</summary>
     internal static KolibriClient CreateClient(Func<string, string?>? env = null)
-        => KolibriClient.Create(OptionsOverride?.Invoke() ?? new KolibriOptions
+        => CreateClient(extraGuard: null, env);
+
+    /// <summary>One client per command, optionally chaining an extra <see cref="IActionGuard"/> via <see cref="CompositeGuard"/>.</summary>
+    internal static KolibriClient CreateClient(IActionGuard? extraGuard, Func<string, string?>? env = null)
+    {
+        KolibriOptions options;
+        if (GuardedOptionsOverride is { } guardedFactory)
         {
-            Limiter = LimiterFromEnvironment(env ?? Environment.GetEnvironmentVariable),
-            DataDirectory = BundledDataDirectory()
-        });
+            options = guardedFactory(extraGuard);
+        }
+        else if (OptionsOverride is { } baseFactory)
+        {
+            options = WithExtraGuard(baseFactory(), extraGuard);
+        }
+        else
+        {
+            options = new KolibriOptions
+            {
+                Limiter = LimiterFromEnvironment(env ?? Environment.GetEnvironmentVariable),
+                DataDirectory = BundledDataDirectory(),
+                ActionGuard = extraGuard
+            };
+        }
+        return KolibriClient.Create(options);
+    }
+
+    internal static KolibriOptions WithExtraGuard(KolibriOptions baseOptions, IActionGuard? extraGuard)
+    {
+        if (extraGuard is null) return baseOptions;
+        var combined = baseOptions.ActionGuard is { } existing
+            ? new CompositeGuard(existing, extraGuard)
+            : extraGuard;
+        return new KolibriOptions
+        {
+            BaseUri = baseOptions.BaseUri,
+            StateDirectory = baseOptions.StateDirectory,
+            DataDirectory = baseOptions.DataDirectory,
+            UserAgent = baseOptions.UserAgent,
+            RequestTimeout = baseOptions.RequestTimeout,
+            Limiter = baseOptions.Limiter,
+            AccountStore = baseOptions.AccountStore,
+            HttpHandler = baseOptions.HttpHandler,
+            ActionGuard = combined,
+            AutoReconnect = baseOptions.AutoReconnect
+        };
+    }
 
     /// <summary>Opens the stored session of a role; the caller disposes both.</summary>
-    internal static async Task<(KolibriClient Client, KolibriSession Session)> OpenAsync(AccountRole role, CancellationToken cancellationToken = default)
+    internal static Task<(KolibriClient Client, KolibriSession Session)> OpenAsync(AccountRole role, CancellationToken cancellationToken = default)
+        => OpenAsync(role, extraGuard: null, cancellationToken);
+
+    /// <summary>Opens the stored session of a role with an optional extra <see cref="IActionGuard"/>; the caller disposes both.</summary>
+    internal static async Task<(KolibriClient Client, KolibriSession Session)> OpenAsync(AccountRole role, IActionGuard? extraGuard, CancellationToken cancellationToken = default)
     {
-        var client = CreateClient();
+        var client = CreateClient(extraGuard);
         try
         {
             var session = await client.OpenAsync(AccountIdOf(role), cancellationToken).ConfigureAwait(false);
