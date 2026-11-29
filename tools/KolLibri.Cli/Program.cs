@@ -43,6 +43,10 @@ internal static partial class KolibriCli
             if (command == "agent-mode") return AgentGuard.Command(args[1..], AgentConfigPath());
             if (command == "adventure" && args.Length > 1 && IsAdventureRun(args[1]))
                 return await AdventureCommandAsync(args[1..], env, CheckAgent);
+            if (command is "mail" or "kmail")
+                return await MailCommandAsync(args[1..], CheckAgent);
+            if (command == "transfer")
+                return await TransferCommandAsync(args[1..], CheckAgent);
             if (command != "inventory" && CheckAgent() is { } code) return code;
 
             return command switch
@@ -78,8 +82,6 @@ internal static partial class KolibriCli
                 "adventure" => await AdventureCommandAsync(args[1..], env),
                 "choice" => await ChoiceCommandAsync(args[1..], env),
                 "daily" => await DailyCommandAsync(args[1..]),
-                "mail" or "kmail" => await MailCommandAsync(args[1..]),
-                "transfer" => await TransferCommandAsync(args[1..]),
                 "market-scan" or "market" => Removed(args[0], "'arbitrage plan|buy' or 'keys ...'"),
                 "daily-audit" => Removed(args[0], "'daily audit'"),
                 "combat" => Removed(args[0], "'adventure inspect' or 'adventure run --fight-action ... --max-turns 1'"),
@@ -326,6 +328,6 @@ internal static partial class KolibriCli
         if (experimental)
             w.WriteLine("  experimental: categorize -> reprice; snatch-plan, market-scan -> arbitrage plan|buy; history -> pricegun; watchlist/scheduler -> cron + daily run; bribe-rank, bribe-plan, workflow-plan (gone)");
         w.WriteLine();
-        w.WriteLine("Mail, transfer, adventure, consume and daily commands only send requests with --execute (and --approval-token where required).");
+        w.WriteLine("Mail, transfer, adventure, consume and daily commands only send game-changing actions with --execute (and --approval-token where required); previews perform read-only checks.");
     }
 }

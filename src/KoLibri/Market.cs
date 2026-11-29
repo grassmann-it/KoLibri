@@ -678,6 +678,8 @@ namespace KoLibri
             ArgumentOutOfRangeException.ThrowIfLessThan(page, 1);
             var core = CoreFolder(folder);
             var snapshot = await _session.ReadAsync(r => r.FetchMailboxPageAsync(core, page, cancellationToken), cancellationToken).ConfigureAwait(false);
+            if (!snapshot.Recognized)
+                throw new KolibriException($"KoL returned an unrecognized {folder} mailbox page.");
             var entries = snapshot.Entries.Select(e => new MailEntry(e.Id, e.Recipient is null ? e.Sender : e.Recipient,
                 DateTimeOffset.TryParse(e.Date, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? at : null,
                 e.Text, MapAttachedItems(e.AttachedItems, _session.Client.Data), e.AttachedMeat)).ToArray();
@@ -705,7 +707,8 @@ namespace KoLibri
                 if (itemRef.Id > 0 && indexById.TryGetValue(itemRef.Id, out var existingIndex))
                 {
                     var existing = result[existingIndex];
-                    result[existingIndex] = existing with { Quantity = existing.Quantity + item.Quantity };
+                    var totalQty = (long)existing.Quantity + item.Quantity;
+                    result[existingIndex] = existing with { Quantity = totalQty > int.MaxValue ? int.MaxValue : (int)totalQty };
                     continue;
                 }
 

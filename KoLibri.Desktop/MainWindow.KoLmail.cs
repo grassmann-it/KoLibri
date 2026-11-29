@@ -199,7 +199,7 @@ public partial class MainWindow
 /// <summary>
 /// One KoLmail row as the list shows it (the bindings of the 0.4 Core record are kept). Built from the library's
 /// <see cref="MailEntry"/>. Known 0.5 gaps: the library parses KoL's date into <see cref="MailEntry.At"/> (shown
-/// empty when KoL's format is not understood) and does not read item attachments yet; the PvP folder is not supported.
+/// empty when KoL's format is not understood); the PvP folder is not supported.
 /// </summary>
 public sealed record KoLMailEntry(string Id, string Sender, string Date, string Text)
 {
@@ -207,7 +207,15 @@ public sealed record KoLMailEntry(string Id, string Sender, string Date, string 
     public long AttachedMeat { get; init; }
     public IReadOnlyList<InventoryItem> AttachedItems { get; init; } = Array.Empty<InventoryItem>();
     public bool HasAttachedMeat => AttachedMeat > 0;
+    public bool HasAttachedItems => AttachedItems.Count > 0;
     public string AttachedMeatLabel => $"{AttachedMeat:N0} Meat";
+    public string AttachedItemsLabel => AttachedItems.Count == 0
+        ? string.Empty
+        : string.Join(", ", AttachedItems.Select(i =>
+        {
+            var label = !string.IsNullOrWhiteSpace(i.Name) ? i.Name : i.Item.Id > 0 ? $"Item #{i.Item.Id}" : "Item";
+            return i.Quantity > 1 ? $"{i.Quantity:N0}x {label}" : label;
+        }));
     public string Correspondent => Recipient is null ? Sender : $"To {Recipient}";
 
     /// <summary>In the outbox the library's <see cref="MailEntry.From"/> is the recipient.</summary>

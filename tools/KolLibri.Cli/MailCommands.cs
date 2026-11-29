@@ -5,6 +5,7 @@ using KoLibri.Safety;
 internal static partial class KolibriCli
 {
     private const int KMailMaxAttachmentsPerMessage = 11;
+    private const int MailActionVerifyMaxPages = 10;
 
     internal sealed record ParsedItemRequest(string Target, int? Quantity, bool SendAll);
 
@@ -21,7 +22,7 @@ internal static partial class KolibriCli
         int TotalQuantity,
         IReadOnlyList<object> Items);
 
-    internal static async Task<int> MailCommandAsync(string[] args)
+    internal static async Task<int> MailCommandAsync(string[] args, Func<int?>? checkAgent = null)
     {
         if (args.Length == 0 || IsHelp(args[0]))
         {
@@ -37,14 +38,14 @@ internal static partial class KolibriCli
             "saved" => await MailListAsync(rest, MailFolder.Saved, allowFolderOption: false),
             "outbox" => await MailListAsync(rest, MailFolder.Outbox, allowFolderOption: false),
             "list" => await MailListAsync(rest, MailFolder.Inbox, allowFolderOption: true),
-            "send" => await MailSendAsync(rest),
-            "save" => await MailSaveAsync(rest),
-            "delete" => await MailDeleteAsync(rest),
+            "send" => await MailSendAsync(rest, checkAgent),
+            "save" => await MailSaveAsync(rest, checkAgent),
+            "delete" => await MailDeleteAsync(rest, checkAgent),
             _ => Fail($"Unknown mail command: {args[0]}")
         };
     }
 
-    internal static async Task<int> TransferCommandAsync(string[] args)
+    internal static async Task<int> TransferCommandAsync(string[] args, Func<int?>? checkAgent = null)
     {
         if (args.Length == 0 || IsHelp(args[0]))
         {
@@ -83,14 +84,26 @@ internal static partial class KolibriCli
         if (itemSpecs.Length == 0 && !allTinyPlastics && meat == 0)
             throw new ArgumentException("Specify at least one --item, --all-tiny-plastics, or --meat N.");
 
-        if (execute && !await AgentGuard.ApprovalTokenValidAsync(approvalToken).ConfigureAwait(false))
+        if (execute)
         {
-            Console.Error.WriteLine("Missing or invalid --approval-token (run 'kolibri token show' or 'kolibri token mint'). Nothing was sent.");
-            return 2;
+            if (!await AgentGuard.ApprovalTokenValidAsync(approvalToken).ConfigureAwait(false))
+            {
+                Console.Error.WriteLine("Missing or invalid --approval-token (run 'kolibri token show' or 'kolibri token mint'). Nothing was sent.");
+                return 2;
+            }
+            if (checkAgent?.Invoke() is { } agentCode)
+                return agentCode;
         }
 
         var stateDir = ConfiguredStateDirectory
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoLibri");
+        using var sendLock = execute ? TryAcquireMailSendLock(stateDir, fromRole, out var lockPath) : null;
+        if (execute && sendLock is null)
+        {
+            WriteMailSendLocked("transfer", fromRole, Path.Combine(stateDir, MailSendLockFileName(fromRole)));
+            return 3;
+        }
+
         using var auditJournal = execute ? new AuditJournal(Path.Combine(stateDir, "audit.jsonl")) : null;
 
         var (fromClient, fromSession) = execute
@@ -111,21 +124,26 @@ internal static partial class KolibriCli
 
         var fromPlayerName = fromStatus.PlayerName?.Trim() ?? string.Empty;
         var toPlayerName = toStatus.PlayerName?.Trim() ?? string.Empty;
-        var fromPlayerId = fromStatus.PlayerId ?? fromSession.Account.PlayerId;
-        var toPlayerId = toStatus.PlayerId ?? toSession.Account.PlayerId;
+        var fromLiveId = fromStatus.PlayerId;
+        var toLiveId = toStatus.PlayerId;
 
-        if (string.IsNullOrWhiteSpace(toPlayerName))
+        if (!VerifyRoleLiveIdentity(fromRole, fromSession.Account, fromStatus, out var fromReason, out var fromError))
         {
-            WriteBlockedTransfer(fromRole, fromPlayerName, fromPlayerId, toRole, toPlayerName, toPlayerId,
-                "RecipientUnknown", $"Could not determine the live KoL player name for '{toRole}'. Nothing was sent.");
+            WriteBlockedTransfer(fromRole, fromPlayerName, fromLiveId, toRole, toPlayerName, toLiveId, fromReason, fromError);
             return 3;
         }
 
-        if ((fromPlayerId is not null && toPlayerId is not null && fromPlayerId.Value == toPlayerId.Value)
-            || (!string.IsNullOrWhiteSpace(fromPlayerName) && string.Equals(fromPlayerName, toPlayerName, StringComparison.OrdinalIgnoreCase)))
+        if (!VerifyRoleLiveIdentity(toRole, toSession.Account, toStatus, out var toReason, out var toError))
         {
-            WriteBlockedTransfer(fromRole, fromPlayerName, fromPlayerId, toRole, toPlayerName, toPlayerId,
-                "SameAccount", $"'{fromRole}' and '{toRole}' resolved to the same KoL account ('{toPlayerName}'). Nothing was sent.");
+            WriteBlockedTransfer(fromRole, fromPlayerName, fromLiveId, toRole, toPlayerName, toLiveId, toReason, toError);
+            return 3;
+        }
+
+        if (fromLiveId!.Value == toLiveId!.Value
+            || string.Equals(fromPlayerName, toPlayerName, StringComparison.OrdinalIgnoreCase))
+        {
+            WriteBlockedTransfer(fromRole, fromPlayerName, fromLiveId, toRole, toPlayerName, toLiveId,
+                "SameAccount", $"'{fromRole}' and '{toRole}' resolved to the same KoL account ('{toPlayerName}', #{toLiveId.Value}). Nothing was sent.");
             return 3;
         }
 
@@ -137,7 +155,7 @@ internal static partial class KolibriCli
             fromStatus: fromStatus,
             recipient: toPlayerName,
             toRole: toRole,
-            toPlayerId: toPlayerId,
+            toPlayerId: toLiveId,
             itemSpecs: itemSpecs,
             allTinyPlastics: allTinyPlastics,
             meat: meat,
@@ -168,7 +186,6 @@ internal static partial class KolibriCli
             role = role.ToString(),
             folder = mailPage.Folder.ToString(),
             page = mailPage.Page,
-            pageCount = mailPage.PageCount,
             hasNextPage = mailPage.PageCount > mailPage.Page,
             count = mailPage.Entries.Count,
             entries = mailPage.Entries.Select(e => new
@@ -189,7 +206,7 @@ internal static partial class KolibriCli
         return 0;
     }
 
-    private static async Task<int> MailSendAsync(string[] args)
+    private static async Task<int> MailSendAsync(string[] args, Func<int?>? checkAgent)
     {
         StrictOptions.Only(
             args,
@@ -209,14 +226,26 @@ internal static partial class KolibriCli
         if (itemSpecs.Length == 0 && meat == 0 && string.IsNullOrWhiteSpace(text))
             throw new ArgumentException("A KMail must include --text, --meat N, or at least one --item.");
 
-        if (execute && !await AgentGuard.ApprovalTokenValidAsync(approvalToken).ConfigureAwait(false))
+        if (execute)
         {
-            Console.Error.WriteLine("Missing or invalid --approval-token (run 'kolibri token show' or 'kolibri token mint'). Nothing was sent.");
-            return 2;
+            if (!await AgentGuard.ApprovalTokenValidAsync(approvalToken).ConfigureAwait(false))
+            {
+                Console.Error.WriteLine("Missing or invalid --approval-token (run 'kolibri token show' or 'kolibri token mint'). Nothing was sent.");
+                return 2;
+            }
+            if (checkAgent?.Invoke() is { } agentCode)
+                return agentCode;
         }
 
         var stateDir = ConfiguredStateDirectory
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoLibri");
+        using var sendLock = execute ? TryAcquireMailSendLock(stateDir, role, out var lockPath) : null;
+        if (execute && sendLock is null)
+        {
+            WriteMailSendLocked("mail", role, Path.Combine(stateDir, MailSendLockFileName(role)));
+            return 3;
+        }
+
         using var auditJournal = execute ? new AuditJournal(Path.Combine(stateDir, "audit.jsonl")) : null;
 
         var (client, session) = execute
@@ -245,7 +274,7 @@ internal static partial class KolibriCli
             execute: execute).ConfigureAwait(false);
     }
 
-    private static async Task<int> MailSaveAsync(string[] args)
+    private static async Task<int> MailSaveAsync(string[] args, Func<int?>? checkAgent)
     {
         StrictOptions.Only(args, ["--role", "--id", "--approval-token"], ["--execute"]);
         var role = StrictOptions.Role(args);
@@ -253,10 +282,15 @@ internal static partial class KolibriCli
         var execute = HasFlag(args, "--execute");
         var approvalToken = StrictOptions.Value(args, "--approval-token");
 
-        if (execute && !await AgentGuard.ApprovalTokenValidAsync(approvalToken).ConfigureAwait(false))
+        if (execute)
         {
-            Console.Error.WriteLine("Missing or invalid --approval-token (run 'kolibri token show' or 'kolibri token mint'). Nothing was sent.");
-            return 2;
+            if (!await AgentGuard.ApprovalTokenValidAsync(approvalToken).ConfigureAwait(false))
+            {
+                Console.Error.WriteLine("Missing or invalid --approval-token (run 'kolibri token show' or 'kolibri token mint'). Nothing was sent.");
+                return 2;
+            }
+            if (checkAgent?.Invoke() is { } agentCode)
+                return agentCode;
         }
 
         if (!execute)
@@ -282,6 +316,26 @@ internal static partial class KolibriCli
         auditJournal.Attach(session.Events);
 
         await session.Character.GetStatusAsync(refresh: true).ConfigureAwait(false);
+
+        var (foundBefore, foundPage, exhausted) = await FindMessagePageAsync(session, MailFolder.Inbox, messageId).ConfigureAwait(false);
+        if (!foundBefore && exhausted)
+        {
+            WriteJson(new
+            {
+                executed = false,
+                saved = false,
+                verified = true,
+                blocked = true,
+                reason = "MessageNotFound",
+                message = $"Message #{messageId} was not found in Inbox. Nothing was sent.",
+                action = "save",
+                role = role.ToString(),
+                folder = MailFolder.Inbox.ToString(),
+                messageId
+            });
+            return 3;
+        }
+
         try
         {
             await session.Mail.SaveAsync(messageId).ConfigureAwait(false);
@@ -292,6 +346,7 @@ internal static partial class KolibriCli
             {
                 executed = true,
                 saved = false,
+                verified = false,
                 blocked = true,
                 reason = "ActionDenied",
                 message = denied.Message,
@@ -303,19 +358,78 @@ internal static partial class KolibriCli
             return 3;
         }
 
-        WriteJson(new
+        try
         {
-            executed = true,
-            saved = true,
-            action = "save",
-            role = role.ToString(),
-            folder = MailFolder.Inbox.ToString(),
-            messageId
-        });
-        return 0;
+            var inboxAfter = await session.Mail.GetAsync(MailFolder.Inbox, foundBefore ? foundPage : 1).ConfigureAwait(false);
+            if (inboxAfter.Entries.Any(e => string.Equals(e.Id, messageId, StringComparison.Ordinal)))
+            {
+                WriteJson(new
+                {
+                    executed = true,
+                    saved = false,
+                    verified = true,
+                    reason = "StillInInbox",
+                    message = $"Message #{messageId} is still present in Inbox after save.",
+                    action = "save",
+                    role = role.ToString(),
+                    folder = MailFolder.Inbox.ToString(),
+                    messageId
+                });
+                return 3;
+            }
+
+            var savedPage = await session.Mail.GetAsync(MailFolder.Saved, 1).ConfigureAwait(false);
+            var inSaved = savedPage.Entries.Any(e => string.Equals(e.Id, messageId, StringComparison.Ordinal));
+            if (inSaved || foundBefore)
+            {
+                WriteJson(new
+                {
+                    executed = true,
+                    saved = true,
+                    verified = true,
+                    action = "save",
+                    role = role.ToString(),
+                    folder = MailFolder.Inbox.ToString(),
+                    messageId
+                });
+                return 0;
+            }
+
+            WriteJson(new
+            {
+                executed = true,
+                saved = false,
+                verified = false,
+                unclear = true,
+                reason = "Unconfirmed",
+                message = $"Could not confirm that message #{messageId} moved into Saved.",
+                action = "save",
+                role = role.ToString(),
+                folder = MailFolder.Inbox.ToString(),
+                messageId
+            });
+            return 4;
+        }
+        catch (Exception ex)
+        {
+            WriteJson(new
+            {
+                executed = true,
+                saved = false,
+                verified = false,
+                unclear = true,
+                reason = "VerificationFailed",
+                message = $"Save request was sent, but mailbox read-back failed: {ex.Message}",
+                action = "save",
+                role = role.ToString(),
+                folder = MailFolder.Inbox.ToString(),
+                messageId
+            });
+            return 4;
+        }
     }
 
-    private static async Task<int> MailDeleteAsync(string[] args)
+    private static async Task<int> MailDeleteAsync(string[] args, Func<int?>? checkAgent)
     {
         StrictOptions.Only(args, ["--role", "--id", "--folder", "--approval-token"], ["--execute"]);
         var role = StrictOptions.Role(args);
@@ -326,10 +440,15 @@ internal static partial class KolibriCli
         var execute = HasFlag(args, "--execute");
         var approvalToken = StrictOptions.Value(args, "--approval-token");
 
-        if (execute && !await AgentGuard.ApprovalTokenValidAsync(approvalToken).ConfigureAwait(false))
+        if (execute)
         {
-            Console.Error.WriteLine("Missing or invalid --approval-token (run 'kolibri token show' or 'kolibri token mint'). Nothing was sent.");
-            return 2;
+            if (!await AgentGuard.ApprovalTokenValidAsync(approvalToken).ConfigureAwait(false))
+            {
+                Console.Error.WriteLine("Missing or invalid --approval-token (run 'kolibri token show' or 'kolibri token mint'). Nothing was sent.");
+                return 2;
+            }
+            if (checkAgent?.Invoke() is { } agentCode)
+                return agentCode;
         }
 
         if (!execute)
@@ -355,6 +474,26 @@ internal static partial class KolibriCli
         auditJournal.Attach(session.Events);
 
         await session.Character.GetStatusAsync(refresh: true).ConfigureAwait(false);
+
+        var (foundBefore, foundPage, exhausted) = await FindMessagePageAsync(session, folder, messageId).ConfigureAwait(false);
+        if (!foundBefore && exhausted)
+        {
+            WriteJson(new
+            {
+                executed = false,
+                deleted = false,
+                verified = true,
+                blocked = true,
+                reason = "MessageNotFound",
+                message = $"Message #{messageId} was not found in {folder}. Nothing was sent.",
+                action = "delete",
+                role = role.ToString(),
+                folder = folder.ToString(),
+                messageId
+            });
+            return 3;
+        }
+
         try
         {
             await session.Mail.DeleteAsync(folder, messageId).ConfigureAwait(false);
@@ -365,6 +504,7 @@ internal static partial class KolibriCli
             {
                 executed = true,
                 deleted = false,
+                verified = false,
                 blocked = true,
                 reason = "ActionDenied",
                 message = denied.Message,
@@ -376,16 +516,133 @@ internal static partial class KolibriCli
             return 3;
         }
 
-        WriteJson(new
+        try
         {
-            executed = true,
-            deleted = true,
-            action = "delete",
-            role = role.ToString(),
-            folder = folder.ToString(),
-            messageId
-        });
-        return 0;
+            var afterPage = await session.Mail.GetAsync(folder, foundBefore ? foundPage : 1).ConfigureAwait(false);
+            if (afterPage.Entries.Any(e => string.Equals(e.Id, messageId, StringComparison.Ordinal)))
+            {
+                WriteJson(new
+                {
+                    executed = true,
+                    deleted = false,
+                    verified = true,
+                    reason = "StillInFolder",
+                    message = $"Message #{messageId} is still present in {folder} after delete.",
+                    action = "delete",
+                    role = role.ToString(),
+                    folder = folder.ToString(),
+                    messageId
+                });
+                return 3;
+            }
+
+            if (foundBefore)
+            {
+                WriteJson(new
+                {
+                    executed = true,
+                    deleted = true,
+                    verified = true,
+                    action = "delete",
+                    role = role.ToString(),
+                    folder = folder.ToString(),
+                    messageId
+                });
+                return 0;
+            }
+
+            WriteJson(new
+            {
+                executed = true,
+                deleted = false,
+                verified = false,
+                unclear = true,
+                reason = "Unconfirmed",
+                message = $"Could not confirm that message #{messageId} was removed from {folder}.",
+                action = "delete",
+                role = role.ToString(),
+                folder = folder.ToString(),
+                messageId
+            });
+            return 4;
+        }
+        catch (Exception ex)
+        {
+            WriteJson(new
+            {
+                executed = true,
+                deleted = false,
+                verified = false,
+                unclear = true,
+                reason = "VerificationFailed",
+                message = $"Delete request was sent, but mailbox read-back failed: {ex.Message}",
+                action = "delete",
+                role = role.ToString(),
+                folder = folder.ToString(),
+                messageId
+            });
+            return 4;
+        }
+    }
+
+    private static async Task<(bool Found, int Page, bool Exhausted)> FindMessagePageAsync(
+        KolibriSession session, MailFolder folder, string messageId)
+    {
+        for (var page = 1; page <= MailActionVerifyMaxPages; page++)
+        {
+            var mailPage = await session.Mail.GetAsync(folder, page).ConfigureAwait(false);
+            if (mailPage.Entries.Any(e => string.Equals(e.Id, messageId, StringComparison.Ordinal)))
+                return (true, page, false);
+            if (mailPage.PageCount <= mailPage.Page)
+                return (false, page, true);
+        }
+        return (false, MailActionVerifyMaxPages, false);
+    }
+
+    private static bool VerifyRoleLiveIdentity(
+        AccountRole role,
+        Account stored,
+        Status live,
+        out string reason,
+        out string error)
+    {
+        var liveName = live.PlayerName?.Trim() ?? string.Empty;
+        if (live.PlayerId is not > 0 || string.IsNullOrWhiteSpace(liveName))
+        {
+            reason = "IdentityUnverified";
+            error = $"KoL did not report a complete live player identity (name and numeric PlayerId) for '{role}'. Nothing was sent.";
+            return false;
+        }
+
+        if (stored.PlayerId is { } storedId)
+        {
+            if (storedId != live.PlayerId.Value)
+            {
+                reason = "AccountIdentityMismatch";
+                error = $"The '{role}' role is stored as '{stored.PlayerName}' (#{storedId}) but its live session is '{liveName}' (#{live.PlayerId.Value}). Run 'kolibri login refresh --switch-account' to confirm the change. Nothing was sent.";
+                return false;
+            }
+            reason = string.Empty;
+            error = string.Empty;
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(stored.PlayerName))
+        {
+            if (!string.Equals(stored.PlayerName.Trim(), liveName, StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "AccountIdentityMismatch";
+                error = $"The '{role}' role is stored as '{stored.PlayerName}' but its live session is '{liveName}' (#{live.PlayerId.Value}). Run 'kolibri login refresh --switch-account' to confirm the change. Nothing was sent.";
+                return false;
+            }
+            reason = string.Empty;
+            error = string.Empty;
+            return true;
+        }
+
+        reason = "IdentityUnverified";
+        error = $"The stored '{role}' account has no recorded player identity to verify against live session '{liveName}' (#{live.PlayerId.Value}). Nothing was sent.";
+        return false;
     }
 
     private static async Task<int> ExecuteOrPreviewSendAsync(
@@ -409,7 +666,7 @@ internal static partial class KolibriCli
             inventory = await fromSession.Inventory.GetAsync(refresh: true).ConfigureAwait(false);
 
         var skippedUntradeable = new List<object>();
-        var mergedByItemId = new Dictionary<int, (ItemInfo Info, int RequestedQty, bool SendAll)>();
+        var mergedByItemId = new Dictionary<int, (ItemInfo Info, long ExplicitQty, bool SendAll)>();
 
         if (allTinyPlastics && inventory is not null)
         {
@@ -432,7 +689,7 @@ internal static partial class KolibriCli
                     continue;
                 }
 
-                mergedByItemId[info.Item.Id] = (info, 0, true);
+                mergedByItemId[info.Item.Id] = (info, 0L, true);
             }
         }
 
@@ -457,12 +714,14 @@ internal static partial class KolibriCli
             if (mergedByItemId.TryGetValue(resolved.Info.Item.Id, out var existing))
             {
                 var sendAll = existing.SendAll || spec.SendAll;
-                var sumQty = sendAll ? 0 : checked(existing.RequestedQty + spec.Quantity!.Value);
-                mergedByItemId[resolved.Info.Item.Id] = (resolved.Info, sumQty, sendAll);
+                var explicitQty = spec.SendAll
+                    ? existing.ExplicitQty
+                    : SaturatingAdd(existing.ExplicitQty, spec.Quantity!.Value);
+                mergedByItemId[resolved.Info.Item.Id] = (resolved.Info, explicitQty, sendAll);
             }
             else
             {
-                mergedByItemId[resolved.Info.Item.Id] = (resolved.Info, spec.SendAll ? 0 : spec.Quantity!.Value, spec.SendAll);
+                mergedByItemId[resolved.Info.Item.Id] = (resolved.Info, spec.SendAll ? 0L : spec.Quantity!.Value, spec.SendAll);
             }
         }
 
@@ -470,7 +729,14 @@ internal static partial class KolibriCli
         foreach (var (_, entry) in mergedByItemId.OrderBy(kv => kv.Key))
         {
             var owned = inventory!.Count(entry.Info.Item);
-            var qty = entry.SendAll ? owned : entry.RequestedQty;
+            if (entry.ExplicitQty > owned)
+            {
+                return WriteBlockedSend(kind, fromRole, fromStatus, recipient, toRole, toPlayerId, meat, reserve,
+                    "InsufficientInventory",
+                    $"Insufficient inventory for #{entry.Info.Item.Id} ({entry.Info.Name}): requested {entry.ExplicitQty}, owned {owned}. Nothing was sent.",
+                    skippedUntradeable);
+            }
+            var qty = entry.SendAll ? owned : (int)entry.ExplicitQty;
             if (qty <= 0 || owned < qty)
             {
                 return WriteBlockedSend(kind, fromRole, fromStatus, recipient, toRole, toPlayerId, meat, reserve,
@@ -507,7 +773,7 @@ internal static partial class KolibriCli
 
         var batches = BuildMailBatches(resolvedItems, meat, text);
         var totalDistinctItems = resolvedItems.Count;
-        var totalItemQuantity = resolvedItems.Sum(i => i.Quantity);
+        var totalItemQuantity = resolvedItems.Sum(i => (long)i.Quantity);
 
         if (!execute)
         {
@@ -585,6 +851,19 @@ internal static partial class KolibriCli
                 unclear = true;
                 break;
             }
+            catch (Exception ex)
+            {
+                executedBatches.Add(new ExecutedMailBatch(
+                    batch.BatchNumber,
+                    MailSendStatus.Unclear.ToString(),
+                    ex.Message,
+                    batch.Meat,
+                    batch.Items.Count,
+                    batch.Items.Sum(i => i.Quantity),
+                    batch.Items.Select(ItemDocument).ToArray()));
+                unclear = true;
+                break;
+            }
 
             executedBatches.Add(new ExecutedMailBatch(
                 batch.BatchNumber,
@@ -640,6 +919,46 @@ internal static partial class KolibriCli
         if (refused) return 3;
         return 0;
     }
+
+    private static string MailSendLockFileName(AccountRole role)
+        => $"mail-send-{role.ToString().ToLowerInvariant()}.lock";
+
+    private static FileStream? TryAcquireMailSendLock(string stateDir, AccountRole role, out string lockPath)
+    {
+        Directory.CreateDirectory(stateDir);
+        lockPath = Path.Combine(stateDir, MailSendLockFileName(role));
+        try
+        {
+            return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new InvalidOperationException($"Could not acquire mail send lock '{lockPath}': {ex.Message} Nothing was sent.", ex);
+        }
+    }
+
+    private static void WriteMailSendLocked(string kind, AccountRole role, string lockPath)
+    {
+        WriteJson(new
+        {
+            kind,
+            executed = false,
+            ready = false,
+            blocked = true,
+            locked = true,
+            lockPath,
+            reason = "MailSendLockHeld",
+            message = $"Another live mail/transfer execution is already active for role '{role.ToString().ToLowerInvariant()}'. Nothing was sent.",
+            fromRole = role.ToString()
+        });
+    }
+
+    private static long SaturatingAdd(long a, long b)
+        => long.MaxValue - a < b ? long.MaxValue : a + b;
 
     private static IReadOnlyList<PlannedMailBatch> BuildMailBatches(
         IReadOnlyList<ResolvedItemRequest> items,

@@ -269,6 +269,7 @@
                       <TextBlock Text="{Binding Date}" Classes="muted" />
                       <TextBlock Text="{Binding Text}" TextWrapping="Wrap" />
                       <TextBlock Text="{Binding AttachedMeatLabel}" IsVisible="{Binding HasAttachedMeat}" FontWeight="SemiBold" />
+                      <TextBlock Text="{Binding AttachedItemsLabel}" IsVisible="{Binding HasAttachedItems}" FontWeight="SemiBold" TextWrapping="Wrap" />
                     </StackPanel>
                   </DataTemplate>
                 </ListBox.ItemTemplate>

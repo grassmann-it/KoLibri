@@ -14,22 +14,22 @@ public sealed class CliMailAndTransferTests : IDisposable
     private readonly MemoryAccountStore _store = new();
 
     private string _mainName = "koschka";
-    private int _mainPlayerId = 1001;
+    private string _mainPlayerId = "1001";
     private long _mainMeat = 500_000;
     private string _mainInventory = "{}";
 
     private string _botName = "The Wolf of Mall Street";
-    private int _botPlayerId = 2002;
+    private string _botPlayerId = "2002";
     private long _botMeat = 5_000_000;
     private string _botInventory = "{}";
 
     public CliMailAndTransferTests()
     {
         _store.SaveAsync(new AccountRecord(
-            new Account(new AccountId("main"), _mainName, _mainPlayerId, null, Array.Empty<string>()),
+            new Account(new AccountId("main"), _mainName, 1001, null, Array.Empty<string>()),
             "PHPSESSID=maincookie", null, null), CancellationToken.None).GetAwaiter().GetResult();
         _store.SaveAsync(new AccountRecord(
-            new Account(new AccountId("mallbot"), _botName, _botPlayerId, null, Array.Empty<string>()),
+            new Account(new AccountId("mallbot"), _botName, 2002, null, Array.Empty<string>()),
             "PHPSESSID=botcookie", null, null), CancellationToken.None).GetAwaiter().GetResult();
 
         _kol.On("GET api.php?what=status", (req, _) =>
@@ -67,8 +67,8 @@ public sealed class CliMailAndTransferTests : IDisposable
         => request.Headers.TryGetValues("Cookie", out var values)
            && values.Any(v => v.Contains("PHPSESSID=botcookie", StringComparison.Ordinal));
 
-    private static async Task<(int Code, JsonElement Json, string Error)> RunCliAsync(params string[] args)
-        => await RunCliWithEnvAsync(_ => null, args);
+    private static Task<(int Code, JsonElement Json, string Error)> RunCliAsync(params string[] args)
+        => RunCliWithEnvAsync(_ => null, args);
 
     private static async Task<(int Code, JsonElement Json, string Error)> RunCliWithEnvAsync(Func<string, string?> env, params string[] args)
     {
@@ -93,34 +93,77 @@ public sealed class CliMailAndTransferTests : IDisposable
     }
 
     [Fact]
-    public async Task Mail_inbox_decodes_item_and_meat_attachments_using_game_data()
+    public async Task Mail_inbox_decodes_fallbacks_merges_positive_ids_preserves_unknowns_and_outbox_skips_attachments()
     {
-        _kol.On("GET messages.php", """
-            <b>Messages: Inbox, page 1 (1 - 1 of 1)</b>
-            <td valign=top><input type=checkbox name="555"><b>From:</b> The Wolf of Mall Street<br>
-            <b>Date:</b> Sunday 10:00<br>Special delivery!<br>
-            <center><table class="item" style="float: none" rel="id=10881&s=0&q=0&d=1&g=0&t=1&n=2&m=0&p=0&u=."><tr><td><img src="https://d2uyhvukfffg5a.cloudfront.net/itemimages/11clover.gif" alt="11-leaf clover" onClick='descitem(856495232)'></td><td>You acquire <b>2 11-leaf clovers</b></td></tr></table></center>
-            <center><table class="item" style="float: none"><tr><td><img src="/images/itemimages/leaf.gif" onClick='descitem(169088498)'></td><td>You acquire <b>3 inflammable leaves</b></td></tr></table></center>
-            <center><table><tr><td><img src="/images/itemimages/meat.gif" height=30 width=30 alt="Meat"></td><td>You gain 25,000 Meat.</td></tr></table></center>
-            </td><b>X</b>
-            """);
+        _kol.On("GET messages.php", (req, _) =>
+        {
+            if (req.RequestUri!.Query.Contains("box=Outbox", StringComparison.OrdinalIgnoreCase))
+            {
+                return FakeKol.Html("""
+                    <b>Messages: Outbox, page 1 (1 - 1 of 1)</b>
+                    <td valign=top><input type=checkbox name="701"><b>To:</b> Friend<br>
+                    <b>Date:</b> Sunday 11:00<br>Sent note<br>
+                    <table class="item" rel="id=10881&n=2"><tr><td><img src="/images/itemimages/11clover.gif" onClick='descitem(856495232)'></td><td>You acquire <b>2 11-leaf clovers</b></td></tr></table>
+                    </td><b>X</b>
+                    """);
+            }
+
+            return FakeKol.Html("""
+                <b>Messages: Inbox, page 1 (1 - 1 of 1)</b>
+                <td valign=top><input type=checkbox name="555"><b>From:</b> The Wolf of Mall Street<br>
+                <b>Date:</b> Sunday 10:00<br>Special delivery!<br>
+                <center><table class="item" rel="id=10881&n=2"><tr><td><img src="/images/itemimages/11clover.gif" alt="11-leaf clover" onClick='descitem(856495232)'></td><td>You acquire <b>2 11-leaf clovers</b></td></tr></table></center>
+                <center><table class="item"><tr><td><img src="/images/itemimages/11clover.gif" onClick='descitem(856495232)'></td><td>You acquire an item: <b>11-leaf clover</b></td></tr></table></center>
+                <center><table class="item"><tr><td><img src="/images/itemimages/tooth.gif" onClick='descitem(999999999)'></td><td>You acquire <b>2 seal teeth</b></td></tr></table></center>
+                <center><table class="item"><tr><td><img src="/images/itemimages/mystery1.gif" onClick='descitem(999999991)'></td><td>You acquire an item: <b>Unlisted Relic Alpha</b></td></tr></table></center>
+                <center><table class="item"><tr><td><img src="/images/itemimages/mystery2.gif" onClick='descitem(999999992)'></td><td>You acquire an item: <b>Unlisted Relic Beta</b></td></tr></table></center>
+                <center><table><tr><td><img src="/images/itemimages/meat.gif" height=30 width=30 alt="Meat"></td><td>You gain 25,000 Meat.</td></tr></table></center>
+                </td><b>X</b>
+                """);
+        });
 
         var (code, json, _) = await RunCliAsync("kmail", "inbox", "--role", "main");
-
         Assert.Equal(0, code);
         Assert.Equal("Inbox", json.GetProperty("folder").GetString());
+        Assert.False(json.GetProperty("hasNextPage").GetBoolean());
         var entry = Assert.Single(json.GetProperty("entries").EnumerateArray());
         Assert.Equal("555", entry.GetProperty("id").GetString());
         Assert.Equal("Special delivery!", entry.GetProperty("text").GetString());
         Assert.Equal(25_000L, entry.GetProperty("meat").GetInt64());
+
         var items = entry.GetProperty("items").EnumerateArray().ToArray();
-        Assert.Equal(2, items.Length);
+        Assert.Equal(4, items.Length);
+        // Merged 2 + 1 via ID and DescId
         Assert.Equal("10881", items[0].GetProperty("itemId").GetString());
         Assert.Equal("11-leaf clover", items[0].GetProperty("name").GetString());
-        Assert.Equal(2, items[0].GetProperty("quantity").GetInt32());
-        Assert.Equal("11341", items[1].GetProperty("itemId").GetString());
-        Assert.Equal("inflammable leaf", items[1].GetProperty("name").GetString());
-        Assert.Equal(3, items[1].GetProperty("quantity").GetInt32());
+        Assert.Equal(3, items[0].GetProperty("quantity").GetInt32());
+        // Plural name fallback when descitem is unknown
+        Assert.Equal("2", items[1].GetProperty("itemId").GetString());
+        Assert.Equal("seal tooth", items[1].GetProperty("name").GetString());
+        Assert.Equal(2, items[1].GetProperty("quantity").GetInt32());
+        // Two unresolved id=0 items preserved independently
+        Assert.Equal("0", items[2].GetProperty("itemId").GetString());
+        Assert.Equal("Unlisted Relic Alpha", items[2].GetProperty("name").GetString());
+        Assert.Equal("0", items[3].GetProperty("itemId").GetString());
+        Assert.Equal("Unlisted Relic Beta", items[3].GetProperty("name").GetString());
+
+        // Outbox does not parse received attachments
+        var (outCode, outJson, _) = await RunCliAsync("mail", "outbox", "--role", "main");
+        Assert.Equal(0, outCode);
+        var outEntry = Assert.Single(outJson.GetProperty("entries").EnumerateArray());
+        Assert.Empty(outEntry.GetProperty("items").EnumerateArray());
+        Assert.Equal(0L, outEntry.GetProperty("meat").GetInt64());
+    }
+
+    [Fact]
+    public async Task Mail_inbox_fails_instead_of_reporting_empty_on_unrecognized_page()
+    {
+        _kol.On("GET messages.php", "<html><body>Temporary server glitch</body></html>");
+
+        var (code, _, err) = await RunCliAsync("mail", "inbox", "--role", "main");
+
+        Assert.Equal(1, code);
+        Assert.Contains("unrecognized", err, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -149,27 +192,33 @@ public sealed class CliMailAndTransferTests : IDisposable
         Assert.DoesNotContain(_kol.Requests, r => r.Method == "POST");
     }
 
-    [Fact]
-    public async Task Mail_send_rejects_missing_or_wrong_approval_token_before_any_http()
+    [Theory]
+    [InlineData("mail", "send", "--role", "main", "--to", "Friend", "--text", "hi", "--execute")]
+    [InlineData("mail", "save", "--role", "main", "--id", "12345", "--execute")]
+    [InlineData("mail", "delete", "--role", "main", "--id", "12345", "--execute")]
+    [InlineData("transfer", "--from", "main", "--to", "mallbot", "--meat", "100", "--execute")]
+    public async Task All_four_execute_paths_return_exit_2_on_missing_or_wrong_token_even_under_agent_mode(params string[] baseArgs)
     {
         await MintTokenAsync();
+        File.Delete(Path.Combine(_state, "agent-mode.json"));
+        AgentGuard.ConfirmOverride = _ => null;
 
-        var (c1, _, e1) = await RunCliAsync("mail", "send", "--role", "main", "--to", "Friend", "--text", "hi", "--execute");
+        var (c1, _, e1) = await RunCliWithEnvAsync(k => k == "KOLIBRI_AGENT" ? "1" : null, baseArgs);
         Assert.Equal(2, c1);
         Assert.Contains("approval-token", e1, StringComparison.OrdinalIgnoreCase);
-        Assert.Empty(_kol.Requests);
 
-        var (c2, _, e2) = await RunCliAsync("mail", "send", "--role", "main", "--to", "Friend", "--text", "hi", "--execute", "--approval-token", "wrong-token");
+        var withWrong = baseArgs.Concat(["--approval-token", "wrong-token"]).ToArray();
+        var (c2, _, e2) = await RunCliWithEnvAsync(k => k == "KOLIBRI_AGENT" ? "1" : null, withWrong);
         Assert.Equal(2, c2);
         Assert.Contains("approval-token", e2, StringComparison.OrdinalIgnoreCase);
+
         Assert.Empty(_kol.Requests);
     }
 
     [Fact]
-    public async Task Mail_send_blocks_untradeable_items_insufficient_inventory_and_reserve_breach()
+    public async Task Mail_send_blocks_untradeable_insufficient_reserve_conflicting_all_and_large_totals()
     {
-        // #5048 is "worthless trinket"? Use #2134 or check a known untradeable item: #4778 or #675 ("Hermit permit" is tradeable; #43 "worthless trinket" is untradeable!)
-        _mainInventory = """{"43":2,"10881":1}""";
+        _mainInventory = """{"43":2,"969":3,"10881":1}""";
 
         var (c1, j1, _) = await RunCliAsync("mail", "send", "--role", "main", "--to", "Friend", "--item", "43:1");
         Assert.Equal(3, c1);
@@ -187,14 +236,23 @@ public sealed class CliMailAndTransferTests : IDisposable
         Assert.Equal(3, c4);
         Assert.Equal("ReserveBreached", j4.GetProperty("reason").GetString());
 
+        // --all-tiny-plastics combined with an unsatisfied explicit quantity must NOT silently send 3
+        var (c5, j5, _) = await RunCliAsync("transfer", "--from", "main", "--to", "mallbot", "--all-tiny-plastics", "--item", "969:10");
+        Assert.Equal(3, c5);
+        Assert.Equal("InsufficientInventory", j5.GetProperty("reason").GetString());
+
+        // Repeated quantities exceeding Int32.MaxValue refuse cleanly with Exit 3 instead of OverflowException Exit 1
+        var (c6, j6, _) = await RunCliAsync("mail", "send", "--role", "main", "--to", "Friend", "--item", "10881:2000000000", "--item", "10881:2000000000");
+        Assert.Equal(3, c6);
+        Assert.Equal("InsufficientInventory", j6.GetProperty("reason").GetString());
+
         Assert.DoesNotContain(_kol.Requests, r => r.Method == "POST");
     }
 
     [Fact]
-    public async Task Mail_send_chunks_more_than_11_items_across_batches_with_meat_on_batch_1_only_and_logs_audit()
+    public async Task Mail_send_chunks_more_than_11_items_with_meat_on_batch_1_and_logs_each_batch_to_audit()
     {
         var token = await MintTokenAsync();
-        // 13 tradeable items: 10881 + 12 tradeable tiny plastics (969..980)
         var ids = new[] { 969, 970, 971, 972, 973, 974, 975, 976, 977, 978, 979, 980, 10881 };
         _mainInventory = "{" + string.Join(",", ids.Select(id => $"\"{id}\":2")) + "}";
         _kol.On("POST sendmessage.php", "<center>Message sent.</center>");
@@ -239,22 +297,26 @@ public sealed class CliMailAndTransferTests : IDisposable
 
         var auditPath = Path.Combine(_state, "audit.jsonl");
         Assert.True(File.Exists(auditPath));
-        var auditText = File.ReadAllText(auditPath);
-        Assert.Contains("SendMail", auditText, StringComparison.OrdinalIgnoreCase);
+        var auditLines = File.ReadAllLines(auditPath).Where(l => l.Contains("SendMail", StringComparison.OrdinalIgnoreCase)).ToArray();
+        Assert.True(auditLines.Length >= 2, $"Expected at least 2 SendMail audit entries, got {auditLines.Length}.");
     }
 
     [Fact]
-    public async Task Mail_send_stops_immediately_on_unclear_batch_without_retrying_or_sending_remaining_batches()
+    public async Task Mail_send_preserves_confirmed_prefix_when_batch_2_refuses_or_throws_session_expired()
     {
         var token = await MintTokenAsync();
-        var ids = Enumerable.Range(969, 13).ToArray();
+        // 23 items -> 3 batches (11 + 11 + 1)
+        var ids = Enumerable.Range(969, 23).ToArray();
         _mainInventory = "{" + string.Join(",", ids.Select(id => $"\"{id}\":1")) + "}";
-        _kol.On("POST sendmessage.php", (_, _) => FakeKol.Html("<html>500 oops</html>", HttpStatusCode.InternalServerError));
+
+        // Case 1: Batch 1 Sent, Batch 2 HTTP 400 Refused -> Exit 3, stops before Batch 3
+        _kol.On("POST sendmessage.php", "<center>Message sent.</center>");
+        _kol.On("POST sendmessage.php", (_, _) => FakeKol.Html("<html>bad request</html>", HttpStatusCode.BadRequest));
 
         var args = new List<string>
         {
             "mail", "send", "--role", "main", "--to", "The Wolf of Mall Street",
-            "--execute", "--approval-token", token
+            "--meat", "1000", "--execute", "--approval-token", token
         };
         foreach (var id in ids)
         {
@@ -262,24 +324,81 @@ public sealed class CliMailAndTransferTests : IDisposable
             args.Add(id.ToString());
         }
 
-        var (code, json, _) = await RunCliAsync(args.ToArray());
+        var (cRefused, jRefused, _) = await RunCliAsync(args.ToArray());
+        Assert.Equal(3, cRefused);
+        Assert.True(jRefused.GetProperty("refused").GetBoolean());
+        Assert.Equal(2, jRefused.GetProperty("batchesAttempted").GetInt32());
+        Assert.Equal(1, jRefused.GetProperty("batchesSent").GetInt32());
+        Assert.Equal("Sent", jRefused.GetProperty("batches")[0].GetProperty("status").GetString());
+        Assert.Equal("Refused", jRefused.GetProperty("batches")[1].GetProperty("status").GetString());
+        Assert.Equal(2, _kol.Count("POST", "sendmessage.php"));
 
-        Assert.Equal(4, code);
-        Assert.True(json.GetProperty("unclear").GetBoolean());
-        Assert.Equal(1, json.GetProperty("batchesAttempted").GetInt32());
-        Assert.Equal(0, json.GetProperty("batchesSent").GetInt32());
-        Assert.Equal(1, _kol.Count("POST", "sendmessage.php"));
+        // Case 2: Batch 1 Sent, Batch 2 redirects to login.php (SessionExpiredException) -> Exit 4 with Batch 1 still reported
+        _kol.Requests.Clear();
+        _kol.On("POST sendmessage.php", "<center>Message sent.</center>");
+        _kol.On("POST sendmessage.php", (_, _) => FakeKol.Redirect("/login.php"));
+
+        var (cExpired, jExpired, _) = await RunCliAsync(args.ToArray());
+        Assert.Equal(4, cExpired);
+        Assert.True(jExpired.GetProperty("unclear").GetBoolean());
+        Assert.Equal(2, jExpired.GetProperty("batchesAttempted").GetInt32());
+        Assert.Equal(1, jExpired.GetProperty("batchesSent").GetInt32());
+        Assert.Equal("Sent", jExpired.GetProperty("batches")[0].GetProperty("status").GetString());
+        Assert.Equal("Unclear", jExpired.GetProperty("batches")[1].GetProperty("status").GetString());
+        Assert.Equal(2, _kol.Count("POST", "sendmessage.php"));
     }
 
     [Fact]
-    public async Task Transfer_resolves_live_recipient_sends_all_tiny_plastics_and_blocks_same_account()
+    public async Task Mail_send_and_transfer_block_with_exit_3_when_sender_lock_is_already_held()
     {
         var token = await MintTokenAsync();
-        // 969 = tiny plastic spookyraven? All 969..971 are tradeable tiny plastics; 10881 = 11-leaf clover (not tiny plastic)
+        var lockPath = Path.Combine(_state, "mail-send-main.lock");
+        using var held = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+        var (c1, j1, _) = await RunCliAsync("mail", "send", "--role", "main", "--to", "Friend", "--meat", "100", "--execute", "--approval-token", token);
+        Assert.Equal(3, c1);
+        Assert.True(j1.GetProperty("locked").GetBoolean());
+        Assert.Equal("MailSendLockHeld", j1.GetProperty("reason").GetString());
+
+        var (c2, j2, _) = await RunCliAsync("transfer", "--from", "main", "--to", "mallbot", "--meat", "100", "--execute", "--approval-token", token);
+        Assert.Equal(3, c2);
+        Assert.True(j2.GetProperty("locked").GetBoolean());
+        Assert.Equal("MailSendLockHeld", j2.GetProperty("reason").GetString());
+
+        Assert.Empty(_kol.Requests);
+    }
+
+    [Fact]
+    public async Task Transfer_verifies_both_live_identities_blocks_third_player_cookie_and_sends_tiny_plastics()
+    {
+        var token = await MintTokenAsync();
         _mainInventory = """{"969":3,"970":1,"971":2,"10881":5}""";
         _kol.On("POST sendmessage.php", "<center>Message sent.</center>");
 
-        // Preview first
+        // Blocker regression: mallbot cookie belongs to third player #3003 -> refused BEFORE any POST even on --execute!
+        _botPlayerId = "3003";
+        _botName = "Stranger";
+        var (mismatchCode, mismatchJson, _) = await RunCliAsync(
+            "transfer", "--from", "main", "--to", "mallbot", "--meat", "10000", "--execute", "--approval-token", token);
+        Assert.Equal(3, mismatchCode);
+        Assert.Equal("AccountIdentityMismatch", mismatchJson.GetProperty("reason").GetString());
+        Assert.DoesNotContain(_kol.Requests, r => r.Method == "POST");
+
+        // Missing live PlayerId -> refused BEFORE any POST!
+        _botPlayerId = "";
+        _botName = "The Wolf of Mall Street";
+        var (missingIdCode, missingIdJson, _) = await RunCliAsync(
+            "transfer", "--from", "main", "--to", "mallbot", "--meat", "10000", "--execute", "--approval-token", token);
+        Assert.Equal(3, missingIdCode);
+        Assert.Equal("IdentityUnverified", missingIdJson.GetProperty("reason").GetString());
+        Assert.DoesNotContain(_kol.Requests, r => r.Method == "POST");
+
+        // Restore valid mallbot identity
+        _botPlayerId = "2002";
+        _botName = "The Wolf of Mall Street";
+        _kol.Requests.Clear();
+
+        // Preview
         var (pCode, pJson, _) = await RunCliAsync(
             "transfer", "--from", "main", "--to", "mallbot", "--all-tiny-plastics", "--meat", "10000", "--reserve", "100000");
         Assert.Equal(0, pCode);
@@ -314,8 +433,12 @@ public sealed class CliMailAndTransferTests : IDisposable
         Assert.Equal(2, sameRoleCode);
         Assert.Empty(_kol.Requests);
 
-        // Same live PlayerId across roles refused before POST
+        // Same live AND stored PlayerId across both roles -> SameAccount refusal before POST
+        await _store.SaveAsync(new AccountRecord(
+            new Account(new AccountId("mallbot"), _mainName, 1001, null, Array.Empty<string>()),
+            "PHPSESSID=botcookie", null, null), CancellationToken.None);
         _botPlayerId = _mainPlayerId;
+        _botName = _mainName;
         var (sameAccountCode, sameAccountJson, _) = await RunCliAsync("transfer", "--from", "main", "--to", "mallbot", "--meat", "100");
         Assert.Equal(3, sameAccountCode);
         Assert.Equal("SameAccount", sameAccountJson.GetProperty("reason").GetString());
@@ -323,17 +446,48 @@ public sealed class CliMailAndTransferTests : IDisposable
     }
 
     [Fact]
-    public async Task Mail_save_and_delete_validate_ids_preview_and_execute_with_token()
+    public async Task Mail_save_and_delete_validate_ids_and_verify_outcome_via_mailbox_readback()
     {
         var token = await MintTokenAsync();
-        _kol.On("POST messages.php", "<html>ok</html>");
+        var inboxIds = new HashSet<string>(StringComparer.Ordinal) { "12345" };
+        var savedIds = new HashSet<string>(StringComparer.Ordinal);
+        var failReadback = false;
+        var refuseChange = false;
 
-        // Invalid id exits 2 before HTTP
+        _kol.On("GET messages.php", (req, _) =>
+        {
+            if (failReadback)
+                return FakeKol.Html("<html>unexpected garbage</html>");
+            var isSaved = req.RequestUri!.Query.Contains("box=Saved", StringComparison.OrdinalIgnoreCase);
+            var folder = isSaved ? "Saved" : "Inbox";
+            var ids = isSaved ? savedIds : inboxIds;
+            if (ids.Count == 0)
+                return FakeKol.Html($"<b>Messages: {folder}, page 1 (0 messages)</b><p>There are no messages in this mailbox.</p>");
+            var rows = string.Concat(ids.Select(id =>
+                $"<td valign=top><input type=checkbox name=\"{id}\"><b>From:</b> Sender<br><b>Date:</b> Sunday<br>Body {id}</td>"));
+            return FakeKol.Html($"<b>Messages: {folder}, page 1 (1 - {ids.Count} of {ids.Count})</b>{rows}<b>X</b>");
+        });
+        _kol.On("POST messages.php", (_, form) =>
+        {
+            if (!refuseChange)
+            {
+                var parsed = HttpUtility.ParseQueryString(form);
+                var action = parsed["the_action"];
+                var box = parsed["box"];
+                foreach (var key in parsed.AllKeys.OfType<string>().Where(k => k.All(char.IsAsciiDigit)))
+                {
+                    if (action == "save" && box == "Inbox" && inboxIds.Remove(key))
+                        savedIds.Add(key);
+                    else if (action == "delete" && box == "Saved")
+                        savedIds.Remove(key);
+                }
+            }
+            return FakeKol.Html("<html>ok</html>");
+        });
+
+        // Invalid id & folder exit 2 before HTTP
         var (badIdCode, _, _) = await RunCliAsync("mail", "save", "--id", "abc");
         Assert.Equal(2, badIdCode);
-        Assert.Empty(_kol.Requests);
-
-        // Invalid folder exits 2 before HTTP
         var (badFolderCode, _, _) = await RunCliAsync("mail", "delete", "--id", "123", "--folder", "pvp");
         Assert.Equal(2, badFolderCode);
         Assert.Empty(_kol.Requests);
@@ -344,22 +498,51 @@ public sealed class CliMailAndTransferTests : IDisposable
         Assert.False(savePrevJson.GetProperty("executed").GetBoolean());
         Assert.Empty(_kol.Requests);
 
-        // Execute save
+        // Missing ID in Inbox refuses BEFORE POST (Exit 3)
+        var (missingCode, missingJson, _) = await RunCliAsync("mail", "save", "--id", "99999", "--execute", "--approval-token", token);
+        Assert.Equal(3, missingCode);
+        Assert.Equal("MessageNotFound", missingJson.GetProperty("reason").GetString());
+        Assert.Equal(0, _kol.Count("POST", "messages.php"));
+
+        // Server silently refuses save (message stays in Inbox) -> Exit 3 StillInInbox
+        refuseChange = true;
+        var (stillCode, stillJson, _) = await RunCliAsync("mail", "save", "--id", "12345", "--execute", "--approval-token", token);
+        Assert.Equal(3, stillCode);
+        Assert.False(stillJson.GetProperty("saved").GetBoolean());
+        Assert.Equal("StillInInbox", stillJson.GetProperty("reason").GetString());
+
+        // Verified save -> Exit 0
+        refuseChange = false;
         var (saveExecCode, saveExecJson, _) = await RunCliAsync("mail", "save", "--id", "12345", "--execute", "--approval-token", token);
         Assert.Equal(0, saveExecCode);
         Assert.True(saveExecJson.GetProperty("saved").GetBoolean());
-        Assert.Equal(1, _kol.Count("POST", "messages.php"));
+        Assert.True(saveExecJson.GetProperty("verified").GetBoolean());
 
-        // Execute delete from Saved
+        // Verified delete from Saved -> Exit 0
         var (delExecCode, delExecJson, _) = await RunCliAsync("mail", "delete", "--id", "12345", "--folder", "saved", "--execute", "--approval-token", token);
         Assert.Equal(0, delExecCode);
         Assert.True(delExecJson.GetProperty("deleted").GetBoolean());
+        Assert.True(delExecJson.GetProperty("verified").GetBoolean());
         Assert.Equal("Saved", delExecJson.GetProperty("folder").GetString());
-        Assert.Equal(2, _kol.Count("POST", "messages.php"));
+
+        // Read-back failure after POST -> Exit 4 Unclear
+        savedIds.Add("77777");
+        var getCalls = 0;
+        _kol.On("GET messages.php", (_, _) =>
+        {
+            getCalls++;
+            if (getCalls == 1)
+                return FakeKol.Html("<b>Messages: Saved, page 1 (1 - 1 of 1)</b><td valign=top><input type=checkbox name=\"77777\"><b>From:</b> Sender<br><b>Date:</b> Sunday<br>Hi</td><b>X</b>");
+            return FakeKol.Html("<html>unexpected garbage</html>");
+        });
+        var (unclearCode, unclearJson, _) = await RunCliAsync("mail", "delete", "--id", "77777", "--folder", "saved", "--execute", "--approval-token", token);
+        Assert.Equal(4, unclearCode);
+        Assert.True(unclearJson.GetProperty("unclear").GetBoolean());
+        Assert.False(unclearJson.GetProperty("verified").GetBoolean());
     }
 
     [Fact]
-    public async Task Agent_guard_blocks_mail_send_and_transfer_execute_without_terminal_confirmation()
+    public async Task Agent_guard_blocks_mail_send_and_transfer_execute_with_valid_token_without_terminal_confirmation()
     {
         var token = await MintTokenAsync();
         File.Delete(Path.Combine(_state, "agent-mode.json"));

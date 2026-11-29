@@ -313,6 +313,6 @@ internal static partial class KolibriCli
         Console.WriteLine("  daily hermit-reconcile [--role main|mallbot] [--settle|--release]   inspect an unclear trade or record its verified outcome");
         Console.WriteLine("  daily audit [--tail N] [--verify] [--role main|mallbot|all] [--account A]   read-only bridge audit log (fixed location)");
         Console.WriteLine("  Aliases: daily campfire|hermit|internet-shop|meme-shop|toaster|vip|cargo|chess = daily run --only STEP; daily routine|go|bridge|breakfast = daily run.");
-        Console.WriteLine("  Removed: daily bribes-sample, send-items (no transfer commands), item-arbitrage (use 'arbitrage plan').");
+        Console.WriteLine("  Removed: daily bribes-sample, send-items (use 'transfer' or 'mail send'), item-arbitrage (use 'arbitrage plan').");
     }
 }

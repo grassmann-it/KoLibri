@@ -189,11 +189,12 @@ kolibri mail delete --id MSG_ID [--folder inbox|saved|outbox] [--role main|mallb
 kolibri transfer --from main|mallbot --to main|mallbot [--item ID_OR_NAME[:QTY|all]]... [--all-tiny-plastics] [--meat N] [--reserve N] [--text MSG] [--execute --approval-token TOKEN]
 ```
 
-- `mail` (alias `kmail`) reads received items and Meat attachments from Inbox/Saved/Outbox (`inbox|saved|outbox|list`), and previews `send`, `save`, and `delete` by default.
-- `transfer` sends items and/or Meat between your own `main` and `mallbot` accounts. It opens both sessions, verifies the live recipient `PlayerName` and distinct `PlayerId`s, and refuses same-account transfers (`exit 3`, nothing sent).
+- `mail` (alias `kmail`) reads received items and Meat attachments from Inbox/Saved (`inbox|saved|list`; Outbox lists sent message headers/body without received-attachment parsing). `send`, `save`, and `delete` preview by default (`send` previews perform read-only status/inventory GETs without auto-reconnect; `save`/`delete` previews perform no HTTP requests).
+- `transfer` sends items and/or Meat between your own `main` and `mallbot` accounts. It opens both sessions, verifies that each live session's `PlayerId`/`PlayerName` matches its stored role identity and that both roles are distinct accounts, and refuses mismatches or same-account transfers (`exit 3`, nothing sent).
 - Every item is checked against live inventory and KoLmafia tradeability before anything is sent (untradeable items, insufficient quantity, insufficient Meat, or reserve breaches exit `3` with nothing sent).
-- Payloads with more than 11 distinct items are automatically split into sequential 11-item KMail batches (Meat attached to batch 1 only). If any batch returns `Refused` (`exit 3`) or `Unclear` (`exit 4`), remaining batches stop immediately without retry.
-- Live writes require `--execute --approval-token TOKEN` (validated before any HTTP request) and record every send/save/delete to `<stateDir>/audit.jsonl`.
+- Live sends acquire a per-sender lock (`mail-send-<role>.lock`) and refresh balances inside the lock so concurrent CLI invocations cannot breach `--reserve`.
+- Payloads with more than 11 distinct items are automatically split into sequential 11-item KMail batches (Meat attached to batch 1 only). If any batch returns `Refused` (`exit 3`), `Unclear` (`exit 4`), or throws an exception after an earlier batch succeeded, remaining batches stop immediately without retry and the full batch report (including any confirmed prefix) is emitted.
+- Live writes require `--execute --approval-token TOKEN` (validated before AgentGuard and before any HTTP request; invalid token exits `2`), verify `save`/`delete` via mailbox read-back, and record every write to `<stateDir>/audit.jsonl`.
 
 ### Relay browser (debugging)
 

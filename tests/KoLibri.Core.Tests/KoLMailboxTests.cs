@@ -84,6 +84,50 @@ public sealed class KoLMailboxTests
         Assert.Equal(new KoLMailParsedItem(null, "856495232", "11-leaf clover", 1), item);
     }
 
+    [Fact]
+    public void Inbox_handles_item_named_X_entity_escaped_rel_s3_meat_and_split_bold_quantity()
+    {
+        var inbox = KoLMailbox.ParseInbox("""
+            <table>
+            <tr><td valign=top><input name="301"><b>From:</b> Sender<br>
+            <b>Date:</b> Monday 09:00<br>There are no messages in this mailbox. (quoted)<br>
+            <center><table class="item" rel="id=9543&amp;n=1"><tr><td><img src="/images/itemimages/x.gif" alt="X" onClick='descitem(111111)'></td><td>You acquire an item: <b>X</b></td></tr></table></center>
+            <center><table class="item" rel="s=0&amp;id=10881&amp;n=2"><tr><td><img src="/images/itemimages/11clover.gif" alt="11-leaf clover" onClick='descitem(856495232)'></td><td>You acquire <b>2 11-leaf clovers</b></td></tr></table></center>
+            <img src="/images/itemimages/tooth.gif" onClick="descitem(222222)"> You acquire <b>2</b> <b>seal teeth</b>
+            <img src="https://s3.amazonaws.com/images.kingdomofloathing.com/itemimages/meat.gif" height=30 width=30 alt="Meat">You gain 7,500 Meat.
+            </td></tr><tr><td><b>X</b></td></tr></table>
+            """);
+
+        Assert.True(inbox.Recognized);
+        var message = Assert.Single(inbox.Entries);
+        Assert.Equal("There are no messages in this mailbox. (quoted)", message.Text);
+        Assert.Equal(7_500L, message.AttachedMeat);
+        Assert.True(message.HasAttachedItems);
+        Assert.Equal("X, 2x 11-leaf clover, 2x seal teeth", message.AttachedItemsLabel);
+        Assert.Collection(message.AttachedItems,
+            first => Assert.Equal(new KoLMailParsedItem(9543, "111111", "X", 1), first),
+            second => Assert.Equal(new KoLMailParsedItem(10881, "856495232", "11-leaf clover", 2), second),
+            third => Assert.Equal(new KoLMailParsedItem(null, "222222", "seal teeth", 2), third));
+    }
+
+    [Fact]
+    public void Inbox_ignores_metadata_only_item_tables_without_acquisition_text_and_handles_truncated_html()
+    {
+        var repeatedUnclosed = string.Concat(Enumerable.Repeat("""<table class="item" rel="id=10881"><tr><td>truncated""", 100));
+        var inbox = KoLMailbox.ParseInbox($"""
+            <td valign=top><input name="302"><b>From:</b> Info<br>
+            <b>Date:</b> Monday 09:10<br>Catalog note:
+            <table class="item" rel="id=10881"><tr><td><img src="/images/itemimages/11clover.gif" alt="11-leaf clover" onClick='descitem(856495232)'></td><td>11-leaf clover (info only)</td></tr></table>
+            {repeatedUnclosed}
+            </td><b>X</b>
+            """);
+
+        var message = Assert.Single(inbox.Entries);
+        Assert.Empty(message.AttachedItems);
+        Assert.False(message.HasAttachedItems);
+        Assert.Contains("11-leaf clover (info only)", message.Text);
+    }
+
     [Theory]
     [InlineData("Messages: Inbox, page 1 (1 - 10 of 12)", 1, true)]
     [InlineData("Messages: Inbox, page 2 (11 - 12 of 12)", 2, false)]
