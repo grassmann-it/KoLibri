@@ -32,6 +32,7 @@ public sealed class CliArbitrageScanTests : IDisposable
 
     public CliArbitrageScanTests()
     {
+        File.WriteAllText(Path.Combine(_state, "agent-mode.json"), """{"allowUnattended":true}""");
         _store.SaveAsync(new AccountRecord(
             new Account(new AccountId("mallbot"), "Mallbot", MallbotPlayerId, null, Array.Empty<string>()),
             "PHPSESSID=mallbot-cookie", null, null), default).GetAwaiter().GetResult();
