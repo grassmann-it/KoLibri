@@ -91,7 +91,8 @@ public sealed class CliGearTests : IDisposable
         Assert.Empty(_kol.Requests);
 
         // Execute equip by ID
-        _kol.On("POST inv_equip.php", "<html><body>Equipped.</body></html>");
+        _kol.On("POST inv_equip.php", "<html><body>You equip an item: bat hat.</body></html>")
+            .On("POST inv_equip.php", "<html><body>Item unequipped.</body></html>");
         var (eCode, eJson, eErr) = await RunAsync("equip", "--role", "main", "--item", "2624", "--execute");
         Assert.Equal(0, eCode);
         Assert.Equal(string.Empty, eErr);
@@ -109,7 +110,8 @@ public sealed class CliGearTests : IDisposable
     public async Task Outfit_list_wear_custom_and_save_respect_read_only_preview_and_execute()
     {
         _kol.On("GET inventory.php", OutfitsHtml);
-        _kol.On("POST inv_equip.php", "<html><body>Outfit updated.</body></html>");
+        _kol.On("POST inv_equip.php", "<html><body>You put on an outfit.</body></html>")
+            .On("POST inv_equip.php", "<html><body>Your custom outfit has been saved.</body></html>");
 
         // --list is read-only
         var (lCode, lJson, lErr) = await RunAsync("outfit", "--role", "main", "--list");
@@ -154,7 +156,9 @@ public sealed class CliGearTests : IDisposable
         _kol.On("GET api.php?what=status",
             """{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"pwd":"0123456789abcdef","familiar":"15","equipment":{},"effects":{}}""");
         _kol.On("GET familiar.php", TerrariumHtml);
-        _kol.On("POST familiar.php", "<html><body>Familiar updated.</body></html>");
+        _kol.On("POST familiar.php", "<html><body>You take Lucky with you.</body></html>")
+            .On("POST familiar.php", "<html><body>You equip Sparkles with the amulet coin.</body></html>")
+            .On("POST familiar.php", "<html><body>Item unequipped.</body></html>");
         _kol.On("POST inv_use.php", "<html><body>You use the seal tooth.</body></html>");
 
         // familiar --list
@@ -210,7 +214,7 @@ public sealed class CliGearTests : IDisposable
         _kol.On("GET api.php?what=status",
             """{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"muscle":"120","rawmuscle":"10000","mysticality":"120","rawmysticality":"10000","moxie":"120","rawmoxie":"10000","pwd":"0123456789abcdef","familiar":"0","equipment":{},"effects":{},"skills":[]}""");
         _kol.On("GET api.php?what=inventory", """{"2624":1}""");
-        _kol.On("POST inv_equip.php", "<html><body>Equipped bat hat.</body></html>");
+        _kol.On("POST inv_equip.php", "<html><body>You equip an item: bat hat.</body></html>");
 
         var (pCode, pJson, pErr) = await RunAsync("maximize", "--role", "main", "--goal", "+item");
         Assert.Equal(0, pCode);
@@ -246,5 +250,77 @@ public sealed class CliGearTests : IDisposable
         Assert.NotEqual(0, c2);
         Assert.NotEqual(0, c3);
         Assert.DoesNotContain(_kol.Requests, r => r.Method == "POST");
+    }
+
+    [Fact]
+    public async Task Equip_rejects_incompatible_slot_in_both_preview_and_execute_with_zero_posts()
+    {
+        var (c1, _, e1) = await RunAsync("equip", "--role", "main", "--item", "bat hat", "--slot", "pants");
+        Assert.NotEqual(0, c1);
+        Assert.Contains("cannot be equipped in slot Pants", e1);
+
+        var (c2, _, e2) = await RunAsync("equip", "--role", "main", "--item", "bat hat", "--slot", "pants", "--execute");
+        Assert.NotEqual(0, c2);
+        Assert.Contains("cannot be equipped in slot Pants", e2);
+
+        var (c3, _, e3) = await RunAsync("equip", "--role", "main", "--item", "seal-clubbing club", "--slot", "offhand");
+        Assert.NotEqual(0, c3);
+        Assert.Contains("cannot be equipped in slot OffHand", e3);
+
+        var (c4, _, e4) = await RunAsync("equip", "--role", "main", "--item", "seal-clubbing club", "--slot", "offhand", "--execute");
+        Assert.NotEqual(0, c4);
+        Assert.Contains("cannot be equipped in slot OffHand", e4);
+
+        Assert.Empty(_kol.Requests);
+    }
+
+    [Fact]
+    public async Task Ambiguous_item_name_fire_flower_is_rejected_listing_candidate_ids()
+    {
+        var (c1, _, e1) = await RunAsync("equip", "--role", "main", "--item", "fire flower");
+        Assert.NotEqual(0, c1);
+        Assert.Contains("2426", e1);
+        Assert.Contains("10462", e1);
+
+        var (c2, _, e2) = await RunAsync("use", "--role", "main", "--item", "fire flower");
+        Assert.NotEqual(0, c2);
+        Assert.Contains("2426", e2);
+        Assert.Contains("10462", e2);
+
+        Assert.Empty(_kol.Requests);
+    }
+
+    [Fact]
+    public async Task Maximize_execute_outputs_structured_json_and_exit_3_on_mid_sequence_exception_or_empty_body()
+    {
+        // Step 1: bat hat (#2624, Hat, Item Drop +5, Mox 75); Step 2: chiptune guitar (#4649, Mini-Hipster #136, Item Drop +25).
+        _kol.On("GET api.php?what=status",
+            """{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"muscle":"120","rawmuscle":"10000","mysticality":"120","rawmysticality":"10000","moxie":"120","rawmoxie":"10000","pwd":"0123456789abcdef","familiar":"136","equipment":{},"effects":{},"skills":[]}""");
+        _kol.On("GET api.php?what=inventory", """{"2624":1,"4649":1}""");
+
+        // Case 1: Empty HTTP-200 body on Step 1 must stop immediately with Unclear and exit 3 (never run Step 2).
+        _kol.On("POST inv_equip.php", "");
+        var (uCode, uJson, _) = await RunAsync("maximize", "--role", "main", "--goal", "+item", "--execute");
+        Assert.Equal(3, uCode);
+        Assert.False(uJson.GetProperty("complete").GetBoolean());
+        Assert.Equal(0, uJson.GetProperty("completedSteps").GetInt32());
+        Assert.Equal("Unclear", uJson.GetProperty("results")[0].GetProperty("status").GetString());
+        Assert.Single(uJson.GetProperty("results").EnumerateArray());
+
+        // Case 2: Step 1 (Hat -> bat hat) succeeds; Step 2 (Familiar -> chiptune guitar) throws mid-sequence -> structured JSON + exit 3.
+        _kol.On("POST inv_equip.php", "<html><body>You equip an item: bat hat.</body></html>");
+        _kol.On("POST familiar.php", (_, _) => throw new HttpRequestException("simulated network drop"));
+
+        var (code, json, _) = await RunAsync("maximize", "--role", "main", "--goal", "+item", "--execute");
+        Assert.Equal(3, code);
+        Assert.True(json.GetProperty("executed").GetBoolean());
+        Assert.False(json.GetProperty("complete").GetBoolean());
+        Assert.Equal(1, json.GetProperty("completedSteps").GetInt32());
+        Assert.Equal(2, json.GetProperty("totalSteps").GetInt32());
+        Assert.Contains("simulated network drop", json.GetProperty("stoppedReason").GetString());
+        var results = json.GetProperty("results");
+        Assert.Equal(2, results.GetArrayLength());
+        Assert.Equal("Done", results[0].GetProperty("status").GetString());
+        Assert.Equal("Error", results[1].GetProperty("status").GetString());
     }
 }

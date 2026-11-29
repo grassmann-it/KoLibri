@@ -155,7 +155,8 @@ public sealed class DesktopGearAndMaximizerTests
     public async Task Outfit_wear_custom_and_save_roundtrip_via_session_character_actions()
     {
         var kol = new FakeKol()
-            .On("POST inv_equip.php", "<html><body>Saved custom outfit.</body></html>");
+            .On("POST inv_equip.php", "<html><body>You put on an outfit.</body></html>")
+            .On("POST inv_equip.php", "<html><body>Your custom outfit has been saved.</body></html>");
         await using var client = TestClient.Create(kol);
         await using var session = await client.OpenAsync("main");
 
@@ -166,5 +167,88 @@ public sealed class DesktopGearAndMaximizerTests
         var save = await session.Character.SaveOutfitAsync("Rollover Max");
         Assert.Equal(ActionStatus.Done, save.Status);
         Assert.Contains(kol.Requests, r => r.Method == "POST" && r.Form.Contains("action=customoutfit") && r.Form.Contains("outfitname=Rollover+Max"));
+    }
+
+    [Fact]
+    public async Task Stale_preview_invalidates_on_goal_or_familiar_change_and_mid_sequence_exception_is_caught()
+    {
+        var catalog = BuildCatalog();
+        var status = new Status("Tester", 13, 5000, 40, Now) { FamiliarId = 15 };
+        var equipment = new Equipment(new Dictionary<EquipSlot, ItemRef?>
+        {
+            [EquipSlot.Weapon] = 201,
+            [EquipSlot.OffHand] = 202
+        }, Now);
+        var inventory = new Inventory(
+        [
+            new InventoryItem(2624, "bat hat", 1),
+            new InventoryItem(203, "giant halberd", 1)
+        ], Now);
+
+        var vm = new GearViewModel();
+        vm.PreviewMaximize(catalog, status, equipment, inventory, ModifierGoal.ItemDrop);
+        Assert.True(vm.CanEquipMaximized);
+        Assert.True(vm.MatchesPreviewBaseline(status, equipment));
+
+        // Equipment or familiar drift invalidates baseline check.
+        Assert.False(vm.MatchesPreviewBaseline(status with { FamiliarId = 2 }, equipment));
+        var driftedEquip = new Equipment(new Dictionary<EquipSlot, ItemRef?> { [EquipSlot.Weapon] = 201, [EquipSlot.OffHand] = null }, Now);
+        Assert.False(vm.MatchesPreviewBaseline(status, driftedEquip));
+
+        // Changing SelectedGoal immediately clears preview.
+        vm.SelectedGoal = vm.GoalChoices.First(g => g.Goal == ModifierGoal.MeatDrop);
+        Assert.False(vm.CanEquipMaximized);
+        Assert.Null(vm.LastMaximizerResult);
+        Assert.Empty(vm.MaximizerChanges);
+
+        // Changing active familiar via SetFamiliars immediately clears preview.
+        vm.PreviewMaximize(catalog, status, equipment, inventory, ModifierGoal.ItemDrop);
+        Assert.True(vm.CanEquipMaximized);
+        vm.SetFamiliars([new OwnedFamiliar(2, "Leprechaun", "Lucky", 18, null, null, IsActive: true)]);
+        Assert.False(vm.CanEquipMaximized);
+        Assert.Null(vm.LastMaximizerResult);
+
+        // Exception mid-sequence is caught per step, reports partial completion, and invalidates preview.
+        vm.PreviewMaximize(catalog, status, equipment, inventory, ModifierGoal.ItemDrop);
+        var calls = 0;
+        var exReport = await vm.ExecuteMaximizedLoadoutAsync((_, _) =>
+        {
+            calls++;
+            if (calls == 2) throw new InvalidOperationException("boom mid-equip");
+            return Task.FromResult(new ActionResult(ActionStatus.Done, 1, null, null));
+        });
+        Assert.Equal(ActionStatus.Unclear, exReport.FinalStatus);
+        Assert.Equal(1, exReport.CompletedSteps);
+        Assert.Equal(2, exReport.StepResults.Count);
+        Assert.Contains("boom mid-equip", exReport.Summary);
+        Assert.False(vm.CanEquipMaximized);
+        Assert.Null(vm.LastMaximizerResult);
+    }
+
+    [Fact]
+    public void Manual_id_textbox_rejects_invalid_input_instead_of_silently_using_picker()
+    {
+        // Invalid manual IDs MUST be rejected even when picker has a valid selection.
+        Assert.False(GearViewModel.TryResolveManualOrPickerId("0", pickerId: 15, allowNegative: false, "familiar", out _, out var errZero));
+        Assert.Contains("Invalid familiar ID", errZero);
+
+        Assert.False(GearViewModel.TryResolveManualOrPickerId("abc", pickerId: 15, allowNegative: false, "familiar", out _, out var errAlpha));
+        Assert.Contains("Invalid familiar ID", errAlpha);
+
+        Assert.False(GearViewModel.TryResolveManualOrPickerId("-3", pickerId: 15, allowNegative: false, "familiar", out _, out var errNeg));
+        Assert.Contains("Invalid familiar ID", errNeg);
+
+        Assert.False(GearViewModel.TryResolveManualOrPickerId("0", pickerId: -1, allowNegative: true, "outfit", out _, out var errOutfitZero));
+        Assert.Contains("Invalid outfit ID", errOutfitZero);
+
+        // Valid negative manual outfit ID is accepted.
+        Assert.True(GearViewModel.TryResolveManualOrPickerId("-7", pickerId: 9, allowNegative: true, "outfit", out var outfitId, out var okErr));
+        Assert.Equal(-7, outfitId);
+        Assert.Null(okErr);
+
+        // Empty manual textbox uses picker selection cleanly.
+        Assert.True(GearViewModel.TryResolveManualOrPickerId("   ", pickerId: 2, allowNegative: false, "familiar", out var famId, out var pickerErr));
+        Assert.Equal(2, famId);
+        Assert.Null(pickerErr);
     }
 }

@@ -147,8 +147,13 @@ namespace KoLibri
 
         public Task<ActionResult> EquipAsync(ItemRef item, EquipSlot? slot = null, CancellationToken cancellationToken = default)
         {
-            var target = slot ?? _session.Client.Data.Item(item)?.Slot
+            var info = _session.Client.Data.Item(item);
+            var inferred = info?.Slot
+                ?? (info is not null && GameData.AllowedSlotsFor(info.PrimaryUses).Contains(EquipSlot.Familiar) ? EquipSlot.Familiar : (EquipSlot?)null);
+            var target = slot ?? inferred
                 ?? throw new ArgumentException($"The slot of item {item.Id} is unknown; pass it explicitly.", nameof(slot));
+            if (!_session.Client.Data.TryValidateSlot(item, target, out var slotError))
+                throw new ArgumentException(slotError, nameof(slot));
             return SimpleAsync(GuardedActionKind.Equip, $"equip item {item.Id} ({target})", item, async (actions, status) =>
                 target == EquipSlot.Familiar
                     ? new CoreSpiel.EquipCharacterFamiliar(status.FamiliarId is { } id && int.TryParse(id, out var fam) ? fam
@@ -222,7 +227,13 @@ namespace KoLibri
                 try
                 {
                     var after = await _session.ActAsync(() => actions.ExecuteAsync(request, cancellationToken)).ConfigureAwait(false);
-                    return Result(after.RejectionReason is null ? 1 : 0, 1, after.RejectionReason, before, after, ItemSource.Other);
+                    if (after.RejectionReason is not null)
+                        return Result(0, 1, after.RejectionReason, before, after, ItemSource.Other);
+                    if (after.UnclearReason is not null)
+                        return Unclear(after.UnclearReason, 0, before, after);
+                    if (!after.ExplicitConfirmation && VerifyUnchangedWithoutConfirmation(request, before.Status, after.Status) is { } unchanged)
+                        return Unclear(unchanged, 0, before, after);
+                    return Result(1, 1, null, before, after, ItemSource.Other);
                 }
                 catch (CoreSpiel.CharacterActionOutcomeUnknownException unknown)
                 {
@@ -289,8 +300,43 @@ namespace KoLibri
             return result;
         }
 
-        private ActionResult Unclear(string message, int completed, CoreSpiel.CharacterActionSnapshot before)
-            => new(ActionStatus.Unclear, completed, message, null) { Before = ToStatus(before.Status) };
+        private ActionResult Unclear(string message, int completed, CoreSpiel.CharacterActionSnapshot before, CoreSpiel.CharacterActionSnapshot? after = null)
+        {
+            var result = new ActionResult(ActionStatus.Unclear, completed, message, null)
+            {
+                Before = ToStatus(before.Status),
+                After = after is { Status.IsStale: false } ? ToStatus(after.Status) : null
+            };
+            if (result.After is { } fresh) _session.RaiseStatus(result.Before, fresh);
+            return result;
+        }
+
+        private static string? VerifyUnchangedWithoutConfirmation(
+            CoreSpiel.CharacterAction request,
+            CoreSpiel.KoLStatusSnapshot before,
+            CoreSpiel.KoLStatusSnapshot after)
+        {
+            static int? ReadSlot(CoreSpiel.KoLStatusSnapshot s, string key, bool familiar = false)
+            {
+                if (s.Equipment.TryGetValue(key, out var raw) || (familiar && s.Equipment.TryGetValue("familiar", out raw)))
+                    return int.TryParse(raw, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var id) ? id : null;
+                return (s.EquipmentKnown || s.Equipment.Count > 0) ? 0 : null;
+            }
+
+            return request switch
+            {
+                CoreSpiel.EquipInventoryItem equip => ReadSlot(before, CoreSpiel.CharacterActionClient.SlotName(equip.Slot)) == equip.ItemId
+                    ? $"KoL did not confirm equipping item #{equip.ItemId} in {equip.Slot} (slot did not change)."
+                    : null,
+                CoreSpiel.UnequipInventoryItem unequip => ReadSlot(before, CoreSpiel.CharacterActionClient.SlotName(unequip.Slot)) is null or 0
+                    ? $"KoL did not confirm unequipping {unequip.Slot} (slot was not observed to change)."
+                    : null,
+                CoreSpiel.EquipCharacterFamiliar fam => ReadSlot(before, "familiarequip", familiar: true) == (fam.ItemId ?? 0)
+                    ? $"KoL did not confirm updating familiar #{fam.FamiliarId} equipment (slot did not change)."
+                    : null,
+                _ => null
+            };
+        }
 
         private static bool Succeeded(ActionResult result) => result.Status is ActionStatus.Done or ActionStatus.Partial or ActionStatus.Unclear;
     }

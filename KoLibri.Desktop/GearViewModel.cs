@@ -76,6 +76,8 @@ public sealed class GearViewModel : INotifyPropertyChanged
     private GearOutfitOption? _selectedOutfit;
     private MaximizerGoalOption _selectedGoal;
     private ModifierMaximizerResult? _lastMaximizerResult;
+    private bool _hasPreviewFamiliarBaseline;
+    private int? _previewFamiliarId;
     private string _maximizerSummary = string.Empty;
 
     public GearViewModel()
@@ -158,9 +160,12 @@ public sealed class GearViewModel : INotifyPropertyChanged
         set
         {
             if (value is null) return;
-            SetProperty(ref _selectedGoal, value);
+            if (SetProperty(ref _selectedGoal, value))
+                InvalidateMaximizerPreview();
         }
     }
+
+    public int? PreviewFamiliarId => _previewFamiliarId;
 
     public ModifierMaximizerResult? LastMaximizerResult
     {
@@ -180,6 +185,71 @@ public sealed class GearViewModel : INotifyPropertyChanged
         private set => SetProperty(ref _maximizerSummary, value);
     }
 
+    public void InvalidateMaximizerPreview(string? reason = null)
+    {
+        _hasPreviewFamiliarBaseline = false;
+        _previewFamiliarId = null;
+        LastMaximizerResult = null;
+        MaximizerChanges.Clear();
+        MaximizerSummary = reason ?? string.Empty;
+    }
+
+    public bool MatchesPreviewBaseline(Status status, Equipment equipment)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        ArgumentNullException.ThrowIfNull(equipment);
+        if (_lastMaximizerResult is not { } plan) return false;
+        if (_hasPreviewFamiliarBaseline && NormalizeFamiliarId(status.FamiliarId) != NormalizeFamiliarId(_previewFamiliarId))
+            return false;
+        foreach (var (slot, expected) in plan.CurrentSlots)
+        {
+            var current = equipment.Slots.TryGetValue(slot, out var worn) ? worn : null;
+            if (current != expected)
+                return false;
+        }
+        return true;
+    }
+
+    public static bool TryResolveManualOrPickerId(
+        string? manualText,
+        int? pickerId,
+        bool allowNegative,
+        string targetKind,
+        out int resolvedId,
+        out string? error)
+    {
+        var trimmed = manualText?.Trim() ?? string.Empty;
+        if (trimmed.Length > 0)
+        {
+            if (!int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+                || parsed == 0
+                || (!allowNegative && parsed < 0))
+            {
+                resolvedId = 0;
+                error = allowNegative
+                    ? $"Invalid {targetKind} ID '{trimmed}'. Enter a non-zero numeric ID or clear the field to use the picker."
+                    : $"Invalid {targetKind} ID '{trimmed}'. Enter a positive numeric ID or clear the field to use the picker.";
+                return false;
+            }
+            resolvedId = parsed;
+            error = null;
+            return true;
+        }
+
+        if (pickerId is { } pid && (allowNegative ? pid != 0 : pid > 0))
+        {
+            resolvedId = pid;
+            error = null;
+            return true;
+        }
+
+        resolvedId = 0;
+        error = $"Select a {targetKind} or enter a {targetKind} ID.";
+        return false;
+    }
+
+    private static int NormalizeFamiliarId(int? familiarId) => familiarId is > 0 ? familiarId.Value : 0;
+
     public void SetFamiliars(IReadOnlyList<OwnedFamiliar> familiars)
     {
         ArgumentNullException.ThrowIfNull(familiars);
@@ -187,6 +257,12 @@ public sealed class GearViewModel : INotifyPropertyChanged
             .Select(f => new GearFamiliarOption(
                 f.FamiliarId, f.Species, f.CustomName, f.Weight, f.EquippedItemId, f.EquippedItemName, f.IsActive))
             .ToArray();
+        if (_lastMaximizerResult is not null && _hasPreviewFamiliarBaseline)
+        {
+            var activeId = familiars.FirstOrDefault(f => f.IsActive)?.FamiliarId;
+            if (NormalizeFamiliarId(activeId) != NormalizeFamiliarId(_previewFamiliarId))
+                InvalidateMaximizerPreview("Active familiar changed — run Maximize preview again.");
+        }
         RefreshFilteredFamiliars();
     }
 
@@ -227,13 +303,15 @@ public sealed class GearViewModel : INotifyPropertyChanged
     {
         var chosenGoal = goal ?? SelectedGoal.Goal;
         var result = ModifierMaximizer.Maximize(catalog, status, equipment, inventory, chosenGoal);
-        ApplyMaximizerPreview(result);
+        ApplyMaximizerPreview(result, status.FamiliarId);
         return result;
     }
 
-    public void ApplyMaximizerPreview(ModifierMaximizerResult result)
+    public void ApplyMaximizerPreview(ModifierMaximizerResult result, int? activeFamiliarId = null)
     {
         ArgumentNullException.ThrowIfNull(result);
+        _hasPreviewFamiliarBaseline = true;
+        _previewFamiliarId = activeFamiliarId;
         LastMaximizerResult = result;
         MaximizerChanges.Clear();
         foreach (var change in result.Changes)
@@ -277,13 +355,30 @@ public sealed class GearViewModel : INotifyPropertyChanged
         foreach (var step in plan.OrderedSteps)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var outcome = await executeStep(step, cancellationToken).ConfigureAwait(false);
+            var verb = step.Kind == MaximizerStepKind.Unequip
+                ? $"unequip {SlotLabel(step.Slot)}"
+                : $"equip {step.ItemName ?? step.Item?.Id.ToString(CultureInfo.InvariantCulture)}";
+
+            ActionResult outcome;
+            try
+            {
+                outcome = await executeStep(step, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                var failedResult = new ActionResult(ActionStatus.Unclear, 0, $"{ex.GetType().Name}: {ex.Message}", null);
+                results.Add((step, failedResult));
+                var summary = $"Stopped after {completed}/{plan.OrderedSteps.Count} step(s) on {verb} ({ex.GetType().Name}): {ex.Message}";
+                InvalidateMaximizerPreview(summary);
+                return new MaximizerExecutionReport(completed, plan.OrderedSteps.Count, ActionStatus.Unclear, summary, results);
+            }
+
             results.Add((step, outcome));
             if (outcome.Status != ActionStatus.Done)
             {
-                var verb = step.Kind == MaximizerStepKind.Unequip ? $"unequip {SlotLabel(step.Slot)}" : $"equip {step.ItemName ?? step.Item?.Id.ToString(CultureInfo.InvariantCulture)}";
                 var detail = outcome.Rejection ?? outcome.Status.ToString();
                 var summary = $"Stopped after {completed}/{plan.OrderedSteps.Count} step(s) on {verb} ({outcome.Status}): {detail}";
+                InvalidateMaximizerPreview(summary);
                 return new MaximizerExecutionReport(completed, plan.OrderedSteps.Count, outcome.Status, summary, results);
             }
             completed++;
@@ -309,8 +404,7 @@ public sealed class GearViewModel : INotifyPropertyChanged
         SelectedFamiliar = null;
         SelectedFamiliarItem = null;
         SelectedOutfit = null;
-        LastMaximizerResult = null;
-        MaximizerSummary = string.Empty;
+        InvalidateMaximizerPreview();
     }
 
     private void RefreshFilteredFamiliars()

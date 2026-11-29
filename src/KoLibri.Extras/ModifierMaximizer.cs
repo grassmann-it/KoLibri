@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 
 namespace KoLibri.Extras;
@@ -54,11 +55,14 @@ public sealed record ModifierMaximizerResult(
 
 /// <summary>
 /// Pure, deterministic KoL loadout optimizer over <see cref="KoLmafiaCatalog"/>, current <see cref="Status"/>,
-/// current <see cref="Equipment"/> and <see cref="Inventory"/>. Enforces Torso Awaregness, 2-handed weapons,
-/// Single Equip limits, owned quantities, base-stat requirements and safe unequip-before-equip ordering.
+/// current <see cref="Equipment"/> and <see cref="Inventory"/>. Enforces Torso Awareness, 2-handed weapons,
+/// global Single Equip and owned quantity limits across all slots, fail-closed base-stat requirements,
+/// familiar equipment compatibility, and verified unequip-before-equip ordering.
 /// </summary>
 public static partial class ModifierMaximizer
 {
+    private static readonly ConditionalWeakTable<KoLmafiaCatalog, CatalogIndex> IndexCache = new();
+
     private static readonly EquipSlot[] AllSlots =
     [
         EquipSlot.Hat, EquipSlot.Back, EquipSlot.Shirt, EquipSlot.Weapon, EquipSlot.OffHand,
@@ -74,6 +78,18 @@ public static partial class ModifierMaximizer
     [
         "Hot Resistance", "Cold Resistance", "Spooky Resistance", "Stench Resistance", "Sleaze Resistance"
     ];
+
+    // Familiars that cannot equip any familiar equipment (KoLmafia FamiliarData.canEquipAny + Black Cat / O.A.F.).
+    private static readonly HashSet<int> NoEquipmentFamiliarIds = [54, 67, 93, 280, 281, 282];
+    private static readonly HashSet<string> NoEquipmentFamiliarSpecies = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Comma Chameleon",
+        "O.A.F.",
+        "Black Cat",
+        "Ghost of Crimbo Carols",
+        "Ghost of Crimbo Cheer",
+        "Ghost of Crimbo Commerce"
+    };
 
     public static IReadOnlyList<ModifierGoal> AllGoals { get; } =
     [
@@ -223,7 +239,7 @@ public static partial class ModifierMaximizer
         ArgumentNullException.ThrowIfNull(equipment);
         ArgumentNullException.ThrowIfNull(inventory);
 
-        var index = CatalogIndex.Build(catalog);
+        var index = IndexCache.GetValue(catalog, static c => CatalogIndex.Build(c));
         var currentSlots = new Dictionary<EquipSlot, ItemRef?>(AllSlots.Length);
         foreach (var slot in AllSlots)
             currentSlots[slot] = equipment.Slots.TryGetValue(slot, out var worn) ? worn : null;
@@ -252,7 +268,7 @@ public static partial class ModifierMaximizer
                 ?? inventory.Items.FirstOrDefault(i => i.Item.Id == itemId)?.Name
                 ?? $"Item #{itemId.ToString(CultureInfo.InvariantCulture)}";
             var equipRow = index.FindEquipment(itemId, itemName);
-            var modSummary = index.EvaluateModifiers(itemName, goal);
+            var modSummary = index.EvaluateModifiers(itemId, itemName, goal);
             var isTwoHanded = IsMultiHandedWeapon(equipRow?.WeaponType);
             var meetsStats = MeetsStatRequirements(equipRow, status);
             var maxUsable = modSummary.SingleEquip ? Math.Min(1, totalOwned) : totalOwned;
@@ -263,47 +279,64 @@ public static partial class ModifierMaximizer
                 Score: modSummary.Score,
                 SingleEquip: modSummary.SingleEquip,
                 GenericFamiliarEquip: modSummary.GenericFamiliarEquip,
+                EquipsOn: modSummary.EquipsOn,
                 IsTwoHanded: isTwoHanded,
                 MeetsStats: meetsStats,
                 TotalOwned: totalOwned,
                 MaxUsable: maxUsable);
         }
 
-        var proposedSlots = new Dictionary<EquipSlot, ItemRef?>(currentSlots);
-
-        // Simple independent slots: Hat, Back, Pants.
-        proposedSlots[EquipSlot.Hat] = PickBestSingleSlot(EquipSlot.Hat, "hat", currentSlots[EquipSlot.Hat], pool);
-        proposedSlots[EquipSlot.Back] = PickBestSingleSlot(EquipSlot.Back, "container", currentSlots[EquipSlot.Back], pool);
-        proposedSlots[EquipSlot.Pants] = PickBestSingleSlot(EquipSlot.Pants, "pants", currentSlots[EquipSlot.Pants], pool);
-
-        // Shirt slot: only optimize if already wearing a shirt OR character knows Torso Awaregness / Best Dressed.
+        // Shirt slot: only optimize if already wearing a shirt OR character knows Torso Awareness / Torso Awaregness / Best Dressed.
         var skills = knownSkills ?? status.Skills;
         var canWearShirt = currentSlots[EquipSlot.Shirt] is not null
             || (skills is not null && skills.Any(s =>
-                string.Equals(s?.Trim(), "Torso Awaregness", StringComparison.OrdinalIgnoreCase)
+                string.Equals(s?.Trim(), "Torso Awareness", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(s?.Trim(), "Torso Awaregness", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(s?.Trim(), "Best Dressed", StringComparison.OrdinalIgnoreCase)));
-        if (canWearShirt)
-            proposedSlots[EquipSlot.Shirt] = PickBestSingleSlot(EquipSlot.Shirt, "shirt", currentSlots[EquipSlot.Shirt], pool);
 
-        // Weapon + OffHand joint optimization (2H weapon forbids OffHand).
-        var (bestWeapon, bestOffHand) = PickBestWeaponAndOffHand(
+        // Familiar slot: resolve active familiar species and verify it can wear familiar equipment.
+        var activeFamiliarId = status.FamiliarId is > 0 ? status.FamiliarId : null;
+        string? activeFamiliarSpecies = null;
+        if (activeFamiliarId is { } famId)
+        {
+            if (catalog.FamiliarSpecies.TryGetValue(famId.ToString(CultureInfo.InvariantCulture), out var speciesRaw)
+                && !string.IsNullOrWhiteSpace(speciesRaw))
+            {
+                activeFamiliarSpecies = CatalogIndex.Decode(speciesRaw);
+            }
+        }
+        var canEquipFamiliar = activeFamiliarId is { } fid
+            && !NoEquipmentFamiliarIds.Contains(fid)
+            && (activeFamiliarSpecies is null || !NoEquipmentFamiliarSpecies.Contains(activeFamiliarSpecies));
+
+        // Build per-slot eligible candidate lists.
+        var hatCandidates = CollectSingleSlotCandidates("hat", currentSlots[EquipSlot.Hat], pool);
+        var backCandidates = CollectSingleSlotCandidates("container", currentSlots[EquipSlot.Back], pool);
+        var shirtCandidates = canWearShirt
+            ? CollectSingleSlotCandidates("shirt", currentSlots[EquipSlot.Shirt], pool)
+            : new List<ItemRef?> { currentSlots[EquipSlot.Shirt] };
+        var pantsCandidates = CollectSingleSlotCandidates("pants", currentSlots[EquipSlot.Pants], pool);
+        var familiarCandidates = canEquipFamiliar
+            ? CollectFamiliarCandidates(currentSlots[EquipSlot.Familiar], activeFamiliarSpecies, pool)
+            : new List<ItemRef?> { currentSlots[EquipSlot.Familiar] };
+        var (weapon1HCandidates, weapon2HCandidates, offHandCandidates) = CollectWeaponAndOffHandCandidates(
             currentSlots[EquipSlot.Weapon], currentSlots[EquipSlot.OffHand], pool);
-        proposedSlots[EquipSlot.Weapon] = bestWeapon;
-        proposedSlots[EquipSlot.OffHand] = bestOffHand;
+        var accessoryCandidateIds = CollectAccessoryCandidateIds(
+            currentSlots[EquipSlot.Accessory1], currentSlots[EquipSlot.Accessory2], currentSlots[EquipSlot.Accessory3], pool);
 
-        // Accessories (3 slots, respecting owned counts and Single Equip, minimizing swaps).
-        var (acc1, acc2, acc3) = PickBestAccessories(
-            currentSlots[EquipSlot.Accessory1],
-            currentSlots[EquipSlot.Accessory2],
-            currentSlots[EquipSlot.Accessory3],
-            pool);
-        proposedSlots[EquipSlot.Accessory1] = acc1;
-        proposedSlots[EquipSlot.Accessory2] = acc2;
-        proposedSlots[EquipSlot.Accessory3] = acc3;
-
-        // Familiar slot: only when an active familiar is equipped (FamiliarId > 0).
-        if (status.FamiliarId is > 0)
-            proposedSlots[EquipSlot.Familiar] = PickBestFamiliarSlot(currentSlots[EquipSlot.Familiar], pool);
+        // Solve globally across all 10 slots so no item ever exceeds MaxUsable (and Single Equip <= 1 globally).
+        var proposedSlots = SolveGlobally(
+            currentSlots,
+            pool,
+            hatCandidates,
+            backCandidates,
+            shirtCandidates,
+            pantsCandidates,
+            familiarCandidates,
+            weapon1HCandidates,
+            weapon2HCandidates,
+            offHandCandidates,
+            accessoryCandidateIds);
 
         // Compute scores and changes.
         decimal ScoreOf(ItemRef? item)
@@ -348,136 +381,548 @@ public static partial class ModifierMaximizer
             OrderedSteps: orderedSteps);
     }
 
-    private static ItemRef? PickBestSingleSlot(
-        EquipSlot slot,
+    private static List<ItemRef?> CollectSingleSlotCandidates(
         string primaryUseKind,
         ItemRef? current,
         Dictionary<int, CandidateItem> pool)
     {
-        var currentId = current?.Id;
-        var currentScore = currentId is { } cid && pool.TryGetValue(cid, out var curCand) ? curCand.Score : 0m;
+        var list = new List<ItemRef?>();
+        var seen = new HashSet<int>();
 
-        // Start with either keeping current (if score >= 0) or unequipping (null, score 0) if current is negative.
-        ItemRef? bestItem = currentScore < 0m ? null : current;
-        var bestScore = bestItem is null ? 0m : currentScore;
-        string? bestName = bestItem is { } b && pool.TryGetValue(b.Id, out var bc) ? bc.Name : null;
+        // null (empty slot) is always a valid option (needed for negative current gear or freeing contested items).
+        list.Add(null);
+
+        if (current is { Id: > 0 } cur && pool.TryGetValue(cur.Id, out var curCand) && curCand.Score >= 0m && seen.Add(cur.Id))
+            list.Add(cur);
 
         foreach (var cand in pool.Values)
         {
             if (cand.MaxUsable <= 0 || !cand.MeetsStats) continue;
             if (!HasPrimaryUse(cand.MafiaItem, primaryUseKind)) continue;
-
-            if (IsBetterSingleChoice(cand.Score, cand.ItemId == currentId, cand.Name, cand.ItemId,
-                    bestScore, bestItem?.Id == currentId, bestName, bestItem?.Id))
+            if (cand.Score > 0m || (cand.Score == 0m && cand.ItemId == current?.Id))
             {
-                bestItem = cand.ItemId;
-                bestScore = cand.Score;
-                bestName = cand.Name;
+                if (seen.Add(cand.ItemId))
+                    list.Add(cand.ItemId);
             }
         }
 
-        return bestItem;
+        return list;
     }
 
-    private static ItemRef? PickBestFamiliarSlot(ItemRef? current, Dictionary<int, CandidateItem> pool)
+    private static List<ItemRef?> CollectFamiliarCandidates(
+        ItemRef? current,
+        string? activeFamiliarSpecies,
+        Dictionary<int, CandidateItem> pool)
     {
-        var currentId = current?.Id;
-        var currentScore = currentId is { } cid && pool.TryGetValue(cid, out var curCand) ? curCand.Score : 0m;
+        var list = new List<ItemRef?> { null };
+        var seen = new HashSet<int>();
 
-        ItemRef? bestItem = currentScore < 0m ? null : current;
-        var bestScore = bestItem is null ? 0m : currentScore;
-        string? bestName = bestItem is { } b && pool.TryGetValue(b.Id, out var bc) ? bc.Name : null;
+        if (current is { Id: > 0 } cur && pool.TryGetValue(cur.Id, out var curCand) && curCand.Score >= 0m && seen.Add(cur.Id))
+            list.Add(cur);
 
         foreach (var cand in pool.Values)
         {
             if (cand.MaxUsable <= 0 || !cand.MeetsStats) continue;
             if (!HasPrimaryUse(cand.MafiaItem, "familiar")) continue;
-            // Only propose generic familiar items or an item already equipped on this active familiar.
-            if (!cand.GenericFamiliarEquip && cand.ItemId != currentId) continue;
-
-            if (IsBetterSingleChoice(cand.Score, cand.ItemId == currentId, cand.Name, cand.ItemId,
-                    bestScore, bestItem?.Id == currentId, bestName, bestItem?.Id))
+            var matchesSpecies = activeFamiliarSpecies is not null
+                && cand.EquipsOn.Any(s => string.Equals(s, activeFamiliarSpecies, StringComparison.OrdinalIgnoreCase));
+            if (!cand.GenericFamiliarEquip && !matchesSpecies && cand.ItemId != current?.Id)
+                continue;
+            if (cand.Score > 0m || (cand.Score == 0m && cand.ItemId == current?.Id))
             {
-                bestItem = cand.ItemId;
-                bestScore = cand.Score;
-                bestName = cand.Name;
+                if (seen.Add(cand.ItemId))
+                    list.Add(cand.ItemId);
             }
         }
 
-        return bestItem;
+        return list;
     }
 
-    private static (ItemRef? Weapon, ItemRef? OffHand) PickBestWeaponAndOffHand(
+    private static (List<ItemRef?> Weapon1H, List<ItemRef?> Weapon2H, List<ItemRef?> OffHand) CollectWeaponAndOffHandCandidates(
         ItemRef? currentWeapon,
         ItemRef? currentOffHand,
         Dictionary<int, CandidateItem> pool)
     {
-        var curWeaponId = currentWeapon?.Id;
-        var curOffHandId = currentOffHand?.Id;
-        var curWeaponIs2H = curWeaponId is { } cwid && pool.TryGetValue(cwid, out var curWepCand) && curWepCand.IsTwoHanded;
+        var w1h = new List<ItemRef?> { null };
+        var w2h = new List<ItemRef?>();
+        var seen1H = new HashSet<int>();
+        var seen2H = new HashSet<int>();
 
-        // 1. Best 1-handed weapon (or null). If current weapon is 1H and non-negative, include it as baseline.
-        ItemRef? best1H = null;
-        var best1HScore = 0m;
-        string? best1HName = null;
-        if (curWeaponId is { } cw1 && !curWeaponIs2H && pool.TryGetValue(cw1, out var cw1Cand) && cw1Cand.Score >= 0m)
+        if (currentWeapon is { Id: > 0 } cw && pool.TryGetValue(cw.Id, out var cwCand))
         {
-            best1H = cw1;
-            best1HScore = cw1Cand.Score;
-            best1HName = cw1Cand.Name;
-        }
-        foreach (var cand in pool.Values)
-        {
-            if (cand.MaxUsable <= 0 || !cand.MeetsStats || cand.IsTwoHanded) continue;
-            if (!HasPrimaryUse(cand.MafiaItem, "weapon")) continue;
-            if (IsBetterSingleChoice(cand.Score, cand.ItemId == curWeaponId, cand.Name, cand.ItemId,
-                    best1HScore, best1H?.Id == curWeaponId, best1HName, best1H?.Id))
+            if (cwCand.IsTwoHanded)
             {
-                best1H = cand.ItemId;
-                best1HScore = cand.Score;
-                best1HName = cand.Name;
+                if (cwCand.Score >= 0m && seen2H.Add(cw.Id))
+                    w2h.Add(cw);
+            }
+            else if (cwCand.Score >= 0m && seen1H.Add(cw.Id))
+            {
+                w1h.Add(cw);
             }
         }
 
-        // 2. Best OffHand (or null).
-        var bestOff = PickBestSingleSlot(EquipSlot.OffHand, "offhand", currentOffHand, pool);
-        var bestOffScore = bestOff is { Id: > 0 } bo && pool.TryGetValue(bo.Id, out var boCand) ? boCand.Score : 0m;
-        var oneHandTotal = best1HScore + bestOffScore;
-
-        // 3. Best 2-handed weapon (OffHand forced to null).
-        ItemRef? best2H = null;
-        var best2HScore = decimal.MinValue;
-        string? best2HName = null;
-        if (curWeaponId is { } cw2 && curWeaponIs2H && pool.TryGetValue(cw2, out var cw2Cand))
-        {
-            best2H = cw2;
-            best2HScore = cw2Cand.Score;
-            best2HName = cw2Cand.Name;
-        }
         foreach (var cand in pool.Values)
         {
-            if (cand.MaxUsable <= 0 || !cand.MeetsStats || !cand.IsTwoHanded) continue;
+            if (cand.MaxUsable <= 0 || !cand.MeetsStats) continue;
             if (!HasPrimaryUse(cand.MafiaItem, "weapon")) continue;
-            if (best2H is null
-                || IsBetterSingleChoice(cand.Score, cand.ItemId == curWeaponId, cand.Name, cand.ItemId,
-                    best2HScore, best2H?.Id == curWeaponId, best2HName, best2H?.Id))
+            if (cand.Score < 0m) continue;
+            if (cand.Score == 0m && cand.ItemId != currentWeapon?.Id) continue;
+
+            if (cand.IsTwoHanded)
             {
-                best2H = cand.ItemId;
-                best2HScore = cand.Score;
-                best2HName = cand.Name;
+                if (seen2H.Add(cand.ItemId)) w2h.Add(cand.ItemId);
+            }
+            else
+            {
+                if (seen1H.Add(cand.ItemId)) w1h.Add(cand.ItemId);
             }
         }
 
+        var offHand = CollectSingleSlotCandidates("offhand", currentOffHand, pool);
+        return (w1h, w2h, offHand);
+    }
+
+    private static HashSet<int> CollectAccessoryCandidateIds(
+        ItemRef? cur1, ItemRef? cur2, ItemRef? cur3, Dictionary<int, CandidateItem> pool)
+    {
+        var current = new[] { cur1, cur2, cur3 };
+        var wornSet = new HashSet<int>();
+        foreach (var w in current)
+            if (w is { Id: > 0 } item) wornSet.Add(item.Id);
+
+        var ids = new HashSet<int>();
+        foreach (var cand in pool.Values)
+        {
+            if (cand.MaxUsable <= 0 || !cand.MeetsStats) continue;
+            if (!HasPrimaryUse(cand.MafiaItem, "accessory")) continue;
+            if (cand.Score > 0m || (cand.Score == 0m && wornSet.Contains(cand.ItemId)))
+                ids.Add(cand.ItemId);
+        }
+
+        foreach (var w in current)
+        {
+            if (w is { Id: > 0 } item && pool.TryGetValue(item.Id, out var c) && c.MafiaItem is null && c.Score == 0m)
+                ids.Add(item.Id);
+        }
+
+        return ids;
+    }
+
+    private static Dictionary<EquipSlot, ItemRef?> SolveGlobally(
+        Dictionary<EquipSlot, ItemRef?> currentSlots,
+        Dictionary<int, CandidateItem> pool,
+        List<ItemRef?> hatCandidates,
+        List<ItemRef?> backCandidates,
+        List<ItemRef?> shirtCandidates,
+        List<ItemRef?> pantsCandidates,
+        List<ItemRef?> familiarCandidates,
+        List<ItemRef?> weapon1HCandidates,
+        List<ItemRef?> weapon2HCandidates,
+        List<ItemRef?> offHandCandidates,
+        HashSet<int> accessoryCandidateIds)
+    {
+        // 1. Fast path: compute per-group unconstrained optimum first.
+        var unconstrained = new Dictionary<EquipSlot, ItemRef?>(AllSlots.Length)
+        {
+            [EquipSlot.Hat] = PickBestFromList(hatCandidates, currentSlots[EquipSlot.Hat], pool),
+            [EquipSlot.Back] = PickBestFromList(backCandidates, currentSlots[EquipSlot.Back], pool),
+            [EquipSlot.Shirt] = PickBestFromList(shirtCandidates, currentSlots[EquipSlot.Shirt], pool),
+            [EquipSlot.Pants] = PickBestFromList(pantsCandidates, currentSlots[EquipSlot.Pants], pool),
+            [EquipSlot.Familiar] = PickBestFromList(familiarCandidates, currentSlots[EquipSlot.Familiar], pool)
+        };
+        var (wep, off) = PickBestWeaponOffHandPair(
+            weapon1HCandidates, weapon2HCandidates, offHandCandidates,
+            currentSlots[EquipSlot.Weapon], currentSlots[EquipSlot.OffHand], pool);
+        unconstrained[EquipSlot.Weapon] = wep;
+        unconstrained[EquipSlot.OffHand] = off;
+        var (a1, a2, a3) = PickBestAccessories(
+            currentSlots[EquipSlot.Accessory1], currentSlots[EquipSlot.Accessory2], currentSlots[EquipSlot.Accessory3],
+            pool, accessoryCandidateIds, reservedCounts: null);
+        unconstrained[EquipSlot.Accessory1] = a1;
+        unconstrained[EquipSlot.Accessory2] = a2;
+        unconstrained[EquipSlot.Accessory3] = a3;
+
+        if (!HasGlobalCountViolation(unconstrained, pool))
+            return unconstrained;
+
+        // 2. Identify contested item IDs (items appearing in >= 2 slot groups whose MaxUsable can be exceeded).
+        var groupAppearances = new Dictionary<int, int>();
+        void CountGroup(IEnumerable<int> ids)
+        {
+            foreach (var id in ids.Distinct())
+                groupAppearances[id] = groupAppearances.GetValueOrDefault(id) + 1;
+        }
+        CountGroup(hatCandidates.Where(x => x.HasValue).Select(x => x!.Value.Id));
+        CountGroup(backCandidates.Where(x => x.HasValue).Select(x => x!.Value.Id));
+        CountGroup(shirtCandidates.Where(x => x.HasValue).Select(x => x!.Value.Id));
+        CountGroup(pantsCandidates.Where(x => x.HasValue).Select(x => x!.Value.Id));
+        CountGroup(familiarCandidates.Where(x => x.HasValue).Select(x => x!.Value.Id));
+        CountGroup(weapon1HCandidates.Concat(weapon2HCandidates).Where(x => x.HasValue).Select(x => x!.Value.Id));
+        CountGroup(offHandCandidates.Where(x => x.HasValue).Select(x => x!.Value.Id));
+        CountGroup(accessoryCandidateIds);
+
+        var contested = new HashSet<int>(
+            groupAppearances.Where(kv => kv.Value > 1).Select(kv => kv.Key));
+
+        // 3. Build compact option sets for every slot group.
+        // Non-contested groups have exactly 1 option (their unconstrained optimum).
+        // Contested groups keep all contested options + their single best non-contested fallback.
+        var singleGroupSlots = new (EquipSlot Slot, List<ItemRef?> Options)[]
+        {
+            (EquipSlot.Hat, PruneSingleSlotOptions(hatCandidates, currentSlots[EquipSlot.Hat], contested, pool)),
+            (EquipSlot.Back, PruneSingleSlotOptions(backCandidates, currentSlots[EquipSlot.Back], contested, pool)),
+            (EquipSlot.Shirt, PruneSingleSlotOptions(shirtCandidates, currentSlots[EquipSlot.Shirt], contested, pool)),
+            (EquipSlot.Pants, PruneSingleSlotOptions(pantsCandidates, currentSlots[EquipSlot.Pants], contested, pool)),
+            (EquipSlot.Familiar, PruneSingleSlotOptions(familiarCandidates, currentSlots[EquipSlot.Familiar], contested, pool))
+        };
+
+        var weaponOffHandPairs = BuildPrunedWeaponOffHandPairs(
+            weapon1HCandidates, weapon2HCandidates, offHandCandidates,
+            currentSlots[EquipSlot.Weapon], currentSlots[EquipSlot.OffHand], contested, pool);
+
+        // Precompute upper bounds for branch-and-bound pruning.
+        var groupMaxScores = new decimal[singleGroupSlots.Length + 2];
+        for (var i = 0; i < singleGroupSlots.Length; i++)
+            groupMaxScores[i] = singleGroupSlots[i].Options.Max(o => ScoreOf(o, pool));
+        groupMaxScores[singleGroupSlots.Length] = weaponOffHandPairs.Max(p => ScoreOf(p.Weapon, pool) + ScoreOf(p.OffHand, pool));
+        groupMaxScores[singleGroupSlots.Length + 1] = ScoreOf(a1, pool) + ScoreOf(a2, pool) + ScoreOf(a3, pool);
+
+        var suffixUpperBound = new decimal[groupMaxScores.Length + 1];
+        for (var i = groupMaxScores.Length - 1; i >= 0; i--)
+            suffixUpperBound[i] = suffixUpperBound[i + 1] + groupMaxScores[i];
+
+        var working = new Dictionary<EquipSlot, ItemRef?>(AllSlots.Length);
+        var usedCounts = new Dictionary<int, int>();
+        Dictionary<EquipSlot, ItemRef?>? bestAssignment = null;
+        var bestScore = decimal.MinValue;
+        var bestChanges = int.MaxValue;
+        var statesVisited = 0;
+        const int MaxStates = 50_000;
+
+        bool TryUse(ItemRef? item)
+        {
+            if (item is not { Id: > 0 } r) return true;
+            var limit = pool.TryGetValue(r.Id, out var c) ? c.MaxUsable : 1;
+            var used = usedCounts.GetValueOrDefault(r.Id);
+            if (used >= limit) return false;
+            usedCounts[r.Id] = used + 1;
+            return true;
+        }
+
+        void Release(ItemRef? item)
+        {
+            if (item is not { Id: > 0 } r) return;
+            var used = usedCounts.GetValueOrDefault(r.Id);
+            if (used <= 1) usedCounts.Remove(r.Id);
+            else usedCounts[r.Id] = used - 1;
+        }
+
+        void Search(int depth, decimal scoreSoFar, int changesSoFar)
+        {
+            if (statesVisited >= MaxStates) return;
+            if (scoreSoFar + suffixUpperBound[depth] < bestScore) return;
+            statesVisited++;
+
+            if (depth < singleGroupSlots.Length)
+            {
+                var (slot, options) = singleGroupSlots[depth];
+                var cur = currentSlots[slot];
+                foreach (var opt in options)
+                {
+                    if (!TryUse(opt)) continue;
+                    working[slot] = opt;
+                    Search(depth + 1, scoreSoFar + ScoreOf(opt, pool), changesSoFar + (opt != cur ? 1 : 0));
+                    Release(opt);
+                }
+                return;
+            }
+
+            if (depth == singleGroupSlots.Length)
+            {
+                var curW = currentSlots[EquipSlot.Weapon];
+                var curO = currentSlots[EquipSlot.OffHand];
+                foreach (var (w, o) in weaponOffHandPairs)
+                {
+                    if (!TryUse(w)) continue;
+                    if (!TryUse(o))
+                    {
+                        Release(w);
+                        continue;
+                    }
+                    working[EquipSlot.Weapon] = w;
+                    working[EquipSlot.OffHand] = o;
+                    var pairScore = ScoreOf(w, pool) + ScoreOf(o, pool);
+                    var pairChanges = (w != curW ? 1 : 0) + (o != curO ? 1 : 0);
+                    Search(depth + 1, scoreSoFar + pairScore, changesSoFar + pairChanges);
+                    Release(o);
+                    Release(w);
+                }
+                return;
+            }
+
+            // Leaf: pick best accessories given already-used item counts.
+            var (ca1, ca2, ca3) = PickBestAccessories(
+                currentSlots[EquipSlot.Accessory1], currentSlots[EquipSlot.Accessory2], currentSlots[EquipSlot.Accessory3],
+                pool, accessoryCandidateIds, usedCounts);
+            working[EquipSlot.Accessory1] = ca1;
+            working[EquipSlot.Accessory2] = ca2;
+            working[EquipSlot.Accessory3] = ca3;
+
+            var totalScore = scoreSoFar + ScoreOf(ca1, pool) + ScoreOf(ca2, pool) + ScoreOf(ca3, pool);
+            var totalChanges = changesSoFar
+                + (ca1 != currentSlots[EquipSlot.Accessory1] ? 1 : 0)
+                + (ca2 != currentSlots[EquipSlot.Accessory2] ? 1 : 0)
+                + (ca3 != currentSlots[EquipSlot.Accessory3] ? 1 : 0);
+
+            if (bestAssignment is null || IsBetterAssignment(totalScore, totalChanges, working, bestScore, bestChanges, bestAssignment, pool))
+            {
+                bestScore = totalScore;
+                bestChanges = totalChanges;
+                bestAssignment = new Dictionary<EquipSlot, ItemRef?>(working);
+            }
+        }
+
+        Search(0, 0m, 0);
+
+        if (bestAssignment is not null && !HasGlobalCountViolation(bestAssignment, pool))
+            return bestAssignment;
+
+        // Deterministic greedy fallback if state budget was exhausted before finding a valid assignment.
+        return SolveGreedyFallback(currentSlots, pool, singleGroupSlots, weaponOffHandPairs, accessoryCandidateIds);
+    }
+
+    private static Dictionary<EquipSlot, ItemRef?> SolveGreedyFallback(
+        Dictionary<EquipSlot, ItemRef?> currentSlots,
+        Dictionary<int, CandidateItem> pool,
+        (EquipSlot Slot, List<ItemRef?> Options)[] singleGroupSlots,
+        List<(ItemRef? Weapon, ItemRef? OffHand)> weaponOffHandPairs,
+        HashSet<int> accessoryCandidateIds)
+    {
+        var result = new Dictionary<EquipSlot, ItemRef?>(AllSlots.Length);
+        var used = new Dictionary<int, int>();
+
+        bool CanUse(ItemRef? item)
+            => item is not { Id: > 0 } r || used.GetValueOrDefault(r.Id) < (pool.TryGetValue(r.Id, out var c) ? c.MaxUsable : 1);
+
+        void Use(ItemRef? item)
+        {
+            if (item is { Id: > 0 } r) used[r.Id] = used.GetValueOrDefault(r.Id) + 1;
+        }
+
+        foreach (var (slot, options) in singleGroupSlots)
+        {
+            var picked = options.FirstOrDefault(CanUse);
+            result[slot] = picked;
+            Use(picked);
+        }
+
+        var chosenPair = weaponOffHandPairs.FirstOrDefault(p =>
+        {
+            if (p.Weapon is { Id: > 0 } w && p.OffHand is { Id: > 0 } o && w.Id == o.Id)
+                return used.GetValueOrDefault(w.Id) + 2 <= (pool.TryGetValue(w.Id, out var c) ? c.MaxUsable : 1);
+            return CanUse(p.Weapon) && CanUse(p.OffHand);
+        });
+        result[EquipSlot.Weapon] = chosenPair.Weapon;
+        result[EquipSlot.OffHand] = chosenPair.OffHand;
+        Use(chosenPair.Weapon);
+        Use(chosenPair.OffHand);
+
+        var (a1, a2, a3) = PickBestAccessories(
+            currentSlots[EquipSlot.Accessory1], currentSlots[EquipSlot.Accessory2], currentSlots[EquipSlot.Accessory3],
+            pool, accessoryCandidateIds, used);
+        result[EquipSlot.Accessory1] = a1;
+        result[EquipSlot.Accessory2] = a2;
+        result[EquipSlot.Accessory3] = a3;
+        return result;
+    }
+
+    private static List<ItemRef?> PruneSingleSlotOptions(
+        List<ItemRef?> candidates,
+        ItemRef? current,
+        HashSet<int> contested,
+        Dictionary<int, CandidateItem> pool)
+    {
+        // Keep all contested candidates plus the single best non-contested fallback.
+        var contestedOpts = new List<ItemRef?>();
+        var nonContestedOpts = new List<ItemRef?>();
+        foreach (var opt in candidates)
+        {
+            if (opt is { Id: > 0 } r && contested.Contains(r.Id))
+                contestedOpts.Add(opt);
+            else
+                nonContestedOpts.Add(opt);
+        }
+
+        var result = new List<ItemRef?>(contestedOpts.Count + 1);
+        result.AddRange(contestedOpts);
+        if (nonContestedOpts.Count > 0)
+            result.Add(PickBestFromList(nonContestedOpts, current, pool));
+        else if (!result.Contains(null))
+            result.Add(null);
+
+        result.Sort((a, b) => CompareSingleOptions(a, b, current, pool));
+        return result;
+    }
+
+    private static List<(ItemRef? Weapon, ItemRef? OffHand)> BuildPrunedWeaponOffHandPairs(
+        List<ItemRef?> weapon1HCandidates,
+        List<ItemRef?> weapon2HCandidates,
+        List<ItemRef?> offHandCandidates,
+        ItemRef? currentWeapon,
+        ItemRef? currentOffHand,
+        HashSet<int> contested,
+        Dictionary<int, CandidateItem> pool)
+    {
+        var pruned1H = PruneSingleSlotOptions(weapon1HCandidates, currentWeapon, contested, pool);
+        var prunedOff = PruneSingleSlotOptions(offHandCandidates, currentOffHand, contested, pool);
+        var pruned2H = weapon2HCandidates.Count > 0
+            ? PruneSingleSlotOptions(weapon2HCandidates, currentWeapon, contested, pool)
+                .Where(w => w.HasValue)
+                .ToList()
+            : new List<ItemRef?>();
+
+        var pairs = new List<(ItemRef? Weapon, ItemRef? OffHand)>();
+        foreach (var w in pruned1H)
+        {
+            foreach (var o in prunedOff)
+            {
+                if (w is { Id: > 0 } wr && o is { Id: > 0 } or && wr.Id == or.Id)
+                {
+                    var maxUsable = pool.TryGetValue(wr.Id, out var c) ? c.MaxUsable : 1;
+                    if (maxUsable < 2) continue;
+                }
+                pairs.Add((w, o));
+            }
+        }
+        foreach (var w2 in pruned2H)
+            pairs.Add((w2, null));
+
+        pairs.Sort((a, b) =>
+        {
+            var scoreA = ScoreOf(a.Weapon, pool) + ScoreOf(a.OffHand, pool);
+            var scoreB = ScoreOf(b.Weapon, pool) + ScoreOf(b.OffHand, pool);
+            if (scoreA != scoreB) return scoreB.CompareTo(scoreA);
+            var chA = (a.Weapon != currentWeapon ? 1 : 0) + (a.OffHand != currentOffHand ? 1 : 0);
+            var chB = (b.Weapon != currentWeapon ? 1 : 0) + (b.OffHand != currentOffHand ? 1 : 0);
+            if (chA != chB) return chA.CompareTo(chB);
+            var wCmp = CompareSingleOptions(a.Weapon, b.Weapon, currentWeapon, pool);
+            return wCmp != 0 ? wCmp : CompareSingleOptions(a.OffHand, b.OffHand, currentOffHand, pool);
+        });
+
+        return pairs;
+    }
+
+    private static bool HasGlobalCountViolation(Dictionary<EquipSlot, ItemRef?> slots, Dictionary<int, CandidateItem> pool)
+    {
+        var counts = new Dictionary<int, int>();
+        foreach (var item in slots.Values)
+        {
+            if (item is not { Id: > 0 } r) continue;
+            var next = counts.GetValueOrDefault(r.Id) + 1;
+            counts[r.Id] = next;
+            var maxUsable = pool.TryGetValue(r.Id, out var cand) ? cand.MaxUsable : 1;
+            if (next > maxUsable) return true;
+        }
+        return false;
+    }
+
+    private static bool IsBetterAssignment(
+        decimal candScore, int candChanges, Dictionary<EquipSlot, ItemRef?> cand,
+        decimal bestScore, int bestChanges, Dictionary<EquipSlot, ItemRef?> best,
+        Dictionary<int, CandidateItem> pool)
+    {
+        if (candScore != bestScore) return candScore > bestScore;
+        if (candChanges != bestChanges) return candChanges < bestChanges;
+
+        foreach (var slot in AllSlots)
+        {
+            var cItem = cand[slot];
+            var bItem = best[slot];
+            if (cItem == bItem) continue;
+            if (cItem is null) return false;
+            if (bItem is null) return true;
+            var cName = pool.TryGetValue(cItem.Value.Id, out var cc) ? cc.Name : "";
+            var bName = pool.TryGetValue(bItem.Value.Id, out var bc) ? bc.Name : "";
+            var cmp = string.Compare(cName, bName, StringComparison.OrdinalIgnoreCase);
+            if (cmp != 0) return cmp < 0;
+            return cItem.Value.Id < bItem.Value.Id;
+        }
+
+        return false;
+    }
+
+    private static int CompareSingleOptions(ItemRef? a, ItemRef? b, ItemRef? current, Dictionary<int, CandidateItem> pool)
+    {
+        if (a == b) return 0;
+        var scoreA = ScoreOf(a, pool);
+        var scoreB = ScoreOf(b, pool);
+        if (scoreA != scoreB) return scoreB.CompareTo(scoreA);
+
+        var aIsCur = a == current;
+        var bIsCur = b == current;
+        if (aIsCur != bIsCur) return aIsCur ? -1 : 1;
+
+        if (a is null) return -1;
+        if (b is null) return 1;
+
+        var nameA = pool.TryGetValue(a.Value.Id, out var ca) ? ca.Name : "";
+        var nameB = pool.TryGetValue(b.Value.Id, out var cb) ? cb.Name : "";
+        var cmp = string.Compare(nameA, nameB, StringComparison.OrdinalIgnoreCase);
+        return cmp != 0 ? cmp : a.Value.Id.CompareTo(b.Value.Id);
+    }
+
+    private static ItemRef? PickBestFromList(List<ItemRef?> candidates, ItemRef? current, Dictionary<int, CandidateItem> pool)
+    {
+        ItemRef? best = candidates[0];
+        for (var i = 1; i < candidates.Count; i++)
+        {
+            if (CompareSingleOptions(candidates[i], best, current, pool) < 0)
+                best = candidates[i];
+        }
+        return best;
+    }
+
+    private static (ItemRef? Weapon, ItemRef? OffHand) PickBestWeaponOffHandPair(
+        List<ItemRef?> weapon1HCandidates,
+        List<ItemRef?> weapon2HCandidates,
+        List<ItemRef?> offHandCandidates,
+        ItemRef? currentWeapon,
+        ItemRef? currentOffHand,
+        Dictionary<int, CandidateItem> pool)
+    {
+        var best1H = PickBestFromList(weapon1HCandidates, currentWeapon, pool);
+        var bestOff = PickBestFromList(offHandCandidates, currentOffHand, pool);
+        if (best1H is { Id: > 0 } w1 && bestOff is { Id: > 0 } o1 && w1.Id == o1.Id)
+        {
+            var maxUsable = pool.TryGetValue(w1.Id, out var c) ? c.MaxUsable : 1;
+            if (maxUsable < 2)
+            {
+                var alt1H = PickBestFromList(weapon1HCandidates.Where(x => x != w1).ToList(), currentWeapon, pool);
+                var altOff = PickBestFromList(offHandCandidates.Where(x => x != o1).ToList(), currentOffHand, pool);
+                var scoreKeep1H = ScoreOf(w1, pool) + ScoreOf(altOff, pool);
+                var scoreKeepOff = ScoreOf(alt1H, pool) + ScoreOf(o1, pool);
+                if (scoreKeep1H >= scoreKeepOff)
+                    bestOff = altOff;
+                else
+                    best1H = alt1H;
+            }
+        }
+
+        var oneHandTotal = ScoreOf(best1H, pool) + ScoreOf(bestOff, pool);
+
+        if (weapon2HCandidates.Count == 0)
+            return (best1H, bestOff);
+
+        var best2H = PickBestFromList(weapon2HCandidates, currentWeapon, pool);
         if (best2H is null)
             return (best1H, bestOff);
 
+        var best2HScore = ScoreOf(best2H, pool);
         if (best2HScore > oneHandTotal)
             return (best2H, null);
-
         if (best2HScore < oneHandTotal)
             return (best1H, bestOff);
 
-        // Tie-break: prefer fewer slot changes compared to current loadout, then deterministic name/ID.
         var changes1H = (best1H != currentWeapon ? 1 : 0) + (bestOff != currentOffHand ? 1 : 0);
         var changes2H = (best2H != currentWeapon ? 1 : 0) + (currentOffHand is not null ? 1 : 0);
         if (changes2H < changes1H)
@@ -485,7 +930,9 @@ public static partial class ModifierMaximizer
         if (changes1H < changes2H)
             return (best1H, bestOff);
 
-        var cmp = string.Compare(best2HName ?? "", best1HName ?? "", StringComparison.OrdinalIgnoreCase);
+        var best2HName = pool.TryGetValue(best2H.Value.Id, out var c2) ? c2.Name : "";
+        var best1HName = best1H is { } b1 && pool.TryGetValue(b1.Id, out var c1) ? c1.Name : "";
+        var cmp = string.Compare(best2HName, best1HName, StringComparison.OrdinalIgnoreCase);
         if (cmp < 0 || (cmp == 0 && best2H.Value.Id < (best1H?.Id ?? int.MaxValue)))
             return (best2H, null);
 
@@ -496,7 +943,9 @@ public static partial class ModifierMaximizer
         ItemRef? cur1,
         ItemRef? cur2,
         ItemRef? cur3,
-        Dictionary<int, CandidateItem> pool)
+        Dictionary<int, CandidateItem> pool,
+        HashSet<int> candidateIds,
+        Dictionary<int, int>? reservedCounts)
     {
         ItemRef?[] current = [cur1, cur2, cur3];
         var wornCounts = new Dictionary<int, int>();
@@ -504,29 +953,22 @@ public static partial class ModifierMaximizer
             if (worn is { Id: > 0 } w)
                 wornCounts[w.Id] = wornCounts.GetValueOrDefault(w.Id) + 1;
 
-        // Expand each eligible accessory into individual usable copies (capped at 3 and MaxUsable).
         var copies = new List<(int ItemId, decimal Score, bool AlreadyWornCopy, string Name)>();
-        foreach (var cand in pool.Values)
+        foreach (var id in candidateIds)
         {
-            if (cand.MaxUsable <= 0 || !cand.MeetsStats) continue;
-            if (!HasPrimaryUse(cand.MafiaItem, "accessory")) continue;
+            if (!pool.TryGetValue(id, out var cand)) continue;
+            var alreadyUsed = reservedCounts?.GetValueOrDefault(id) ?? 0;
+            var remainingAllowed = Math.Max(0, cand.MaxUsable - alreadyUsed);
+            var limit = Math.Min(3, remainingAllowed);
+            if (limit <= 0) continue;
 
-            var limit = Math.Min(3, cand.MaxUsable);
-            var worn = wornCounts.GetValueOrDefault(cand.ItemId);
+            var worn = wornCounts.GetValueOrDefault(id);
             for (var i = 0; i < limit; i++)
             {
                 var isWornCopy = i < worn;
-                // Only consider items with positive score, or zero-score copies that are already worn (avoid unequipping harmless gear).
                 if (cand.Score > 0m || (cand.Score == 0m && isWornCopy))
                     copies.Add((cand.ItemId, cand.Score, isWornCopy, cand.Name));
             }
-        }
-
-        // Also preserve unknown currently-worn accessories with score 0 if nothing positive beats them.
-        foreach (var worn in current)
-        {
-            if (worn is { Id: > 0 } w && pool.TryGetValue(w.Id, out var c) && c.MafiaItem is null && c.Score == 0m)
-                copies.Add((w.Id, 0m, true, c.Name));
         }
 
         var chosen = copies
@@ -632,27 +1074,75 @@ public static partial class ModifierMaximizer
                 steps.Add(new MaximizerStep(MaximizerStepKind.Equip, slot, prop, nameOf(prop)));
         }
 
+        VerifyOrderedSteps(currentSlots, proposedSlots, pool, invCounts, steps);
         return steps;
     }
 
-    private static bool IsBetterSingleChoice(
-        decimal candScore, bool candIsCurrent, string candName, int candId,
-        decimal bestScore, bool bestIsCurrent, string? bestName, int? bestId)
+    private static void VerifyOrderedSteps(
+        Dictionary<EquipSlot, ItemRef?> currentSlots,
+        Dictionary<EquipSlot, ItemRef?> proposedSlots,
+        Dictionary<int, CandidateItem> pool,
+        Dictionary<int, int> invCounts,
+        IReadOnlyList<MaximizerStep> steps)
     {
-        if (candScore > bestScore) return true;
-        if (candScore < bestScore) return false;
+        var simSlots = new Dictionary<EquipSlot, ItemRef?>(currentSlots);
+        var simInv = new Dictionary<int, int>(invCounts);
 
-        // Equal score: strongly prefer keeping the currently worn item to prevent churn.
-        if (candIsCurrent && !bestIsCurrent) return true;
-        if (!candIsCurrent && bestIsCurrent) return false;
+        foreach (var step in steps)
+        {
+            if (step.Kind == MaximizerStepKind.Unequip)
+            {
+                if (simSlots[step.Slot] is { Id: > 0 } worn)
+                {
+                    simInv[worn.Id] = simInv.GetValueOrDefault(worn.Id) + 1;
+                    simSlots[step.Slot] = null;
+                }
+                continue;
+            }
 
-        // Equal score when neither is worn: prefer null (no-op) over equipping a 0-score item if best is null.
-        if (bestId is null) return false;
+            if (step.Item is not { Id: > 0 } item)
+                throw new InvalidOperationException($"Maximizer step for {step.Slot} is missing an item ID.");
 
-        var cmp = string.Compare(candName, bestName ?? "", StringComparison.OrdinalIgnoreCase);
-        if (cmp != 0) return cmp < 0;
-        return candId < bestId.Value;
+            var available = simInv.GetValueOrDefault(item.Id);
+            if (available < 1)
+                throw new InvalidOperationException(
+                    $"Maximizer step invariant violated: equipping item #{item.Id} into {step.Slot} with 0 copies available in inventory.");
+
+            if (pool.TryGetValue(item.Id, out var cand))
+            {
+                if (cand.SingleEquip && simSlots.Any(kv => kv.Key != step.Slot && kv.Value == item))
+                    throw new InvalidOperationException(
+                        $"Maximizer step invariant violated: Single Equip item #{item.Id} is already worn in another slot.");
+                if (step.Slot == EquipSlot.Weapon && cand.IsTwoHanded && simSlots[EquipSlot.OffHand] is not null)
+                    throw new InvalidOperationException(
+                        $"Maximizer step invariant violated: 2-handed weapon #{item.Id} equipped while OffHand is occupied.");
+            }
+
+            if (step.Slot == EquipSlot.OffHand
+                && simSlots[EquipSlot.Weapon] is { Id: > 0 } currentWep
+                && pool.TryGetValue(currentWep.Id, out var wepCand)
+                && wepCand.IsTwoHanded)
+            {
+                throw new InvalidOperationException(
+                    $"Maximizer step invariant violated: OffHand item #{item.Id} equipped while 2-handed weapon #{currentWep.Id} is worn.");
+            }
+
+            simInv[item.Id] = available - 1;
+            if (simSlots[step.Slot] is { Id: > 0 } displaced)
+                simInv[displaced.Id] = simInv.GetValueOrDefault(displaced.Id) + 1;
+            simSlots[step.Slot] = item;
+        }
+
+        foreach (var slot in AllSlots)
+        {
+            if (simSlots[slot] != proposedSlots[slot])
+                throw new InvalidOperationException(
+                    $"Maximizer step invariant violated: final slot {slot} is {simSlots[slot]?.Id} instead of {proposedSlots[slot]?.Id}.");
+        }
     }
+
+    private static decimal ScoreOf(ItemRef? item, Dictionary<int, CandidateItem> pool)
+        => item is { Id: > 0 } r && pool.TryGetValue(r.Id, out var c) ? c.Score : 0m;
 
     private static bool HasPrimaryUse(MafiaItemRecord? item, string use)
         => item is not null && item.PrimaryUse.Any(u => string.Equals(u, use, StringComparison.OrdinalIgnoreCase));
@@ -667,9 +1157,9 @@ public static partial class ModifierMaximizer
 
         return equip.RequirementStat.Trim().ToLowerInvariant() switch
         {
-            "mus" or "muscle" => status.Muscle is null || status.Muscle.Value.Base >= req,
-            "mys" or "mysticality" => status.Mysticality is null || status.Mysticality.Value.Base >= req,
-            "mox" or "moxie" => status.Moxie is null || status.Moxie.Value.Base >= req,
+            "mus" or "muscle" => status.Muscle is { } mus && !status.BaseMuscleIsBuffedFallback && mus.Base >= req,
+            "mys" or "mysticality" => status.Mysticality is { } mys && !status.BaseMysticalityIsBuffedFallback && mys.Base >= req,
+            "mox" or "moxie" => status.Moxie is { } mox && !status.BaseMoxieIsBuffedFallback && mox.Base >= req,
             _ => true
         };
     }
@@ -689,19 +1179,26 @@ public static partial class ModifierMaximizer
         decimal Score,
         bool SingleEquip,
         bool GenericFamiliarEquip,
+        IReadOnlyList<string> EquipsOn,
         bool IsTwoHanded,
         bool MeetsStats,
         int TotalOwned,
         int MaxUsable);
 
-    private readonly record struct ItemModEvaluation(decimal Score, bool SingleEquip, bool GenericFamiliarEquip);
+    private readonly record struct ItemModEvaluation(
+        decimal Score,
+        bool SingleEquip,
+        bool GenericFamiliarEquip,
+        IReadOnlyList<string> EquipsOn);
 
     private sealed class CatalogIndex
     {
         private readonly Dictionary<int, MafiaItemRecord> _itemsById = new();
         private readonly Dictionary<int, MafiaEquipmentRecord> _equipById = new();
         private readonly Dictionary<string, MafiaEquipmentRecord> _equipByName = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ILookup<string, MafiaModifierRecord> _itemModifiers;
+        private readonly Dictionary<int, List<MafiaModifierRecord>> _itemModifiersById = new();
+        private readonly Dictionary<string, List<MafiaModifierRecord>> _itemModifiersByUnbracketedName = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<(int? Id, MafiaModifierRecord Row)>> _itemModifiersByCleanName = new(StringComparer.OrdinalIgnoreCase);
 
         private CatalogIndex(KoLmafiaCatalog catalog)
         {
@@ -712,15 +1209,44 @@ public static partial class ModifierMaximizer
             }
             foreach (var eq in catalog.Equipment)
             {
-                if (!string.IsNullOrWhiteSpace(eq.ItemId)
-                    && int.TryParse(eq.ItemId, NumberStyles.None, CultureInfo.InvariantCulture, out var id))
+                var (bracketId, cleanName) = ParseBracketedName(eq.Name);
+                int? explicitId = !string.IsNullOrWhiteSpace(eq.ItemId)
+                    && int.TryParse(eq.ItemId, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed)
+                    ? parsed
+                    : bracketId;
+                if (explicitId is { } id && id > 0)
                     _equipById.TryAdd(id, eq);
-                if (!string.IsNullOrWhiteSpace(eq.Name))
-                    _equipByName.TryAdd(Decode(eq.Name), eq);
+                if (!string.IsNullOrWhiteSpace(cleanName))
+                {
+                    if (bracketId is null)
+                        _equipByName[cleanName] = eq; // prefer unbracketed canonical entry if present
+                    else
+                        _equipByName.TryAdd(cleanName, eq);
+                }
             }
-            _itemModifiers = catalog.Modifiers
-                .Where(m => string.Equals(m.Header, "Item", StringComparison.OrdinalIgnoreCase))
-                .ToLookup(m => Decode(m.Description), StringComparer.OrdinalIgnoreCase);
+            foreach (var mod in catalog.Modifiers)
+            {
+                if (!string.Equals(mod.Header, "Item", StringComparison.OrdinalIgnoreCase)) continue;
+                var (bracketId, cleanName) = ParseBracketedName(mod.Description);
+                if (bracketId is { } id && id > 0)
+                {
+                    if (!_itemModifiersById.TryGetValue(id, out var idList))
+                        _itemModifiersById[id] = idList = new List<MafiaModifierRecord>();
+                    idList.Add(mod);
+                }
+                else if (!string.IsNullOrWhiteSpace(cleanName))
+                {
+                    if (!_itemModifiersByUnbracketedName.TryGetValue(cleanName, out var nameList))
+                        _itemModifiersByUnbracketedName[cleanName] = nameList = new List<MafiaModifierRecord>();
+                    nameList.Add(mod);
+                }
+                if (!string.IsNullOrWhiteSpace(cleanName))
+                {
+                    if (!_itemModifiersByCleanName.TryGetValue(cleanName, out var allList))
+                        _itemModifiersByCleanName[cleanName] = allList = new List<(int?, MafiaModifierRecord)>();
+                    allList.Add((bracketId, mod));
+                }
+            }
         }
 
         public static CatalogIndex Build(KoLmafiaCatalog catalog) => new(catalog);
@@ -731,13 +1257,15 @@ public static partial class ModifierMaximizer
             => _equipById.TryGetValue(itemId, out var eq) ? eq
                 : _equipByName.TryGetValue(Decode(itemName), out eq) ? eq : null;
 
-        public ItemModEvaluation EvaluateModifiers(string itemName, ModifierGoal goal)
+        public ItemModEvaluation EvaluateModifiers(int itemId, string itemName, ModifierGoal goal)
         {
+            var rows = FindModifierRows(itemId, itemName);
             var singleEquip = false;
             var generic = false;
             var score = 0m;
+            List<string>? equipsOn = null;
 
-            foreach (var row in _itemModifiers[Decode(itemName)])
+            foreach (var row in rows)
             foreach (var column in row.Extras)
             foreach (Match term in ModifierTermsRegex().Matches(column))
             {
@@ -754,6 +1282,21 @@ public static partial class ModifierMaximizer
                     generic = true;
                     continue;
                 }
+                if (string.Equals(key, "Equips On", StringComparison.OrdinalIgnoreCase))
+                {
+                    var rawSpecies = term.Groups["value"].Value.Trim().Trim('"');
+                    if (!string.IsNullOrWhiteSpace(rawSpecies))
+                    {
+                        equipsOn ??= new List<string>();
+                        foreach (var part in rawSpecies.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        {
+                            var decodedSpecies = Decode(part);
+                            if (decodedSpecies.Length > 0 && !equipsOn.Contains(decodedSpecies, StringComparer.OrdinalIgnoreCase))
+                                equipsOn.Add(decodedSpecies);
+                        }
+                    }
+                    continue;
+                }
 
                 var weight = ModifierWeightForGoal(key, goal);
                 if (weight == 0m) continue;
@@ -766,7 +1309,41 @@ public static partial class ModifierMaximizer
                 }
             }
 
-            return new ItemModEvaluation(score, singleEquip, generic);
+            return new ItemModEvaluation(score, singleEquip, generic, (IReadOnlyList<string>?)equipsOn ?? Array.Empty<string>());
+        }
+
+        private IReadOnlyList<MafiaModifierRecord> FindModifierRows(int itemId, string itemName)
+        {
+            if (_itemModifiersById.TryGetValue(itemId, out var idRows))
+                return idRows;
+            var clean = Decode(itemName);
+            if (_itemModifiersByUnbracketedName.TryGetValue(clean, out var unbracketedRows))
+                return unbracketedRows;
+            // Fallback to clean name only if all bracketed rows for this name share a single unambiguous ID (or none).
+            if (_itemModifiersByCleanName.TryGetValue(clean, out var allRows))
+            {
+                var distinctIds = allRows.Where(r => r.Id.HasValue).Select(r => r.Id!.Value).Distinct().ToArray();
+                if (distinctIds.Length <= 1)
+                    return allRows.Select(r => r.Row).ToArray();
+            }
+            return Array.Empty<MafiaModifierRecord>();
+        }
+
+        private static (int? BracketId, string CleanName) ParseBracketedName(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return (null, string.Empty);
+            var decoded = Decode(raw);
+            if (decoded.Length >= 3 && decoded[0] == '[')
+            {
+                var close = decoded.IndexOf(']');
+                if (close > 1)
+                {
+                    var idSpan = decoded.AsSpan(1, close - 1);
+                    if (int.TryParse(idSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0)
+                        return (id, decoded[(close + 1)..].Trim());
+                }
+            }
+            return (null, decoded);
         }
 
         private static decimal ModifierWeightForGoal(string key, ModifierGoal goal) => goal switch
@@ -788,7 +1365,7 @@ public static partial class ModifierMaximizer
 
         private static bool EqualsKey(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-        private static string Decode(string value)
+        public static string Decode(string value)
             => value.Contains('&') ? WebUtility.HtmlDecode(value).Trim() : value.Trim();
     }
 }

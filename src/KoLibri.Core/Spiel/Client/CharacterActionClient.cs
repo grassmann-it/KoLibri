@@ -47,6 +47,12 @@ public sealed record CharacterActionSnapshot(KoLStatusSnapshot Status, KoLInvent
 
     /// <summary>First part of the page KoL answered with, tags stripped (for messages like "not enough soulsauce").</summary>
     public string? ResponseExcerpt { get; init; }
+
+    /// <summary>True when KoL's POST response body carried an explicit success confirmation for the action.</summary>
+    public bool ExplicitConfirmation { get; init; }
+
+    /// <summary>Set when KoL neither rejected nor confirmed the action (for example an empty HTTP 200 body with an unverified slot).</summary>
+    public string? UnclearReason { get; init; }
 }
 
 /// <summary>Outcome of a cast series: casts are sent one at a time and each is confirmed on its own.
@@ -139,10 +145,87 @@ public sealed class CharacterActionClient
         var plain = System.Text.RegularExpressions.Regex.Replace(
             System.Text.RegularExpressions.Regex.Replace(responseText, @"(?is)<(script|style).*?</\1>", " "), "<[^>]+>", " ");
         plain = System.Text.RegularExpressions.Regex.Replace(System.Net.WebUtility.HtmlDecode(plain), @"\s+", " ").Trim();
+        var excerpt = plain.Length > 300 ? plain[..300] : plain;
         // KoL answers a refused action with HTTP 200 and a short error page. Show its exact text
         // instead of reporting a silent success.
-        rejection ??= LooksLikeKoLError(plain) ? $"KoL rejected the action: \"{(plain.Length > 300 ? plain[..300] : plain)}\"" : null;
-        return snapshot with { RejectionReason = rejection, ResponseExcerpt = plain.Length > 300 ? plain[..300] : plain };
+        rejection ??= LooksLikeKoLError(plain) ? $"KoL rejected the action: \"{excerpt}\"" : null;
+        var explicitConfirmation = HasExplicitConfirmation(action, responseText);
+        var unclearReason = rejection is null
+            ? ObserveUnclear(action, snapshot.Status, explicitConfirmation, excerpt)
+            : null;
+        return snapshot with
+        {
+            RejectionReason = rejection,
+            ResponseExcerpt = excerpt,
+            ExplicitConfirmation = explicitConfirmation,
+            UnclearReason = unclearReason
+        };
+    }
+
+    private static bool HasExplicitConfirmation(CharacterAction action, string response)
+        => action switch
+        {
+            SaveCharacterOutfit => response.Contains("Your custom outfit has been saved", StringComparison.OrdinalIgnoreCase),
+            EquipInventoryItem => response.Contains("You equip an item", StringComparison.OrdinalIgnoreCase)
+                || response.Contains("Item equipped", StringComparison.OrdinalIgnoreCase)
+                || response.Contains("equips an item", StringComparison.OrdinalIgnoreCase),
+            UnequipInventoryItem => response.Contains("Item unequipped", StringComparison.OrdinalIgnoreCase)
+                || response.Contains("You unequip", StringComparison.OrdinalIgnoreCase),
+            EquipCharacterFamiliar fam => fam.ItemId is null
+                ? response.Contains("Item unequipped", StringComparison.OrdinalIgnoreCase)
+                    || response.Contains("You unequip", StringComparison.OrdinalIgnoreCase)
+                : response.Contains("You equip", StringComparison.OrdinalIgnoreCase)
+                    || response.Contains("Item equipped", StringComparison.OrdinalIgnoreCase)
+                    || response.Contains("equips an item", StringComparison.OrdinalIgnoreCase),
+            _ => false
+        };
+
+    private static string? ObserveUnclear(
+        CharacterAction action, KoLStatusSnapshot afterStatus, bool explicitConfirmation, string excerpt)
+    {
+        if (explicitConfirmation) return null;
+        var suffix = string.IsNullOrWhiteSpace(excerpt) ? "" : $" KoL said: \"{excerpt}\"";
+        return action switch
+        {
+            SaveCharacterOutfit => "KoL did not confirm that the custom outfit was saved." + suffix,
+            EquipInventoryItem equip => !afterStatus.IsStale
+                && TryReadEquippedSlotId(afterStatus, SlotName(equip.Slot), out var wornId)
+                && wornId == equip.ItemId
+                    ? null
+                    : $"KoL did not confirm equipping item #{equip.ItemId} in {equip.Slot}." + suffix,
+            UnequipInventoryItem unequip => !afterStatus.IsStale
+                && TryReadEquippedSlotId(afterStatus, SlotName(unequip.Slot), out var wornId)
+                && wornId == 0
+                    ? null
+                    : $"KoL did not confirm unequipping {unequip.Slot}." + suffix,
+            EquipCharacterFamiliar fam => !afterStatus.IsStale
+                && string.Equals(afterStatus.FamiliarId, fam.FamiliarId.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
+                && TryReadFamiliarEquippedId(afterStatus, out var famWornId)
+                && famWornId == (fam.ItemId ?? 0)
+                    ? null
+                    : $"KoL did not confirm updating familiar #{fam.FamiliarId} equipment." + suffix,
+            _ => null
+        };
+    }
+
+    private static bool TryReadEquippedSlotId(KoLStatusSnapshot status, string slotKey, out int itemId)
+    {
+        itemId = 0;
+        if (status.Equipment.TryGetValue(slotKey, out var raw))
+            return int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out itemId);
+        if (status.EquipmentKnown || status.Equipment.Count > 0)
+            return true; // equipment map was reported and this slot is absent -> empty (0)
+        return false;
+    }
+
+    private static bool TryReadFamiliarEquippedId(KoLStatusSnapshot status, out int itemId)
+    {
+        itemId = 0;
+        if (status.Equipment.TryGetValue("familiarequip", out var raw) || status.Equipment.TryGetValue("familiar", out raw))
+            return int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out itemId);
+        if (status.EquipmentKnown || status.Equipment.Count > 0)
+            return true;
+        return false;
     }
 
     private static bool LooksLikeKoLError(string plain)
@@ -182,6 +265,15 @@ public sealed class CharacterActionClient
             SaveCharacterOutfit when System.Text.RegularExpressions.Regex.IsMatch(response,
                 @"(?i)you (can't|cannot|must|aren't|are not) (save|name|wearing|enter)|already (have|exists)|not wearing any|invalid outfit|no equipment")
                 => "KoL refused to save the custom outfit.",
+            EquipInventoryItem when System.Text.RegularExpressions.Regex.IsMatch(response,
+                @"(?i)you (can't|cannot|may not|aren't|are not|don't|do not) (equip|wear|have|meet|hold)|already wearing|not an equippable|isn't equipment|doesn't look like|too weak|you need (more|at least|a )")
+                => "KoL refused to equip the item.",
+            UnequipInventoryItem when System.Text.RegularExpressions.Regex.IsMatch(response,
+                @"(?i)you (can't|cannot|aren't|are not) (unequip|remove|wearing)|not wearing anything|nothing equipped|invalid slot")
+                => "KoL refused to unequip the slot.",
+            EquipCharacterFamiliar when System.Text.RegularExpressions.Regex.IsMatch(response,
+                @"(?i)don't have a familiar|isn't familiar equipment|isn't actually using|can't equip|cannot equip|you (don't|do not) have the item|not a valid familiar")
+                => "KoL refused to change the familiar's equipment.",
             _ => null
         };
 
@@ -433,7 +525,6 @@ public sealed class CharacterActionClient
                 return ("inv_equip.php", fields);
             case SaveCharacterOutfit saveOutfit:
                 ArgumentException.ThrowIfNullOrWhiteSpace(saveOutfit.Name);
-                fields.Remove("ajax");
                 fields["which"] = "2";
                 fields["action"] = "customoutfit";
                 fields["outfitname"] = saveOutfit.Name.Trim();

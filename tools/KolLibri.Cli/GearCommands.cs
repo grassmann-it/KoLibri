@@ -70,9 +70,11 @@ internal static partial class KolibriCli
 
         // Equip path
         await using var lookupClient = CreateClient();
-        var (itemId, itemName, inferredSlot) = ResolveItemArg(itemArg!, lookupClient.Data);
+        var catalog = LoadGearCatalog(lookupClient.Options.DataDirectory);
+        var (itemId, itemName, inferredSlot, allowedSlots, foundInCatalog) = ResolveItemArg(itemArg!, catalog, lookupClient.Data);
         var targetSlot = slotArg is not null ? ParseEquipSlot(slotArg) : inferredSlot
             ?? throw new ArgumentException($"Slot for item #{itemId} ({itemName}) is unknown; pass --slot explicitly.");
+        ValidateSlotCompatibility(itemId, itemName, targetSlot, allowedSlots, foundInCatalog);
 
         if (!execute)
         {
@@ -345,7 +347,9 @@ internal static partial class KolibriCli
         if (equipArg is not null)
         {
             await using var lookupClient = CreateClient();
-            var (itemId, itemName, _) = ResolveItemArg(equipArg, lookupClient.Data);
+            var catalog = LoadGearCatalog(lookupClient.Options.DataDirectory);
+            var (itemId, itemName, _, allowedSlots, foundInCatalog) = ResolveItemArg(equipArg, catalog, lookupClient.Data);
+            ValidateSlotCompatibility(itemId, itemName, EquipSlot.Familiar, allowedSlots, foundInCatalog);
             if (!execute)
             {
                 WriteJson(new
@@ -474,7 +478,8 @@ internal static partial class KolibriCli
         var execute = HasFlag(args, "--execute");
 
         await using var lookupClient = CreateClient();
-        var (itemId, itemName, _) = ResolveItemArg(itemArg, lookupClient.Data);
+        var catalog = LoadGearCatalog(lookupClient.Options.DataDirectory);
+        var (itemId, itemName, _, _, _) = ResolveItemArg(itemArg, catalog, lookupClient.Data);
 
         if (!execute)
         {
@@ -579,9 +584,29 @@ internal static partial class KolibriCli
 
         foreach (var step in plan.OrderedSteps)
         {
-            var outcome = step.Kind == MaximizerStepKind.Unequip
-                ? await session.Character.UnequipAsync(step.Slot)
-                : await session.Character.EquipAsync(step.Item!.Value, step.Slot);
+            ActionResult outcome;
+            try
+            {
+                outcome = step.Kind == MaximizerStepKind.Unequip
+                    ? await session.Character.UnequipAsync(step.Slot)
+                    : await session.Character.EquipAsync(step.Item!.Value, step.Slot);
+            }
+            catch (Exception ex)
+            {
+                stepResults.Add(new
+                {
+                    kind = step.Kind.ToString(),
+                    slot = step.Slot.ToString(),
+                    itemId = step.Item?.Id,
+                    itemName = step.ItemName,
+                    status = "Error",
+                    completed = 0,
+                    rejection = ex.Message,
+                    errorType = ex.GetType().Name
+                });
+                stoppedReason = $"{ex.GetType().Name} on {step.Kind} {step.Slot}: {ex.Message}";
+                break;
+            }
             stepResults.Add(new
             {
                 kind = step.Kind.ToString(),
@@ -635,19 +660,98 @@ internal static partial class KolibriCli
         _ => throw new ArgumentException($"Unknown slot '{value}'. Valid slots: hat, back, shirt, weapon, offhand, pants, acc1, acc2, acc3, familiar.")
     };
 
-    private static (int ItemId, string Name, EquipSlot? Slot) ResolveItemArg(string value, GameData data)
+    private static (int ItemId, string Name, EquipSlot? InferredSlot, IReadOnlyList<EquipSlot> AllowedSlots, bool FoundInCatalog)
+        ResolveItemArg(string value, KoLmafiaCatalog catalog, GameData data)
     {
         var trimmed = value.Trim();
         if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var numericId))
         {
             if (numericId <= 0)
                 throw new ArgumentException($"Item ID must be positive, got '{value}'.");
+            var idKey = numericId.ToString(CultureInfo.InvariantCulture);
+            var mafiaItem = catalog.Items.FirstOrDefault(i => string.Equals(i.Id, idKey, StringComparison.Ordinal));
+            if (mafiaItem is not null)
+            {
+                var allowed = AllowedSlotsFromPrimaryUse(mafiaItem.PrimaryUse);
+                var inferred = allowed.Count > 0 ? allowed[0] : (EquipSlot?)null;
+                return (numericId, mafiaItem.Name, inferred, allowed, true);
+            }
             var info = data.Item(numericId);
-            return (numericId, info?.Name ?? $"Item #{numericId.ToString(CultureInfo.InvariantCulture)}", info?.Slot);
+            return (numericId, info?.Name ?? $"Item #{idKey}", info?.Slot, info?.Slot is { } s ? [s] : Array.Empty<EquipSlot>(), info is not null);
         }
+
+        // Collect ALL exact name matches (raw or HTML-decoded) to reject ambiguous item names like "fire flower".
+        var matches = catalog.Items
+            .Where(i => string.Equals(i.Name?.Trim(), trimmed, StringComparison.OrdinalIgnoreCase)
+                || (i.Name is not null && i.Name.Contains('&')
+                    && string.Equals(System.Net.WebUtility.HtmlDecode(i.Name).Trim(), trimmed, StringComparison.OrdinalIgnoreCase)))
+            .GroupBy(i => i.Id, StringComparer.Ordinal)
+            .Select(g => g.First())
+            .ToArray();
+
+        if (matches.Length > 1)
+        {
+            var options = string.Join(", ", matches
+                .OrderBy(m => int.TryParse(m.Id, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : int.MaxValue)
+                .Select(m =>
+                {
+                    var uses = m.PrimaryUse.Count > 0 ? string.Join("/", m.PrimaryUse) : "item";
+                    return $"#{m.Id} ({uses})";
+                }));
+            throw new ArgumentException($"Ambiguous item name '{value}' matches multiple items: {options}. Pass a numeric item ID.");
+        }
+
+        if (matches.Length == 1 && int.TryParse(matches[0].Id, NumberStyles.None, CultureInfo.InvariantCulture, out var resolvedId))
+        {
+            var allowed = AllowedSlotsFromPrimaryUse(matches[0].PrimaryUse);
+            var inferred = allowed.Count > 0 ? allowed[0] : (EquipSlot?)null;
+            return (resolvedId, matches[0].Name, inferred, allowed, true);
+        }
+
         var found = data.FindItem(trimmed)
             ?? throw new ArgumentException($"Unknown item '{value}'. Pass an exact item name or numeric item ID.");
-        return (found.Item.Id, found.Name, found.Slot);
+        return (found.Item.Id, found.Name, found.Slot, found.Slot is { } fs ? [fs] : Array.Empty<EquipSlot>(), true);
+    }
+
+    private static IReadOnlyList<EquipSlot> AllowedSlotsFromPrimaryUse(IReadOnlyList<string> primaryUse)
+    {
+        var allowed = new List<EquipSlot>();
+        static void AddUnique(List<EquipSlot> list, EquipSlot slot)
+        {
+            if (!list.Contains(slot)) list.Add(slot);
+        }
+
+        foreach (var raw in primaryUse)
+        {
+            switch (raw.Trim().ToLowerInvariant())
+            {
+                case "hat": AddUnique(allowed, EquipSlot.Hat); break;
+                case "container": AddUnique(allowed, EquipSlot.Back); break;
+                case "shirt": AddUnique(allowed, EquipSlot.Shirt); break;
+                case "weapon": AddUnique(allowed, EquipSlot.Weapon); break;
+                case "offhand": AddUnique(allowed, EquipSlot.OffHand); break;
+                case "pants": AddUnique(allowed, EquipSlot.Pants); break;
+                case "accessory":
+                    AddUnique(allowed, EquipSlot.Accessory1);
+                    AddUnique(allowed, EquipSlot.Accessory2);
+                    AddUnique(allowed, EquipSlot.Accessory3);
+                    break;
+                case "familiar": AddUnique(allowed, EquipSlot.Familiar); break;
+            }
+        }
+        return allowed;
+    }
+
+    private static void ValidateSlotCompatibility(
+        int itemId, string itemName, EquipSlot targetSlot, IReadOnlyList<EquipSlot> allowedSlots, bool foundInCatalog)
+    {
+        if (!foundInCatalog) return;
+        if (allowedSlots.Contains(targetSlot)) return;
+        var allowedText = allowedSlots.Count == 0
+            ? "none (item is not equippable)"
+            : string.Join(", ", allowedSlots);
+        throw new ArgumentException(
+            $"Item #{itemId.ToString(CultureInfo.InvariantCulture)} ({itemName}) cannot be equipped in slot {targetSlot}. Allowed slot(s): {allowedText}.");
     }
 
     private static AvailableOutfit ResolveOutfitByName(IReadOnlyList<AvailableOutfit> outfits, string query)

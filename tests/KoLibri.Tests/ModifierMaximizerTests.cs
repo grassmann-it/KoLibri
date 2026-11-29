@@ -378,6 +378,7 @@ public sealed class ModifierMaximizerTests
         Assert.Equal(ActionStatus.Done, saved.Status);
         Assert.Single(guard.Checked, a => a.Kind == GuardedActionKind.Equip);
         var post = Assert.Single(kol.Requests, r => r.Method == "POST" && r.Path.Contains("inv_equip.php"));
+        Assert.Contains("ajax=1", post.Form);
         Assert.Contains("action=customoutfit", post.Form);
         Assert.Contains("outfitname=Item+Farm", post.Form);
         Assert.Contains("which=2", post.Form);
@@ -386,5 +387,228 @@ public sealed class ModifierMaximizerTests
         var worn = await session.Character.WearOutfitAsync(-1);
         Assert.Equal(ActionStatus.Done, worn.Status);
         Assert.Contains(kol.Requests, r => r.Method == "POST" && r.Form.Contains("whichoutfit=-1"));
+    }
+
+    [Fact]
+    public async Task Save_equip_and_unequip_return_unclear_on_empty_http_200_rejected_on_refusal_and_done_on_confirmation()
+    {
+        // Empty HTTP 200 body with unchanged equipment -> Unclear (never Done!).
+        var emptyKol = new FakeKol()
+            .On("POST inv_equip.php", "");
+        await using (var client = TestClient.Create(emptyKol))
+        await using (var session = await client.OpenAsync("main"))
+        {
+            var saveUnclear = await session.Character.SaveOutfitAsync("EmptyBody");
+            Assert.Equal(ActionStatus.Unclear, saveUnclear.Status);
+
+            var equipUnclear = await session.Character.EquipAsync(2624, EquipSlot.Hat);
+            Assert.Equal(ActionStatus.Unclear, equipUnclear.Status);
+
+            var unequipUnclear = await session.Character.UnequipAsync(EquipSlot.Hat);
+            Assert.Equal(ActionStatus.Unclear, unequipUnclear.Status);
+        }
+
+        // Known refusal -> Rejected.
+        var rejectedKol = new FakeKol()
+            .On("POST inv_equip.php", "<html><body>You are not wearing any equipment!</body></html>")
+            .On("POST inv_equip.php", "<html><body>You can't equip that item.</body></html>")
+            .On("POST inv_equip.php", "<html><body>You are not wearing anything in that slot.</body></html>");
+        await using (var client = TestClient.Create(rejectedKol))
+        await using (var session = await client.OpenAsync("main"))
+        {
+            Assert.Equal(ActionStatus.Rejected, (await session.Character.SaveOutfitAsync("Naked")).Status);
+            Assert.Equal(ActionStatus.Rejected, (await session.Character.EquipAsync(2624, EquipSlot.Hat)).Status);
+            Assert.Equal(ActionStatus.Rejected, (await session.Character.UnequipAsync(EquipSlot.Hat)).Status);
+        }
+
+        // Valid confirmation -> Done (both explicit text AND verified slot change).
+        var okKol = new FakeKol()
+            .On("POST inv_equip.php", "<html><body>Your custom outfit has been saved.</body></html>")
+            .On("POST inv_equip.php", "<html><body>You equip an item: bat hat.</body></html>")
+            .On("POST inv_equip.php", "<html><body>Item unequipped.</body></html>");
+        await using (var client = TestClient.Create(okKol))
+        await using (var session = await client.OpenAsync("main"))
+        {
+            Assert.Equal(ActionStatus.Done, (await session.Character.SaveOutfitAsync("Valid")).Status);
+            Assert.Equal(ActionStatus.Done, (await session.Character.EquipAsync(2624, EquipSlot.Hat)).Status);
+            Assert.Equal(ActionStatus.Done, (await session.Character.UnequipAsync(EquipSlot.Hat)).Status);
+
+            // Incompatible slot rejected before sending any request.
+            var postsBefore = okKol.Count("POST", "inv_equip.php");
+            await Assert.ThrowsAsync<ArgumentException>(() => session.Character.EquipAsync(2624, EquipSlot.Pants));
+            await Assert.ThrowsAsync<ArgumentException>(() => session.Character.EquipAsync(1, EquipSlot.OffHand));
+            Assert.Equal(postsBefore, okKol.Count("POST", "inv_equip.php"));
+        }
+    }
+
+    [Fact]
+    public void Cross_slot_single_copy_on_familiar_and_offhand_is_never_double_planned()
+    {
+        var catalog = BuildCatalog(
+            items:
+            [
+                new MafiaItemRecord { Id = "701", Name = "ivory cue ball", PrimaryUse = ["offhand"] },
+                Item(702, "wooden buckler", "offhand"),
+                Item(703, "amulet coin", "familiar")
+            ],
+            modifiers:
+            [
+                Mod("ivory cue ball", "Item Drop: +20"),
+                Mod("wooden buckler", "Item Drop: +8"),
+                Mod("amulet coin", "Item Drop: +30, Generic")
+            ]);
+
+        // Case 1: Only 1 copy of ivory cue ball (currently worn on active familiar), empty OffHand, no other familiar item.
+        // Must NEVER be assigned to both Familiar and OffHand!
+        var current = EmptyEquipment((EquipSlot.Familiar, 701));
+        var resNoSpare = ModifierMaximizer.Maximize(catalog, BaseStatus(familiarId: 278), current, Inv((702, "wooden buckler", 1)), ModifierGoal.ItemDrop);
+        Assert.Equal(1, resNoSpare.ProposedSlots.Values.Count(v => v == new ItemRef(701)));
+        Assert.Equal(new ItemRef(701), resNoSpare.ProposedSlots[EquipSlot.Familiar]);
+        Assert.Equal(new ItemRef(702), resNoSpare.ProposedSlots[EquipSlot.OffHand]);
+        Assert.Equal(28m, resNoSpare.ProposedScore);
+
+        // Case 2: Better generic familiar item (amulet coin +30) frees ivory cue ball (+20) to move into OffHand!
+        // OrderedSteps MUST Unequip Familiar BEFORE Equipping OffHand with ivory cue ball!
+        var resMove = ModifierMaximizer.Maximize(catalog, BaseStatus(familiarId: 278), current, Inv((703, "amulet coin", 1)), ModifierGoal.ItemDrop);
+        Assert.Equal(1, resMove.ProposedSlots.Values.Count(v => v == new ItemRef(701)));
+        Assert.Equal(new ItemRef(703), resMove.ProposedSlots[EquipSlot.Familiar]);
+        Assert.Equal(new ItemRef(701), resMove.ProposedSlots[EquipSlot.OffHand]);
+        Assert.Equal(50m, resMove.ProposedScore);
+        var unequipFamIdx = resMove.OrderedSteps.ToList().FindIndex(s => s.Kind == MaximizerStepKind.Unequip && s.Slot == EquipSlot.Familiar);
+        var equipOffIdx = resMove.OrderedSteps.ToList().FindIndex(s => s.Kind == MaximizerStepKind.Equip && s.Slot == EquipSlot.OffHand && s.Item == new ItemRef(701));
+        Assert.True(unequipFamIdx >= 0 && equipOffIdx > unequipFamIdx, "Familiar must be unequipped before moving its sole item to OffHand.");
+    }
+
+    [Fact]
+    public void Bracketed_item_id_prefixes_in_equipment_and_modifiers_are_indexed_by_id_without_bleeding()
+    {
+        var catalog = BuildCatalog(
+            items:
+            [
+                Item(2268, "Staff of Fats", "weapon"),
+                Item(7964, "Staff of Fats", "weapon"),
+                Item(202, "lucky shield", "offhand")
+            ],
+            equipment:
+            [
+                new MafiaEquipmentRecord { ItemId = null, Name = "[2268]Staff of Fats", RequirementStat = "Mys", RequirementValue = 35, WeaponType = "2-handed staff" },
+                new MafiaEquipmentRecord { ItemId = null, Name = "[7964]Staff of Fats", RequirementStat = "Mys", RequirementValue = 35, WeaponType = "2-handed staff" }
+            ],
+            modifiers:
+            [
+                Mod("[2268]Staff of Fats", "Item Drop: +40"),
+                Mod("[7964]Staff of Fats", "Item Drop: +5"),
+                Mod("lucky shield", "Item Drop: +10")
+            ]);
+
+        // Wearing lucky shield (+10) in OffHand; inventory has [2268]Staff of Fats (2-handed, +40) and [7964]Staff of Fats (2-handed, +5).
+        // Must pick #2268 (+40), recognize it as 2-handed, and unequip OffHand before equipping Weapon!
+        var res = ModifierMaximizer.Maximize(
+            catalog,
+            BaseStatus(mys: 50),
+            EmptyEquipment((EquipSlot.OffHand, 202)),
+            Inv((2268, "Staff of Fats", 1), (7964, "Staff of Fats", 1)),
+            ModifierGoal.ItemDrop);
+
+        Assert.Equal(new ItemRef(2268), res.ProposedSlots[EquipSlot.Weapon]);
+        Assert.Null(res.ProposedSlots[EquipSlot.OffHand]);
+        Assert.Equal(40m, res.ProposedScore);
+        Assert.Equal(MaximizerStepKind.Unequip, res.OrderedSteps[0].Kind);
+        Assert.Equal(EquipSlot.OffHand, res.OrderedSteps[0].Slot);
+        Assert.Equal(MaximizerStepKind.Equip, res.OrderedSteps[1].Kind);
+        Assert.Equal(new ItemRef(2268), res.OrderedSteps[1].Item);
+
+        // If only #7964 (+5) is owned while wearing lucky shield (+10), #7964 must NOT inherit #2268's +40 modifier!
+        var resOther = ModifierMaximizer.Maximize(
+            catalog,
+            BaseStatus(mys: 50),
+            EmptyEquipment((EquipSlot.OffHand, 202)),
+            Inv((7964, "Staff of Fats", 1)),
+            ModifierGoal.ItemDrop);
+        Assert.Null(resOther.ProposedSlots[EquipSlot.Weapon]);
+        Assert.Equal(new ItemRef(202), resOther.ProposedSlots[EquipSlot.OffHand]);
+        Assert.Equal(10m, resOther.ProposedScore);
+    }
+
+    [Fact]
+    public void Familiar_compatibility_supports_species_equips_on_and_excludes_equipmentless_familiars()
+    {
+        var catalog = BuildCatalog(
+            items:
+            [
+                Item(4649, "chiptune guitar", "familiar"),
+                Item(9345, "amulet coin", "familiar")
+            ],
+            modifiers:
+            [
+                Mod("chiptune guitar", """Item Drop: +25, Equips On: "Mini-Hipster" """),
+                Mod("amulet coin", "Item Drop: +10, Generic")
+            ]) with
+        {
+            FamiliarSpecies = new Dictionary<string, string>
+            {
+                ["15"] = "Baby Gravy Fairy",
+                ["136"] = "Mini-Hipster",
+                ["281"] = "Ghost of Crimbo Cheer"
+            }
+        };
+
+        var inv = Inv((4649, "chiptune guitar", 1), (9345, "amulet coin", 1));
+
+        // Mini-Hipster (#136) CAN equip chiptune guitar (+25 > amulet coin +10).
+        var hipster = ModifierMaximizer.Maximize(catalog, BaseStatus(familiarId: 136), EmptyEquipment(), inv, ModifierGoal.ItemDrop);
+        Assert.Equal(new ItemRef(4649), hipster.ProposedSlots[EquipSlot.Familiar]);
+        Assert.Equal(25m, hipster.ProposedScore);
+
+        // Baby Gravy Fairy (#15) cannot equip chiptune guitar; picks generic amulet coin (+10).
+        var fairy = ModifierMaximizer.Maximize(catalog, BaseStatus(familiarId: 15), EmptyEquipment(), inv, ModifierGoal.ItemDrop);
+        Assert.Equal(new ItemRef(9345), fairy.ProposedSlots[EquipSlot.Familiar]);
+        Assert.Equal(10m, fairy.ProposedScore);
+
+        // Ghost of Crimbo Cheer (#281) cannot equip ANY familiar equipment (not even generic amulet coin).
+        var ghost = ModifierMaximizer.Maximize(catalog, BaseStatus(familiarId: 281), EmptyEquipment(), inv, ModifierGoal.ItemDrop);
+        Assert.Null(ghost.ProposedSlots[EquipSlot.Familiar]);
+        Assert.Empty(ghost.Changes);
+    }
+
+    [Fact]
+    public void Recognizes_canonical_torso_awareness_and_fails_closed_on_unknown_or_buffed_fallback_base_stats()
+    {
+        var catalog = BuildCatalog(
+            items:
+            [
+                Item(501, "lucky shirt", "shirt"),
+                Item(2624, "bat hat", "hat")
+            ],
+            equipment:
+            [
+                new MafiaEquipmentRecord { ItemId = "2624", Name = "bat hat", RequirementStat = "Mox", RequirementValue = 75 }
+            ],
+            modifiers:
+            [
+                Mod("lucky shirt", "Item Drop: +30"),
+                Mod("bat hat", "Item Drop: +5")
+            ]);
+
+        // Canonical catalog skill name "Torso Awareness" (Skill 12) enables shirt optimization.
+        var torsoStatus = BaseStatus(skills: ["Torso Awareness"]);
+        var torsoRes = ModifierMaximizer.Maximize(catalog, torsoStatus, EmptyEquipment(), Inv((501, "lucky shirt", 1)), ModifierGoal.ItemDrop);
+        Assert.Equal(new ItemRef(501), torsoRes.ProposedSlots[EquipSlot.Shirt]);
+
+        // Unknown Moxie (null) -> bat hat (Mox: 75) MUST NOT be proposed (fail-closed!).
+        var unknownMoxStatus = new Status("Tester", 13, 5000, 40, Now) { Moxie = null };
+        var unknownRes = ModifierMaximizer.Maximize(catalog, unknownMoxStatus, EmptyEquipment(), Inv((2624, "bat hat", 1)), ModifierGoal.ItemDrop);
+        Assert.Null(unknownRes.ProposedSlots[EquipSlot.Hat]);
+        Assert.Empty(unknownRes.Changes);
+
+        // Buffed-only fallback (no raw/base moxie) -> bat hat (Mox: 75) MUST NOT be proposed (fail-closed!).
+        var buffedFallbackStatus = new Status("Tester", 13, 5000, 40, Now)
+        {
+            Moxie = new StatValue(120, 120),
+            BaseMoxieIsBuffedFallback = true
+        };
+        var fallbackRes = ModifierMaximizer.Maximize(catalog, buffedFallbackStatus, EmptyEquipment(), Inv((2624, "bat hat", 1)), ModifierGoal.ItemDrop);
+        Assert.Null(fallbackRes.ProposedSlots[EquipSlot.Hat]);
+        Assert.Empty(fallbackRes.Changes);
     }
 }

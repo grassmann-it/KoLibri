@@ -31,8 +31,11 @@ public static partial class KoLGearPageParser
         Func<string, (int Id, string Name)?>? itemByDescId = null)
     {
         ArgumentNullException.ThrowIfNull(html);
-        if (KoLHtmlResponseClassifier.Classify(html) == KoLHtmlResponseKind.LoginPage)
+        var kind = KoLHtmlResponseClassifier.Classify(html);
+        if (kind == KoLHtmlResponseKind.LoginPage)
             throw new KoLHtmlResponseException(KoLHtmlResponseKind.LoginPage, "KoL returned a login page.");
+        if (kind == KoLHtmlResponseKind.Empty)
+            throw new KoLHtmlResponseException(KoLHtmlResponseKind.Empty, "KoL returned an empty HTML response for the terrarium.");
 
         var byId = new Dictionary<int, KoLOwnedFamiliar>();
 
@@ -48,16 +51,15 @@ public static partial class KoLGearPageParser
                 MergeFamiliar(byId, active);
         }
 
-        // 2. Parse every table row containing a familiar reference (fam(ID), newfam=ID, or action=unequip&famid=ID).
-        foreach (Match rowMatch in TableRowRegex().Matches(cleaned))
+        // 2. Parse every innermost <tr> row structurally (outer layout tables never swallow inner familiar rows).
+        foreach (var row in EnumerateInnermostTableRows(cleaned))
         {
-            var row = rowMatch.Value;
-            if (row.Contains("<tr", StringComparison.OrdinalIgnoreCase) && row.IndexOf("<tr", 3, StringComparison.OrdinalIgnoreCase) >= 0)
-                continue; // skip outer layout rows wrapping inner familiar rows
-
             if (TryExtractFamiliar(row, isActiveHint: false, speciesById, itemIdByName, itemByDescId) is { } fam)
                 MergeFamiliar(byId, fam);
         }
+
+        if (byId.Count == 0 && !LooksLikeTerrariumPage(html))
+            throw new KoLHtmlResponseException(KoLHtmlResponseKind.Content, "KoL did not return a recognizable terrarium page.");
 
         return byId.Values
             .OrderByDescending(f => f.IsActive)
@@ -70,12 +72,19 @@ public static partial class KoLGearPageParser
         Func<int, string?>? outfitNameById = null)
     {
         ArgumentNullException.ThrowIfNull(html);
-        if (KoLHtmlResponseClassifier.Classify(html) == KoLHtmlResponseKind.LoginPage)
+        var kind = KoLHtmlResponseClassifier.Classify(html);
+        if (kind == KoLHtmlResponseKind.LoginPage)
             throw new KoLHtmlResponseException(KoLHtmlResponseKind.LoginPage, "KoL returned a login page.");
+        if (kind == KoLHtmlResponseKind.Empty)
+            throw new KoLHtmlResponseException(KoLHtmlResponseKind.Empty, "KoL returned an empty HTML response for equipment/outfits.");
 
         var selectMatch = OutfitSelectRegex().Match(html);
         if (!selectMatch.Success)
+        {
+            if (!LooksLikeEquipmentPage(html))
+                throw new KoLHtmlResponseException(KoLHtmlResponseKind.Content, "KoL did not return a recognizable equipment/outfits page.");
             return Array.Empty<KoLAvailableOutfit>();
+        }
 
         var body = selectMatch.Groups["body"].Value;
         var byId = new Dictionary<int, KoLAvailableOutfit>();
@@ -112,6 +121,43 @@ public static partial class KoLGearPageParser
             .ToArray();
     }
 
+    private static bool LooksLikeTerrariumPage(string html)
+    {
+        if (NonGearAdventurePageRegex().IsMatch(html) && !TerrariumStrongMarkerRegex().IsMatch(html))
+            return false;
+        return TerrariumContextRegex().IsMatch(html);
+    }
+
+    private static bool LooksLikeEquipmentPage(string html)
+    {
+        if (NonGearAdventurePageRegex().IsMatch(html) && !EquipmentStrongMarkerRegex().IsMatch(html))
+            return false;
+        return EquipmentContextRegex().IsMatch(html);
+    }
+
+    private static IEnumerable<string> EnumerateInnermostTableRows(string html)
+    {
+        var stack = new Stack<(int Start, bool HasChildRow)>();
+        foreach (Match m in TrTagRegex().Matches(html))
+        {
+            if (!m.Value.StartsWith("</", StringComparison.Ordinal))
+            {
+                if (stack.Count > 0)
+                {
+                    var parent = stack.Pop();
+                    stack.Push((parent.Start, true));
+                }
+                stack.Push((m.Index, false));
+            }
+            else if (stack.Count > 0)
+            {
+                var (start, hasChild) = stack.Pop();
+                if (!hasChild)
+                    yield return html.Substring(start, m.Index + m.Length - start);
+            }
+        }
+    }
+
     private static KoLOwnedFamiliar? TryExtractFamiliar(
         string fragment,
         bool isActiveHint,
@@ -122,9 +168,13 @@ public static partial class KoLGearPageParser
         var id = ExtractFamiliarId(fragment);
         if (id is null or <= 0) return null;
 
+        var normalizedQuery = NormalizeHtmlEntitiesInQueries(fragment);
         var isActive = isActiveHint
-            || fragment.Contains("action=putback", StringComparison.OrdinalIgnoreCase)
-            || fragment.Contains("put back in terrarium", StringComparison.OrdinalIgnoreCase);
+            || normalizedQuery.Contains("action=putback", StringComparison.OrdinalIgnoreCase)
+            || normalizedQuery.Contains("name=putback", StringComparison.OrdinalIgnoreCase)
+            || normalizedQuery.Contains("name=\"putback\"", StringComparison.OrdinalIgnoreCase)
+            || normalizedQuery.Contains("value=\"putback\"", StringComparison.OrdinalIgnoreCase)
+            || normalizedQuery.Contains("put back in terrarium", StringComparison.OrdinalIgnoreCase);
 
         var (customName, weight, parsedSpecies) = ExtractIdentity(fragment);
         var catalogSpecies = speciesById?.Invoke(id.Value);
@@ -142,12 +192,25 @@ public static partial class KoLGearPageParser
 
     private static int? ExtractFamiliarId(string fragment)
     {
+        var normalized = NormalizeHtmlEntitiesInQueries(fragment);
+
         foreach (var regex in new[] { FamOnClickRegex(), NewFamQueryRegex(), FamIdQueryRegex(), DataFamIdRegex() })
         {
-            var match = regex.Match(fragment);
+            var match = regex.Match(normalized);
             if (match.Success && int.TryParse(match.Groups["id"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0)
                 return id;
         }
+
+        foreach (Match inputMatch in InputTagRegex().Matches(fragment))
+        {
+            var tag = inputMatch.Value;
+            var name = ExtractAttr(tag, "name");
+            if (!string.Equals(name, "newfam", StringComparison.OrdinalIgnoreCase)) continue;
+            var val = ExtractAttr(tag, "value");
+            if (int.TryParse(val, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0)
+                return id;
+        }
+
         return null;
     }
 
@@ -192,11 +255,22 @@ public static partial class KoLGearPageParser
         Func<string, int?>? itemIdByName,
         Func<string, (int Id, string Name)?>? itemByDescId)
     {
+        var normalized = NormalizeHtmlEntitiesInQueries(fragment);
+
+        // Strictly require an actually equipped familiar item marker (action=unequip);
+        // never treat equip candidates (action=equip&whichitem=...) as already equipped.
+        if (!UnequipActionRegex().IsMatch(normalized))
+            return (null, null);
+
+        // Narrow to the actual equipment block/cell containing action=unequip so unrelated links or equip actions are excluded.
+        var scope = ExtractEquipmentScope(fragment) ?? fragment;
+        scope = EquipActionLinkRegex().Replace(scope, " ");
+
         int? itemId = null;
         string? itemName = null;
 
         // Pattern 1: descitem(...) with title/alt on <img> or inner text of <a>
-        var imgDescMatch = DescItemImgRegex().Match(fragment);
+        var imgDescMatch = DescItemImgRegex().Match(scope);
         if (imgDescMatch.Success)
         {
             var descId = imgDescMatch.Groups["desc"].Value.Trim();
@@ -212,7 +286,7 @@ public static partial class KoLGearPageParser
 
         if (itemName is null)
         {
-            var linkDescMatch = DescItemLinkRegex().Match(fragment);
+            var linkDescMatch = DescItemLinkRegex().Match(scope);
             if (linkDescMatch.Success)
             {
                 var descId = linkDescMatch.Groups["desc"].Value.Trim();
@@ -226,21 +300,35 @@ public static partial class KoLGearPageParser
             }
         }
 
-        // Pattern 2: explicit data-itemid or whichitem near unequip
-        var explicitIdMatch = ExplicitItemIdRegex().Match(fragment);
-        if (explicitIdMatch.Success && int.TryParse(explicitIdMatch.Groups["id"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedId) && parsedId > 0)
-            itemId ??= parsedId;
-
-        // Pattern 3: <b>Item Name</b> right before action=unequip (common KoL layout for equipped familiar gear)
-        if (itemName is null && fragment.Contains("action=unequip", StringComparison.OrdinalIgnoreCase))
+        // Pattern 2: explicit data-itemid inside the equipped item cell (never whichitem= from action=equip)
+        var dataItemMatch = DataItemIdRegex().Match(scope);
+        if (dataItemMatch.Success
+            && int.TryParse(dataItemMatch.Groups["id"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedId)
+            && parsedId > 0)
         {
-            var boldMatch = EquippedBoldBeforeUnequipRegex().Match(fragment);
+            itemId ??= parsedId;
+        }
+
+        // Pattern 3: <b>Item Name</b> right before action=unequip
+        if (itemName is null)
+        {
+            var boldMatch = EquippedBoldBeforeUnequipRegex().Match(NormalizeHtmlEntitiesInQueries(scope));
             if (boldMatch.Success)
             {
                 var candidate = CleanText(boldMatch.Groups["name"].Value);
-                if (!string.IsNullOrWhiteSpace(candidate)
-                    && !candidate.Equals("unequip", StringComparison.OrdinalIgnoreCase)
-                    && !candidate.Equals("Equipped:", StringComparison.OrdinalIgnoreCase))
+                if (IsPlausibleEquippedItemName(candidate))
+                    itemName = candidate;
+            }
+        }
+
+        // Pattern 4: plain text in the <td> cell right before <a ... action=unequip> (e.g. Current Familiar: "astral pet sweater [unequip]")
+        if (itemName is null)
+        {
+            var tdTextMatch = EquippedTdTextBeforeUnequipRegex().Match(NormalizeHtmlEntitiesInQueries(scope));
+            if (tdTextMatch.Success)
+            {
+                var candidate = CleanText(tdTextMatch.Groups["name"].Value).Trim('(', ')', '[', ']', ' ');
+                if (IsPlausibleEquippedItemName(candidate))
                     itemName = candidate;
             }
         }
@@ -250,6 +338,41 @@ public static partial class KoLGearPageParser
 
         return (itemId, itemName);
     }
+
+    private static string? ExtractEquipmentScope(string fragment)
+    {
+        // Current familiar layout: <table><tr><td>Equipment:</td>...action=unequip...</tr></table>
+        foreach (var row in EnumerateInnermostTableRows(fragment))
+        {
+            var norm = NormalizeHtmlEntitiesInQueries(row);
+            if (UnequipActionRegex().IsMatch(norm) && row.Contains("Equipment:", StringComparison.OrdinalIgnoreCase))
+                return row;
+        }
+
+        // Terrarium row layout: individual <td> cell holding the equipped item icon/name + [unequip] link
+        foreach (Match cell in TableCellRegex().Matches(fragment))
+        {
+            var norm = NormalizeHtmlEntitiesInQueries(cell.Value);
+            if (UnequipActionRegex().IsMatch(norm))
+                return cell.Value;
+        }
+
+        return null;
+    }
+
+    private static bool IsPlausibleEquippedItemName(string candidate)
+        => !string.IsNullOrWhiteSpace(candidate)
+            && !candidate.Equals("unequip", StringComparison.OrdinalIgnoreCase)
+            && !candidate.Equals("Equipped:", StringComparison.OrdinalIgnoreCase)
+            && !candidate.Equals("Equipment:", StringComparison.OrdinalIgnoreCase)
+            && !candidate.Equals("None", StringComparison.OrdinalIgnoreCase)
+            && !candidate.Equals("(", StringComparison.Ordinal)
+            && !candidate.Equals(")", StringComparison.Ordinal);
+
+    private static string NormalizeHtmlEntitiesInQueries(string html)
+        => html.Contains("&amp;", StringComparison.OrdinalIgnoreCase)
+            ? html.Replace("&amp;", "&", StringComparison.OrdinalIgnoreCase)
+            : html;
 
     private static string? ExtractAttr(string tag, string attrName)
     {
@@ -289,11 +412,17 @@ public static partial class KoLGearPageParser
     [GeneratedRegex(@"(?is)<select\b[^>]*>.*?</select>", RegexOptions.CultureInvariant)]
     private static partial Regex SelectElementRegex();
 
-    [GeneratedRegex(@"(?is)Current Familiar\s*:.*?(?=Terrarium|Your Terrarium|<tr\b[^>]*class\s*=\s*['""]?famrow|$)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?is)Current Familiar\s*:.*?(?=<hr\b|<b\b[^>]*>\s*Familiar Equipment\s*:|Your Familiar-Gro|Your Terrarium|<table\b[^>]*class\s*=\s*['""]?famlist|<tr\b[^>]*class\s*=\s*['""]?(?:famrow|frow)|$)", RegexOptions.CultureInvariant)]
     private static partial Regex CurrentFamiliarSectionRegex();
 
-    [GeneratedRegex(@"(?is)<tr\b[^>]*>.*?</tr>", RegexOptions.CultureInvariant)]
-    private static partial Regex TableRowRegex();
+    [GeneratedRegex(@"(?is)</?tr\b[^>]*>", RegexOptions.CultureInvariant)]
+    private static partial Regex TrTagRegex();
+
+    [GeneratedRegex(@"(?is)<td\b[^>]*>(?:(?!<td\b).)*?</td>", RegexOptions.CultureInvariant)]
+    private static partial Regex TableCellRegex();
+
+    [GeneratedRegex(@"(?is)<input\b[^>]*>", RegexOptions.CultureInvariant)]
+    private static partial Regex InputTagRegex();
 
     [GeneratedRegex(@"(?i)\bfam\s*\(\s*(?<id>\d+)\s*\)", RegexOptions.CultureInvariant)]
     private static partial Regex FamOnClickRegex();
@@ -307,11 +436,17 @@ public static partial class KoLGearPageParser
     [GeneratedRegex(@"(?i)\bdata-famid\s*=\s*['""]?(?<id>\d+)['""]?", RegexOptions.CultureInvariant)]
     private static partial Regex DataFamIdRegex();
 
-    [GeneratedRegex(@"(?is)<b\b[^>]*>(?<name>[^<]{1,120})</b>\s*,?\s*(?:the\s+)?(?<weight>\d+)(?:-|\s+)pound\s+(?<species>[^<(\[]+)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?is)<b\b[^>]*>(?<name>[^<]{1,120})</b>\s*(?:<br\s*/?>\s*|,?\s*(?:the\s+)?)(?<weight>\d+)(?:-|\s+)pound\s+(?<species>[^<(\[]+)", RegexOptions.CultureInvariant)]
     private static partial Regex FamiliarIdentityRegex();
 
     [GeneratedRegex(@"(?i)(?<name>[^,:\r\n]{1,80}),\s*the\s+(?<weight>\d+)(?:-|\s+)pound\s+(?<species>[^(\[\r\n]+)", RegexOptions.CultureInvariant)]
     private static partial Regex PlainFamiliarIdentityRegex();
+
+    [GeneratedRegex(@"(?i)[?&]action=unequip\b", RegexOptions.CultureInvariant)]
+    private static partial Regex UnequipActionRegex();
+
+    [GeneratedRegex(@"(?is)<a\b[^>]*[?&]action=equip\b[^>]*>.*?</a>", RegexOptions.CultureInvariant)]
+    private static partial Regex EquipActionLinkRegex();
 
     [GeneratedRegex(@"(?is)<img\b[^>]*descitem\s*\(\s*['""]?(?<desc>\d+)['""]?\s*\)[^>]*>", RegexOptions.CultureInvariant)]
     private static partial Regex DescItemImgRegex();
@@ -319,11 +454,14 @@ public static partial class KoLGearPageParser
     [GeneratedRegex(@"(?is)<a\b[^>]*descitem\s*\(\s*['""]?(?<desc>\d+)['""]?\s*\)[^>]*>(?<text>.*?)</a>", RegexOptions.CultureInvariant)]
     private static partial Regex DescItemLinkRegex();
 
-    [GeneratedRegex(@"(?i)(?:\bdata-itemid\s*=\s*['""]?|[?&]whichitem=)(?<id>\d+)\b", RegexOptions.CultureInvariant)]
-    private static partial Regex ExplicitItemIdRegex();
+    [GeneratedRegex(@"(?i)\bdata-itemid\s*=\s*['""]?(?<id>\d+)['""]?", RegexOptions.CultureInvariant)]
+    private static partial Regex DataItemIdRegex();
 
-    [GeneratedRegex(@"(?is)<b\b[^>]*>(?<name>[^<]{1,120})</b>\s*(?:</[^>]+>\s*)*[\(\[]?\s*<a\b[^>]*action=unequip", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?is)<b\b[^>]*>(?<name>[^<]{1,120})</b>\s*(?:</[^>]+>\s*)*[\(\[]?\s*<a\b[^>]*[?&]action=unequip\b", RegexOptions.CultureInvariant)]
     private static partial Regex EquippedBoldBeforeUnequipRegex();
+
+    [GeneratedRegex(@"(?is)<td\b[^>]*>(?<name>(?:(?!</?td\b|<a\b).){1,160}?)\s*(?:<font\b[^>]*>\s*)?[\(\[]?\s*<a\b[^>]*[?&]action=unequip\b", RegexOptions.CultureInvariant)]
+    private static partial Regex EquippedTdTextBeforeUnequipRegex();
 
     [GeneratedRegex(@"(?is)<select\b[^>]*\bname\s*=\s*(?:""whichoutfit""|'whichoutfit'|whichoutfit(?=[\s>]))[^>]*>(?<body>.*?)</select>", RegexOptions.CultureInvariant)]
     private static partial Regex OutfitSelectRegex();
@@ -333,6 +471,21 @@ public static partial class KoLGearPageParser
 
     [GeneratedRegex(@"(?i)\bvalue\s*=\s*(?:""(?<dq>[^""]*)""|'(?<sq>[^']*)'|(?<bare>[^\s>]+))", RegexOptions.CultureInvariant)]
     private static partial Regex ValueAttrRegex();
+
+    [GeneratedRegex(@"(?i)(?:Manage your Familiar|Current Familiar\s*:|Your Familiar-Gro|Your Terrarium|class\s*=\s*['""]?famlist|familiar\.php|don't have any familiars|no familiars in your terrarium)", RegexOptions.CultureInvariant)]
+    private static partial Regex TerrariumContextRegex();
+
+    [GeneratedRegex(@"(?i)(?:Manage your Familiar|Current Familiar\s*:|Your Familiar-Gro|Your Terrarium|class\s*=\s*['""]?famlist)", RegexOptions.CultureInvariant)]
+    private static partial Regex TerrariumStrongMarkerRegex();
+
+    [GeneratedRegex(@"(?i)(?:inv_equip\.php|inventory\.php\?which=2|Current Equipment|Your Equipment|Custom Outfits|whichoutfit|action=customoutfit|action=outfit)", RegexOptions.CultureInvariant)]
+    private static partial Regex EquipmentContextRegex();
+
+    [GeneratedRegex(@"(?i)(?:inv_equip\.php|Current Equipment|Custom Outfits|whichoutfit)", RegexOptions.CultureInvariant)]
+    private static partial Regex EquipmentStrongMarkerRegex();
+
+    [GeneratedRegex(@"(?i)(?:action\s*=\s*['""]?choice\.php|name\s*=\s*['""]?whichchoice|action\s*=\s*['""]?fight\.php|id\s*=\s*['""]?monname)", RegexOptions.CultureInvariant)]
+    private static partial Regex NonGearAdventurePageRegex();
 
     [GeneratedRegex(@"<[^>]+>", RegexOptions.CultureInvariant)]
     private static partial Regex TagRegex();
