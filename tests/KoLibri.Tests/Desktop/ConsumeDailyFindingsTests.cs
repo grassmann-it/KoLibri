@@ -424,6 +424,6 @@ public sealed class ConsumeDailyFindingsTests
         Assert.False(unknown.Overfills);
         Assert.Contains("not known", unknown.Message);
         Assert.True(InventoryActionPlanner.NeedsConfirmation(unknown));
-        Assert.Contains("Inebriety 10/?", new OrganState(0, 10, 0).Summary);
+        Assert.Equal("Fullness 0 · Inebriety 10 · Spleen 0", new OrganState(0, 10, 0).Summary);
     }
 }

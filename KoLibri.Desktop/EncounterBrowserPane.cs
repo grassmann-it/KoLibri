@@ -62,6 +62,7 @@ public sealed class EncounterBrowserPane : IDisposable
 
     public bool IsOperating => _operationCancellation is not null;
     public event Action? OperationChanged;
+    internal Func<CancellationToken, Task>? RefreshSidebarAfterOperationAsync { get; set; }
 
     public EncounterBrowserViewModel? Browser { get; private set; }
     public EncounterBrowserSessionViewModel? Session { get; private set; }
@@ -163,11 +164,7 @@ public sealed class EncounterBrowserPane : IDisposable
         }
         finally
         {
-            if (ReferenceEquals(_operationCancellation, pending))
-            {
-                _operationCancellation = null;
-                OperationChanged?.Invoke();
-            }
+            await CompleteOperationAsync(pending);
         }
     }
 
@@ -194,10 +191,23 @@ public sealed class EncounterBrowserPane : IDisposable
         }
         finally
         {
+            await CompleteOperationAsync(pending);
+        }
+    }
+
+    private async ValueTask CompleteOperationAsync(CancellationTokenSource pending)
+    {
+        if (!ReferenceEquals(_operationCancellation, pending)) return;
+        try
+        {
+            if (!_disposed && RefreshSidebarAfterOperationAsync is { } refresh) await refresh(pending.Token);
+        }
+        finally
+        {
             if (ReferenceEquals(_operationCancellation, pending))
             {
                 _operationCancellation = null;
-                OperationChanged?.Invoke();
+                if (!_disposed) OperationChanged?.Invoke();
             }
         }
     }

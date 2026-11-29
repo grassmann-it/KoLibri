@@ -164,7 +164,7 @@ public sealed class DesktopUxPackageTests : IDisposable
 
     // ---- charpane ----
     [Fact]
-    public void Charpane_shows_reported_organ_limits_and_familiar_name_and_marks_assumptions()
+    public void Charpane_shows_reported_organ_limits_and_familiar_name()
     {
         var reported = new Status("T", 1, 1, 1, Now)
         {
@@ -177,7 +177,7 @@ public sealed class DesktopUxPackageTests : IDisposable
         Assert.Equal("Spleen 1 / 25", s.Spleen);
         Assert.Equal("Fluffy · 30 lb", s.Familiar);
         var plain = CharpaneState.FromStatus(new Status("T", 1, 1, 1, Now) { Fullness = new global::KoLibri.OrganState(4, null), FamiliarId = 9 }, "Main", Now);
-        Assert.Equal("Fullness 4 / ?", plain.Fullness);
+        Assert.Equal("Fullness 4", plain.Fullness);
         Assert.Equal("Familiar #9", plain.Familiar);
     }
 

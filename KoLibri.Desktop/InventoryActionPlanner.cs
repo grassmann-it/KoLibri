@@ -24,11 +24,12 @@ public sealed record OrganState(int? Fullness, int? Inebriety, int? Spleen,
         _ => (null, null, "")
     };
 
-    /// <summary>"Fullness 3/15 · Inebriety 0/? · Spleen 5/15" with "?" for unobserved values and limits.</summary>
+    /// <summary>Shows each organ's fill and includes its limit when reported.</summary>
     public string Summary =>
-        $"Fullness {Show(Fullness)}/{Show(FullnessLimit)} · Inebriety {Show(Inebriety)}/{Show(InebrietyLimit)} · Spleen {Show(Spleen)}/{Show(SpleenLimit)}";
+        $"Fullness {Show(Fullness, FullnessLimit)} · Inebriety {Show(Inebriety, InebrietyLimit)} · Spleen {Show(Spleen, SpleenLimit)}";
 
-    private static string Show(int? value) => value?.ToString() ?? "?";
+    private static string Show(int? value, int? limit)
+        => limit is > 0 ? $"{value?.ToString() ?? "?"}/{limit}" : value?.ToString() ?? "?";
 }
 
 /// <summary>Outcome of checking a planned consume against the organ limit.</summary>

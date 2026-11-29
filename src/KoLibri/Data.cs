@@ -93,6 +93,9 @@ namespace KoLibri
         public ItemInfo? Item(ItemRef item) => _catalog.Value.ItemsById.TryGetValue(item.Id, out var info) ? info : null;
         public ItemInfo? FindItem(string name)
             => string.IsNullOrWhiteSpace(name) ? null : _catalog.Value.ItemsByName.TryGetValue(name.Trim(), out var info) ? info : null;
+        internal ItemInfo? FindPluralItem(string name)
+            => _catalog.Value.ItemsByPlural.TryGetValue(name, out var info) ? info
+                : name.EndsWith("s", StringComparison.OrdinalIgnoreCase) ? FindItem(name[..^1]) : null;
         public SkillInfo? Skill(SkillRef skill) => _catalog.Value.SkillsById.TryGetValue(skill.Id, out var info) ? info : null;
         public SkillInfo? FindSkill(string name)
             => string.IsNullOrWhiteSpace(name) ? null : _catalog.Value.SkillsByName.TryGetValue(name.Trim(), out var info) ? info : null;
@@ -111,6 +114,7 @@ namespace KoLibri
         {
             public Dictionary<int, ItemInfo> ItemsById { get; } = new();
             public Dictionary<string, ItemInfo> ItemsByName { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, ItemInfo> ItemsByPlural { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<int, SkillInfo> SkillsById { get; } = new();
             public Dictionary<string, SkillInfo> SkillsByName { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<int, LocationInfo> LocationsById { get; } = new();
@@ -145,6 +149,8 @@ namespace KoLibri
                     };
                     result.ItemsById.TryAdd(id, info);
                     result.ItemsByName.TryAdd(item.Name, info);
+                    if (!string.IsNullOrWhiteSpace(item.Plural) && !string.Equals(item.Plural, item.Name, StringComparison.OrdinalIgnoreCase))
+                        result.ItemsByPlural.TryAdd(item.Plural, info);
                 }
                 foreach (var skill in data.Skills.Where(s => !string.IsNullOrWhiteSpace(s.Name)))
                 {

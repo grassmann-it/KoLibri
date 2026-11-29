@@ -27,6 +27,8 @@ public sealed class DesktopManualAdventureHttpTests
 
             var start = await session.StartAdventureAsync(AdventureKit.Garden, browser);
             Assert.IsType<FightEncounter>(start?.Encounter);
+            Assert.NotNull(start!.RunId);
+            Assert.DoesNotContain(start.RunId, session.LastMessage);
             Assert.Null(await session.StartAdventureAsync(AdventureKit.Garden, browser)); // one open encounter at a time
             Assert.Single(kol.Posts());
 
@@ -57,6 +59,75 @@ public sealed class DesktopManualAdventureHttpTests
             var afterChoice = kol.Requests.SkipWhile(r => !(r.Method == "POST" && r.Path.StartsWith("/choice.php"))).Skip(1).ToArray();
             Assert.All(afterChoice, r => Assert.Equal("GET", r.Method));
             Assert.Contains(afterChoice, r => r.Path.StartsWith("/api.php?what=status"));
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task Loot_counts_inside_the_item_text_are_shown_once()
+    {
+        var root = Directory.CreateTempSubdirectory("kolibri-loot-");
+        try
+        {
+            var kol = new FakeKol().On("POST adventure.php", """
+                <html><body><b>Leaves</b><p>You acquire <b>2 inflammable leaves</b></p>
+                <p>You acquire an item: <b>334 scroll</b></p></body></html>
+                """);
+            var session = AdventureKit.Session(kol, root.FullName, out var accounts);
+            await using var accountLease = accounts;
+
+            var outcome = await session.StartAdventureAsync(AdventureKit.Garden, AdventureKit.Browser());
+
+            Assert.Collection(outcome!.Drops,
+                drop => Assert.Equal((11341, "inflammable leaves", 2), (drop.Item.Id, drop.Name, drop.Quantity)),
+                drop => Assert.Equal(("334 scroll", 1), (drop.Name, drop.Quantity)));
+            Assert.Contains("Loot: 2 × inflammable leaves, 1 × 334 scroll", session.LastEncounterSummary);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("You acquire items: <b>334 scrolls (2)</b>")]
+    [InlineData("You acquire <b>334 scrolls (2)</b>")]
+    public async Task Loot_with_a_trailing_quantity_preserves_a_numeric_item_name(string acquisition)
+    {
+        var root = Directory.CreateTempSubdirectory("kolibri-loot-");
+        try
+        {
+            var kol = new FakeKol().On("POST adventure.php", $"<html><body><b>Scrolls</b><p>{acquisition}</p></body></html>");
+            var session = AdventureKit.Session(kol, root.FullName, out var accounts);
+            await using var accountLease = accounts;
+
+            var outcome = await session.StartAdventureAsync(AdventureKit.Garden, AdventureKit.Browser());
+
+            var drop = Assert.Single(outcome!.Drops);
+            Assert.Equal((547, "334 scrolls", 2), (drop.Item.Id, drop.Name, drop.Quantity));
+            Assert.Contains("Loot: 2 × 334 scrolls", session.LastEncounterSummary);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task A_plural_drop_satisfies_the_item_id_condition_on_the_first_turn()
+    {
+        var root = Directory.CreateTempSubdirectory("kolibri-loot-goal-");
+        try
+        {
+            var kol = new FakeKol().On("GET api.php?what=inventory", "{}");
+            kol.On("POST adventure.php", (_, _) =>
+            {
+                kol.StatusAdventures--;
+                return FakeKol.Html("<html><body><b>Scrolls</b><p>You acquire <b>2 334 scrolls</b></p></body></html>");
+            });
+            var session = AdventureKit.Session(kol, root.FullName, out var accounts);
+            await using var accountLease = accounts;
+
+            var outcome = await session.RunTurnsAsync(AdventureKit.Browser(), AdventureKit.Garden, 2, "547");
+
+            var drop = Assert.Single(outcome!.Drops);
+            Assert.Equal((547, "334 scrolls", 2), (drop.Item.Id, drop.Name, drop.Quantity));
+            Assert.Equal(nameof(BoundedAdventureRunStopReason.ConditionsSatisfied), outcome.StopReason);
+            Assert.Equal("/adventure.php", Assert.Single(kol.Posts()).Path);
         }
         finally { root.Delete(recursive: true); }
     }

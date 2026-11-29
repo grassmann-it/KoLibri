@@ -28,11 +28,12 @@ public static class DropTracker
     /// there is one and falls back to the plain text otherwise.
     /// </summary>
     private static readonly Regex AcquirePattern = new(
-        @"You acquire(?:(?: an item|\s+items?)?:\s*|\s+(?=<[bi]>))(?:<b>(?<bold>[^<]*)</b>|<i>(?<italic>[^<]*)</i>|(?<plain>[^<\r\n]+))",
+        @"You acquire(?:(?:(?<single> an item)|\s+items?)?:\s*|\s+(?=<[bi]>))(?:<b>(?<bold>[^<]*)</b>|<i>(?<italic>[^<]*)</i>|(?<plain>[^<\r\n]+))",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
-    private static readonly Regex QuantityPattern = new(
-        @"(?:^\s*(?<quantity>\d+)\s+|\s*\((?<quantity>\d+)\)\s*$)",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex LeadingQuantityPattern = new(
+        @"^(?<quantity>[0-9,]+)\s+(?=\S)", RegexOptions.Compiled);
+    private static readonly Regex TrailingQuantityPattern = new(
+        @"\s*\((?<quantity>[0-9,]+)\)$", RegexOptions.Compiled);
     private static readonly Regex TagPattern = new(
         @"<[^>]+>",
         RegexOptions.Compiled);
@@ -48,22 +49,31 @@ public static class DropTracker
                 : match.Groups["italic"].Success ? match.Groups["italic"].Value
                 : match.Groups["plain"].Value;
             raw = TagPattern.Replace(raw, " ");
-            raw = WebUtility.HtmlDecode(raw);
-            var quantity = 1;
-            var quantityMatch = QuantityPattern.Match(raw);
-            if (quantityMatch.Success
-                && int.TryParse(quantityMatch.Groups["quantity"].Value,
-                    NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
-            {
-                quantity = parsed;
-                raw = QuantityPattern.Replace(raw, " ");
-            }
-            var name = raw.Trim();
-            if (name.Length == 0) continue;
-            drops.Add(new QuestDrop { ItemName = name, Quantity = quantity });
+            var (name, quantity) = SplitTrailingQuantity(WebUtility.HtmlDecode(raw).Trim());
+            if (quantity is null && !match.Groups["single"].Success)
+                (name, quantity) = SplitLeadingQuantity(name);
+            if (name.Length > 0) drops.Add(new QuestDrop { ItemName = name, Quantity = quantity ?? 1 });
         }
         return drops;
     }
+
+    internal static (string Name, int? Quantity) SplitLeadingQuantity(string name)
+    {
+        var match = LeadingQuantityPattern.Match(name);
+        var quantity = ReadQuantity(match);
+        return quantity is null ? (name, null) : (name[match.Length..], quantity);
+    }
+
+    internal static (string Name, int? Quantity) SplitTrailingQuantity(string name)
+    {
+        var match = TrailingQuantityPattern.Match(name);
+        var quantity = ReadQuantity(match);
+        return quantity is null ? (name, null) : (name[..match.Index].TrimEnd(), quantity);
+    }
+
+    private static int? ReadQuantity(Match match)
+        => int.TryParse(match.Groups["quantity"].Value, NumberStyles.AllowThousands, CultureInfo.InvariantCulture,
+            out var quantity) && quantity > 0 ? quantity : null;
 
     /// <summary>Counts how many of the named item the drops hold. The
     /// comparison ignores case and the item's plural "s", because KoL uses

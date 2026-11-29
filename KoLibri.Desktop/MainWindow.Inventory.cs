@@ -142,7 +142,7 @@ public partial class MainWindow : IInventoryItemActions
                     ? $"{kind} {row.Name} failed after the request was sent, so it may have happened: {exception.Message} Refresh before repeating."
                     : $"{kind} {row.Name} failed: {exception.Message}", error: true);
             }
-        });
+        }, forceSidebarRefresh: consumable is not null);
     }
 
     private async Task RunInventoryEquipAsync(ItemMenuTarget item, string slotName)

@@ -55,6 +55,7 @@
           <Button x:Name="SignInButton"
                   Classes="primary"
                   Content="Sign in"
+                  IsVisible="False"
                   Click="SignInClick"
                   AutomationProperties.Name="Sign in to the selected account" />
           <Button x:Name="GlobalRefreshButton"
@@ -273,8 +274,8 @@
                 </ListBox.ItemTemplate>
               </ListBox>
               <WrapPanel>
-                <Button x:Name="KoLmailSave" Content="Save selected message" Click="SaveKoLmailClick" />
-                <Button x:Name="KoLmailDelete" Content="Delete selected message" Click="DeleteKoLmailClick" />
+                <Button x:Name="KoLmailSave" Content="Save selected message" IsEnabled="False" Click="SaveKoLmailClick" />
+                <Button x:Name="KoLmailDelete" Content="Delete selected message" IsEnabled="False" Click="DeleteKoLmailClick" />
                 <Button x:Name="KoLmailConfirmDelete" Content="Confirm deletion" IsVisible="False" Click="ConfirmDeleteKoLmailClick" />
               </WrapPanel>
               <Expander x:Name="KoLmailComposer" Header="Compose KoLmail">

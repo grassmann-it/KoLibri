@@ -237,7 +237,7 @@ public partial class MainWindow
         }
     }
 
-    /// <summary>Always-visible way to sign in: opens Settings with the Accounts group expanded.</summary>
+    /// <summary>Opens Settings with the Accounts group expanded when the active account needs to sign in.</summary>
     private async void SignInClick(object? sender, RoutedEventArgs e) => await StartSignInAsync();
 
     /// <summary>Opens the Accounts group; after a successful sign-in the page the user came from (e.g. Browser) reopens.</summary>
