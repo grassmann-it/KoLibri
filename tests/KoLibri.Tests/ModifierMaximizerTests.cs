@@ -433,10 +433,11 @@ public sealed class ModifierMaximizerTests
             Assert.Equal(ActionStatus.Done, (await session.Character.EquipAsync(2624, EquipSlot.Hat)).Status);
             Assert.Equal(ActionStatus.Done, (await session.Character.UnequipAsync(EquipSlot.Hat)).Status);
 
-            // Incompatible slot rejected before sending any request.
+            // Incompatible slot and unknown catalog item ID rejected before sending any request.
             var postsBefore = okKol.Count("POST", "inv_equip.php");
             await Assert.ThrowsAsync<ArgumentException>(() => session.Character.EquipAsync(2624, EquipSlot.Pants));
             await Assert.ThrowsAsync<ArgumentException>(() => session.Character.EquipAsync(1, EquipSlot.OffHand));
+            await Assert.ThrowsAsync<ArgumentException>(() => session.Character.EquipAsync(999999, EquipSlot.Pants));
             Assert.Equal(postsBefore, okKol.Count("POST", "inv_equip.php"));
         }
     }
@@ -610,5 +611,25 @@ public sealed class ModifierMaximizerTests
         var fallbackRes = ModifierMaximizer.Maximize(catalog, buffedFallbackStatus, EmptyEquipment(), Inv((2624, "bat hat", 1)), ModifierGoal.ItemDrop);
         Assert.Null(fallbackRes.ProposedSlots[EquipSlot.Hat]);
         Assert.Empty(fallbackRes.Changes);
+    }
+
+    [Fact]
+    public void Worn_accessory_with_unknown_base_stat_is_preserved_without_equipping_extra_copies()
+    {
+        var catalog = BuildCatalog(
+            items: [Item(1293, "lucky rabbit's foot", "accessory")],
+            equipment: [new MafiaEquipmentRecord { ItemId = "1293", Name = "lucky rabbit's foot", RequirementStat = "Mys", RequirementValue = 10 }],
+            modifiers: [Mod("lucky rabbit's foot", "Item Drop: +7")]);
+
+        var unknownMysStatus = new Status("Tester", 13, 5000, 40, Now) { Mysticality = null };
+        var current = EmptyEquipment((EquipSlot.Accessory1, 1293));
+        // Wearing 1 copy + 1 extra copy in inventory: keep the worn copy (score 7), do NOT equip the extra copy from inventory.
+        var res = ModifierMaximizer.Maximize(catalog, unknownMysStatus, current, Inv((1293, "lucky rabbit's foot", 1)), ModifierGoal.ItemDrop);
+        Assert.Equal(new ItemRef(1293), res.ProposedSlots[EquipSlot.Accessory1]);
+        Assert.Null(res.ProposedSlots[EquipSlot.Accessory2]);
+        Assert.Equal(7m, res.CurrentScore);
+        Assert.Equal(7m, res.ProposedScore);
+        Assert.Empty(res.Changes);
+        Assert.Empty(res.OrderedSteps);
     }
 }

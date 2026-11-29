@@ -362,7 +362,7 @@ public sealed class GearViewModel : INotifyPropertyChanged
             ActionResult outcome;
             try
             {
-                outcome = await executeStep(step, cancellationToken).ConfigureAwait(false);
+                outcome = await executeStep(step, cancellationToken);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {

@@ -122,8 +122,8 @@ namespace KoLibri
             var info = Item(item);
             if (info is null)
             {
-                error = null;
-                return true;
+                error = $"Item #{item.Id} is not in the KoLmafia catalog; its compatible equipment slot cannot be verified.";
+                return false;
             }
             var allowed = AllowedSlotsFor(info.PrimaryUses);
             if (allowed.Contains(slot))

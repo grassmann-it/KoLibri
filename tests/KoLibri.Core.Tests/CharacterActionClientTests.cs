@@ -659,6 +659,24 @@ public sealed class CharacterActionClientTests
         const string emptyEquipment = "<html><body><b>Current Equipment:</b><form action=\"inv_equip.php\"><p>You have no outfits yet.</p></form></body></html>";
         Assert.Empty(KoLGearPageParser.ParseFamiliars(emptyTerrarium));
         Assert.Empty(KoLGearPageParser.ParseOutfits(emptyEquipment));
+
+        // Fight page containing a generic top-bar link to inventory.php?which=2 must throw, never return [].
+        const string fightWithNavLink = """<html><body><a href="inventory.php?which=2">Equipment</a><form action="fight.php"><b>Combat!</b></form></body></html>""";
+        Assert.Throws<KoLHtmlResponseException>(() => KoLGearPageParser.ParseOutfits(fightWithNavLink));
+
+        // Entity-encoded &amp;action=equip candidate link in the same cell as [unequip] must not shadow the equipped item.
+        const string cellWithEncodedEquipAndUnequip = """
+            <html><body><b>Current Familiar:</b><table><tr>
+              <td><img onClick="fam(15)"></td>
+              <td><b>Sparkles</b>, the 20-pound Baby Gravy Fairy</td>
+              <td><a href="familiar.php?pwd=abc&amp;action=equip&amp;whichitem=999">equip wrong</a>
+                  <b>amulet coin</b> [<a href="familiar.php?pwd=abc&amp;action=unequip&amp;famid=15">unequip</a>]</td>
+            </tr></table></body></html>
+            """;
+        var parsed = KoLGearPageParser.ParseFamiliars(cellWithEncodedEquipAndUnequip);
+        var fam = Assert.Single(parsed);
+        Assert.Equal("amulet coin", fam.EquippedItemName);
+        Assert.NotEqual(999, fam.EquippedItemId);
     }
 
     private sealed class PostThenFailHandler : HttpMessageHandler

@@ -323,4 +323,17 @@ public sealed class CliGearTests : IDisposable
         Assert.Equal("Done", results[0].GetProperty("status").GetString());
         Assert.Equal("Error", results[1].GetProperty("status").GetString());
     }
+
+    [Fact]
+    public async Task Equip_rejects_unknown_numeric_item_id_with_explicit_slot_without_posting()
+    {
+        var (pCode, _, pErr) = await RunAsync("equip", "--role", "main", "--item", "999999", "--slot", "pants");
+        Assert.NotEqual(0, pCode);
+        Assert.Contains("catalog", pErr, StringComparison.OrdinalIgnoreCase);
+
+        var (eCode, _, eErr) = await RunAsync("equip", "--role", "main", "--item", "999999", "--slot", "pants", "--execute");
+        Assert.NotEqual(0, eCode);
+        Assert.Contains("catalog", eErr, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(_kol.Requests);
+    }
 }

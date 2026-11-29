@@ -354,7 +354,7 @@ public partial class MainWindow
         {
             var session = await _live.RequireSessionAsync(role, "maximize equipment", token);
             var snapshot = await DesktopCharacterActions.ReadAsync(session, token);
-            if (!ReferenceEquals(inventory, _inventory) || role != _selectedRole) return;
+            if (!ReferenceEquals(inventory, _inventory) || role != _selectedRole || _gear.SelectedGoal.Goal != goal) return;
 
             RenderCharacterEquipment(snapshot);
             _gear.SetFamiliarItems(snapshot.Inventory, _catalog);
@@ -385,6 +385,7 @@ public partial class MainWindow
             var baseline = await DesktopCharacterActions.ReadAsync(session, token);
             if (!ReferenceEquals(inventory, _inventory) || role != _selectedRole) return;
             if (!ReferenceEquals(plannedResult, _gear.LastMaximizerResult)
+                || plannedResult.Goal != _gear.SelectedGoal.Goal
                 || !_gear.MatchesPreviewBaseline(baseline.Status, baseline.Equipment))
             {
                 const string staleMessage = "Equipment or active familiar changed since preview. Run Maximize preview again.";

@@ -493,9 +493,11 @@ public static partial class ModifierMaximizer
         var ids = new HashSet<int>();
         foreach (var cand in pool.Values)
         {
-            if (cand.MaxUsable <= 0 || !cand.MeetsStats) continue;
+            if (cand.MaxUsable <= 0) continue;
+            var isWorn = wornSet.Contains(cand.ItemId);
+            if (!cand.MeetsStats && !isWorn) continue;
             if (!HasPrimaryUse(cand.MafiaItem, "accessory")) continue;
-            if (cand.Score > 0m || (cand.Score == 0m && wornSet.Contains(cand.ItemId)))
+            if (cand.Score > 0m || (cand.Score == 0m && isWorn))
                 ids.Add(cand.ItemId);
         }
 
@@ -958,11 +960,12 @@ public static partial class ModifierMaximizer
         {
             if (!pool.TryGetValue(id, out var cand)) continue;
             var alreadyUsed = reservedCounts?.GetValueOrDefault(id) ?? 0;
-            var remainingAllowed = Math.Max(0, cand.MaxUsable - alreadyUsed);
+            var worn = wornCounts.GetValueOrDefault(id);
+            var usableCap = cand.MeetsStats ? cand.MaxUsable : Math.Min(cand.MaxUsable, worn);
+            var remainingAllowed = Math.Max(0, usableCap - alreadyUsed);
             var limit = Math.Min(3, remainingAllowed);
             if (limit <= 0) continue;
 
-            var worn = wornCounts.GetValueOrDefault(id);
             for (var i = 0; i < limit; i++)
             {
                 var isWornCopy = i < worn;

@@ -745,7 +745,9 @@ internal static partial class KolibriCli
     private static void ValidateSlotCompatibility(
         int itemId, string itemName, EquipSlot targetSlot, IReadOnlyList<EquipSlot> allowedSlots, bool foundInCatalog)
     {
-        if (!foundInCatalog) return;
+        if (!foundInCatalog)
+            throw new ArgumentException(
+                $"Item #{itemId.ToString(CultureInfo.InvariantCulture)} is not in the KoLmafia catalog; its compatible equipment slot cannot be verified.");
         if (allowedSlots.Contains(targetSlot)) return;
         var allowedText = allowedSlots.Count == 0
             ? "none (item is not equippable)"

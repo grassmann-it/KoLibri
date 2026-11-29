@@ -263,7 +263,7 @@ public static partial class KoLGearPageParser
             return (null, null);
 
         // Narrow to the actual equipment block/cell containing action=unequip so unrelated links or equip actions are excluded.
-        var scope = ExtractEquipmentScope(fragment) ?? fragment;
+        var scope = NormalizeHtmlEntitiesInQueries(ExtractEquipmentScope(fragment) ?? fragment);
         scope = EquipActionLinkRegex().Replace(scope, " ");
 
         int? itemId = null;
@@ -478,13 +478,13 @@ public static partial class KoLGearPageParser
     [GeneratedRegex(@"(?i)(?:Manage your Familiar|Current Familiar\s*:|Your Familiar-Gro|Your Terrarium|class\s*=\s*['""]?famlist)", RegexOptions.CultureInvariant)]
     private static partial Regex TerrariumStrongMarkerRegex();
 
-    [GeneratedRegex(@"(?i)(?:inv_equip\.php|inventory\.php\?which=2|Current Equipment|Your Equipment|Custom Outfits|whichoutfit|action=customoutfit|action=outfit)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?i)(?:inv_equip\.php|Current Equipment|Your Equipment|Custom Outfits|whichoutfit|action=customoutfit|action=outfit)", RegexOptions.CultureInvariant)]
     private static partial Regex EquipmentContextRegex();
 
     [GeneratedRegex(@"(?i)(?:inv_equip\.php|Current Equipment|Custom Outfits|whichoutfit)", RegexOptions.CultureInvariant)]
     private static partial Regex EquipmentStrongMarkerRegex();
 
-    [GeneratedRegex(@"(?i)(?:action\s*=\s*['""]?choice\.php|name\s*=\s*['""]?whichchoice|action\s*=\s*['""]?fight\.php|id\s*=\s*['""]?monname)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?i)(?:action\s*=\s*['""]?choice\.php|name\s*=\s*['""]?whichchoice|action\s*=\s*['""]?fight\.php|fight\.php\b|id\s*=\s*['""]?monname)", RegexOptions.CultureInvariant)]
     private static partial Regex NonGearAdventurePageRegex();
 
     [GeneratedRegex(@"<[^>]+>", RegexOptions.CultureInvariant)]
