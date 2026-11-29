@@ -61,6 +61,9 @@ Arbitrage, price reports and shop CRM are hidden by default and not part of the 
 kolibri --experimental arbitrage plan --role mallbot --item 10881        # read-only plan against the resale reference
 kolibri --experimental arbitrage buy  --role mallbot --item 10881        # plan plus preview of every purchase, sends nothing
 kolibri --experimental arbitrage buy  --role mallbot --item 10881 --execute --approval-token TOKEN
+kolibri --experimental arbitrage scan --role mallbot                     # read-only scan of own shop + optional watchlist
+kolibri --experimental arbitrage scan --role mallbot --auto-buy          # preview every qualifying buy, sends nothing
+kolibri --experimental arbitrage scan --role mallbot --auto-buy --execute --approval-token TOKEN
 kolibri --experimental pricegun --item 10881
 kolibri --experimental crm --role mallbot
 kolibri --experimental reprice --role mallbot --item 10881
@@ -68,6 +71,52 @@ kolibri --experimental reprice --role mallbot --item 10881
 
 `arbitrage buy` buys only up to `reference x (1 - margin)` (default margin 10 %), stays inside `--budget` and
 `--reserve`, sends at most one purchase POST per step and never retries an unclear step.
+
+`arbitrage scan` scans your own shop listings plus an optional watchlist (`--watchlist PATH`, or
+`scan-watchlist.txt` in the KoLibri state directory; one positive item ID per line, `#` comments and blank lines
+ignored). It compares live foreign Mall offers against the trailing 30-day Pricegun median (excluding sales at or below
+the cheapest offer so 100-Meat lure listings do not skew the reference), excludes your own stores (`mallbot` and `main`,
+by ID and player name), and respects per-day `purchaseLimit` caps.
+
+Flags and defaults for `arbitrage scan`:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--role main\|mallbot` | `mallbot` | Account used for shop universe, live Meat and purchases |
+| `--watchlist PATH` | `<stateDir>/scan-watchlist.txt` | Optional extra item IDs (if explicitly given, file must exist) |
+| `--max-ratio R` | `0.5` | Buy only up to `floor(reference30d * R)` (`0 < R <= 1`) |
+| `--min-sales N` | `8` | Minimum qualifying Pricegun sales in the last 30 days (`>= 1`) |
+| `--max-units-per-item N` | Item's `sales30d` | Optional upper cap on units per item (`>= 1`) |
+| `--item-budget-percent P` | `5` | Max spend per item as `%` of live start Meat (`0 < P <= 100`) |
+| `--day-budget-percent P` | `15` | Max spend per KoL day (03:30 UTC rollover) as `%` of day-start Meat (`0 < P <= 100`) |
+| `--reserve-percent P` | `50` | Never drop below `P %` of start Meat (`0 <= P < 100`) |
+| `--min-profit M` | `50000` | Minimum expected Meat profit per item and run (`>= 0`) |
+| `--tax P` | `0` | Mall tax percentage subtracted from the resale reference (`0 <= P <= 50`) |
+| `--auto-buy` | off | Preview qualifying buys (read-only unless combined with `--execute`) |
+| `--execute --approval-token TOKEN` | off | Execute purchases (requires `--auto-buy` and valid approval token) |
+| `--refresh` | off | Bypass read caches when fetching shop and Mall offers |
+
+Safety rules for `arbitrage scan`:
+- Without `--auto-buy`, or with `--auto-buy` alone, the command is strictly read-only (writes neither purchases nor
+  `arbitrage-day-meat.json` nor `audit.jsonl`).
+- `--execute` requires `--auto-buy` and a valid `--approval-token` (checked before any HTTP request; exit code `2` on
+  invalid flags/options/token).
+- Every live purchase runs through the same `ItemArbitrageExecutor` path as `arbitrage buy`: fresh Mall/Meat re-quote
+  before every POST (price rise or missing offer skips with 0 Meat spent), cross-process daily budget in
+  `arbitrage-ledger.json` + day-start Meat anchor in `arbitrage-day-meat.json` (both rolling over at 03:30 UTC), and
+  hash-chained logging to `<stateDir>/audit.jsonl`.
+- If any purchase returns `Unclear`, remaining items are stopped immediately without retry and the command exits with
+  code `4` (`3` if a guard/refusal/rejection blocked execution with zero purchases, `0` otherwise).
+- `stdout` is always pure JSON; each confirmed purchase prints one compact `PURCHASE ...` line to `stderr`.
+
+Example cron entry (set up by you with `crontab -e`, after running `kolibri agent-mode allow` once in a real terminal
+if you want unattended execution, and storing your approval token in a `0600` file):
+
+```cron
+# Every 30 minutes: read-only scan first to observe; add --auto-buy --execute once satisfied
+*/30 * * * * TOKEN="$(cat ~/.config/kolibri-approval-token)" && /usr/local/bin/kolibri --experimental arbitrage scan --role mallbot --auto-buy --execute --approval-token "$TOKEN" >> ~/.local/share/KoLibri/scan-reports.jsonl 2>> ~/.local/share/KoLibri/scan-purchases.log
+```
+
 `reprice` reports suggested prices against the mall floor. `compare` runs the report for specified items.
 
 ### Relay browser (debugging)

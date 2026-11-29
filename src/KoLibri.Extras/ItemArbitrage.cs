@@ -119,15 +119,23 @@ public sealed class ItemArbitrageExecutor
     /// Checks every step against fresh reads. Sends nothing. The steps of one run are counted together: a later
     /// step is checked against the budget as if the earlier ready steps were bought.
     /// </summary>
-    public async Task<ArbitrageRunResult> PreviewAsync(ItemArbitragePlan plan, CancellationToken cancellationToken = default)
+    public Task<ArbitrageRunResult> PreviewAsync(ItemArbitragePlan plan, CancellationToken cancellationToken = default)
+        => PreviewAsync(plan, alreadyPlannedInRun: 0, cancellationToken);
+
+    /// <summary>
+    /// Checks every step against fresh reads, carrying <paramref name="alreadyPlannedInRun"/> from earlier items in
+    /// the same preview run so both the daily budget and the meat reserve reflect cumulative planned spending.
+    /// </summary>
+    public async Task<ArbitrageRunResult> PreviewAsync(ItemArbitragePlan plan, long alreadyPlannedInRun, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(plan);
+        ArgumentOutOfRangeException.ThrowIfNegative(alreadyPlannedInRun);
         var results = new List<ArbitrageStepResult>();
-        long plannedInRun = 0;
+        long plannedInRun = alreadyPlannedInRun;
         foreach (var step in plan.Steps)
         {
             var problem = await CheckAsync(step, plannedInRun, cancellationToken).ConfigureAwait(false);
-            if (problem is null) plannedInRun += step.Total;
+            if (problem is null) plannedInRun = checked(plannedInRun + step.Total);
             results.Add(problem is null
                 ? new(step, ArbitrageStepStatus.Previewed, step.Quantity, 0, "Ready; nothing sent.", Array.Empty<string>())
                 : new(step, ArbitrageStepStatus.NotSent, 0, 0, problem.Value.Message, new[] { problem.Value.Reason }));
@@ -176,7 +184,10 @@ public sealed class ItemArbitrageExecutor
             return ("PriceChanged", string.Create(CultureInfo.InvariantCulture, $"The price moved from {step.UnitPrice:N0} to {listing.UnitPrice:N0}; nothing was sent."));
         if (listing.QuantityKnown && listing.Quantity < step.Quantity) return ("InsufficientStock", "Not enough stock left.");
         var status = await _session.Character.GetStatusAsync(refresh: true, ct).ConfigureAwait(false);
-        if (status.Meat - step.Total < _settings.MeatReserve)
+        long remainingAfterStep;
+        try { remainingAfterStep = checked(status.Meat - plannedInRun - step.Total); }
+        catch (OverflowException) { remainingAfterStep = -1; }
+        if (remainingAfterStep < _settings.MeatReserve)
             return ("MeatReserve", string.Create(CultureInfo.InvariantCulture, $"Buying would leave less than the reserve of {_settings.MeatReserve:N0} meat."));
         bool fits;   // own open reservations and the earlier steps of this preview count too
         try { fits = checked(_ledger.CountedToday(_account) + plannedInRun + step.Total) <= _settings.Budget; }

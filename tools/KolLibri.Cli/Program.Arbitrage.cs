@@ -1,9 +1,22 @@
 using System.Globalization;
 using KoLibri;
 using KoLibri.Extras;
+using KoLibri.Safety;
 
 internal static partial class KolibriCli
 {
+    private static readonly string[] ArbitrageScanValueOptions =
+    [
+        "--role", "--watchlist", "--max-ratio", "--min-sales", "--max-units-per-item",
+        "--item-budget-percent", "--day-budget-percent", "--reserve-percent",
+        "--min-profit", "--tax", "--approval-token"
+    ];
+
+    private static readonly string[] ArbitrageScanFlags =
+    [
+        "--auto-buy", "--execute", "--refresh"
+    ];
+
     /// <summary>Live Meat or an error: a cached value must never decide a purchase.</summary>
     private static async Task<long> FreshMeatAsync(KolibriSession session, CancellationToken ct)
         => (await session.Character.GetStatusAsync(refresh: true, ct).ConfigureAwait(false)).Meat;
@@ -15,6 +28,7 @@ internal static partial class KolibriCli
         {
             "plan" => await ArbitragePlanOrBuyAsync(args[1..], buy: false),
             "buy" => await ArbitragePlanOrBuyAsync(args[1..], buy: true),
+            "scan" => await ArbitrageScanAsync(args[1..]),
             _ => Fail($"Unknown arbitrage command: {args[0]}")
         };
     }
@@ -27,6 +41,279 @@ internal static partial class KolibriCli
         w.WriteLine("                 [--tax PERCENT] [--reserve N] [--units N] [--reference-price N] [--refresh]   (read-only)");
         w.WriteLine("  arbitrage buy  ...same options... [--execute --approval-token TOKEN] [--then list --price N | --then send-to main]");
         w.WriteLine("                 without --execute: plan plus a preview of every purchase; nothing is sent");
+        w.WriteLine("  arbitrage scan [--role mallbot] [--watchlist PATH] [--max-ratio 0.5] [--min-sales 8]");
+        w.WriteLine("                 [--max-units-per-item N] [--item-budget-percent 5] [--day-budget-percent 15]");
+        w.WriteLine("                 [--reserve-percent 50] [--min-profit 50000] [--tax 0] [--refresh]");
+        w.WriteLine("                 [--auto-buy [--execute --approval-token TOKEN]]");
+        w.WriteLine("                 default: read-only scan; --auto-buy without --execute: preview; --auto-buy --execute: buy");
+    }
+
+    private static double StrictDouble(string[] args, string name, double fallback)
+    {
+        var text = StrictOptions.Value(args, name);
+        if (text is null) return fallback;
+        var cleaned = text.Replace("_", "", StringComparison.Ordinal);
+        if (!double.TryParse(cleaned, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value))
+            throw new ArgumentException($"{name} must be a finite number, got '{text}'.");
+        return value;
+    }
+
+    private static long StrictLongClean(string[] args, string name, long fallback, long min, long max)
+    {
+        var text = StrictOptions.Value(args, name);
+        if (text is null) return fallback;
+        var cleaned = text.Replace("_", "", StringComparison.Ordinal);
+        if (!long.TryParse(cleaned, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value))
+            throw new ArgumentException($"{name} must be a whole number, got '{text}'.");
+        if (value < min || value > max)
+            throw new ArgumentException($"{name} must be between {min} and {max}, got {value}.");
+        return value;
+    }
+
+    private static int? StrictOptionalInt(string[] args, string name, int min, int max)
+    {
+        var text = StrictOptions.Value(args, name);
+        if (text is null) return null;
+        var cleaned = text.Replace("_", "", StringComparison.Ordinal);
+        if (!int.TryParse(cleaned, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value))
+            throw new ArgumentException($"{name} must be a whole number, got '{text}'.");
+        if (value < min || value > max)
+            throw new ArgumentException($"{name} must be between {min} and {max}, got {value}.");
+        return value;
+    }
+
+    private static async Task<int> ArbitrageScanAsync(string[] args)
+    {
+        if (args.Length > 0 && IsHelp(args[0]))
+        {
+            PrintArbitrageHelp();
+            return 0;
+        }
+
+        StrictOptions.Only(args, ArbitrageScanValueOptions, ArbitrageScanFlags);
+
+        var role = ParseRole(StrictOptions.Value(args, "--role") ?? "mallbot");
+        var watchlistPath = StrictOptions.Value(args, "--watchlist");
+        var scanOptions = new ArbitrageScanOptions
+        {
+            MaxRatio = StrictDouble(args, "--max-ratio", ArbitrageScanOptions.DefaultMaxRatio),
+            MinSales = StrictOptions.Int(args, "--min-sales", ArbitrageScanOptions.DefaultMinSales, 1, int.MaxValue),
+            MaxUnitsPerItem = StrictOptionalInt(args, "--max-units-per-item", 1, int.MaxValue),
+            ItemBudgetPercent = StrictDouble(args, "--item-budget-percent", ArbitrageScanOptions.DefaultItemBudgetPercent),
+            DayBudgetPercent = StrictDouble(args, "--day-budget-percent", ArbitrageScanOptions.DefaultDayBudgetPercent),
+            ReservePercent = StrictDouble(args, "--reserve-percent", ArbitrageScanOptions.DefaultReservePercent),
+            MinProfit = StrictLongClean(args, "--min-profit", ArbitrageScanOptions.DefaultMinProfit, 0, long.MaxValue),
+            MallTaxPercent = StrictDouble(args, "--tax", ArbitrageScanOptions.DefaultMallTaxPercent)
+        };
+        scanOptions.Validate();
+
+        var autoBuy = HasFlag(args, "--auto-buy");
+        var execute = HasFlag(args, "--execute");
+        var refresh = HasFlag(args, "--refresh");
+        var token = StrictOptions.Value(args, "--approval-token");
+
+        if (execute && !autoBuy)
+            throw new ArgumentException("--execute requires --auto-buy on 'arbitrage scan'. Nothing was sent.");
+        if (execute && !await AgentGuard.ApprovalTokenValidAsync(token).ConfigureAwait(false))
+            throw new ArgumentException("The supplied approval token is missing or does not match the stored approval token. Nothing was sent.");
+
+        var stateDir = ConfiguredStateDirectory ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoLibri");
+        var (watchlistIds, _) = ArbitrageWatchlist.LoadOptional(watchlistPath, stateDir);
+
+        var auditPath = Path.Combine(stateDir, "audit.jsonl");
+        using var auditJournal = execute ? new AuditJournal(auditPath) : null;
+
+        var (client, session) = await OpenAsync(role, auditJournal).ConfigureAwait(false);
+        await using var _ = client;
+        await using var __ = session;
+        auditJournal?.Attach(session.Events);
+
+        var effectiveStateDir = client.Options.StateDirectory ?? stateDir;
+        var effectiveAuditPath = Path.Combine(effectiveStateDir, "audit.jsonl");
+
+        var ct = CancellationToken.None;
+        var status = await session.Character.GetStatusAsync(refresh: true, ct).ConfigureAwait(false);
+        var startMeat = status.Meat;
+
+        var accounts = await client.Accounts.ListAsync(ct).ConfigureAwait(false);
+        var ownStoreIds = new HashSet<int>(accounts.Where(a => a.PlayerId.HasValue).Select(a => a.PlayerId!.Value));
+        if (session.Account.PlayerId is { } sessionPlayerId) ownStoreIds.Add(sessionPlayerId);
+        var ownStoreIdStrings = ownStoreIds.Select(id => id.ToString(CultureInfo.InvariantCulture)).ToHashSet(StringComparer.Ordinal);
+        var ownStoreNames = new HashSet<string>(
+            accounts.Select(a => a.PlayerName)
+                .Append(session.Account.PlayerName)
+                .Append(status.PlayerName)
+                .Where(n => !string.IsNullOrWhiteSpace(n)),
+            StringComparer.OrdinalIgnoreCase);
+
+        var clock = ClockOverride ?? TimeProvider.System;
+        var accountKey = role.ToString();
+        var ledger = new ArbitrageSpendLedger(Path.Combine(effectiveStateDir, "arbitrage-ledger.json"), clock);
+        var spentToday = ledger.CountedToday(accountKey);
+        var dayMeatStore = new ArbitrageDayMeatStore(Path.Combine(effectiveStateDir, ArbitrageDayMeatStore.DefaultFileName), clock);
+        var dayStartMeat = dayMeatStore.GetOrRecord(accountKey, startMeat, spentToday, persist: execute);
+
+        var universe = await ArbitrageScanner.BuildUniverseAsync(session, watchlistIds, refresh, ct).ConfigureAwait(false);
+        var report = await ArbitrageScanner.ScanAsync(
+            session, universe, startMeat, dayStartMeat, spentToday, ownStoreIds, ownStoreNames,
+            scanOptions, refresh, clock, ct).ConfigureAwait(false);
+
+        if (!autoBuy)
+        {
+            WriteJson(new
+            {
+                command = "arbitrage scan",
+                readOnly = true,
+                autoBuy = false,
+                executed = false,
+                role = role.ToString(),
+                startMeat = report.StartMeat,
+                dayStartMeat = report.DayStartMeat,
+                budgets = report.Budgets,
+                settings = report.Settings,
+                universeCount = report.UniverseCount,
+                items = report.Items,
+                hits = report.Hits
+            });
+            return 0;
+        }
+
+        var executorSettings = new ItemArbitrageSettings
+        {
+            Budget = Math.Max(0, report.Budgets.DayBudgetMeat),
+            MeatReserve = report.Budgets.ReserveMeat
+        };
+        var executor = new ItemArbitrageExecutor(session, ledger, accountKey, executorSettings);
+
+        if (!execute)
+        {
+            var previews = new List<object>(report.Hits.Count);
+            long cumulativePreviewed = 0;
+            foreach (var hit in report.Hits)
+            {
+                if (hit.Plan is null) continue;
+                var preview = await executor.PreviewAsync(hit.Plan, cumulativePreviewed, ct).ConfigureAwait(false);
+                var previewedUnits = preview.Steps.Where(s => s.Status == ArbitrageStepStatus.Previewed).Sum(s => s.Quantity);
+                var previewedCost = preview.Steps.Where(s => s.Status == ArbitrageStepStatus.Previewed).Sum(s => s.Step.Total);
+                cumulativePreviewed = checked(cumulativePreviewed + previewedCost);
+                previews.Add(new
+                {
+                    itemId = hit.ItemId,
+                    name = hit.Name,
+                    previewedUnits,
+                    previewedCost,
+                    steps = preview.Steps
+                });
+            }
+
+            WriteJson(new
+            {
+                command = "arbitrage scan",
+                readOnly = true,
+                autoBuy = true,
+                executed = false,
+                role = role.ToString(),
+                startMeat = report.StartMeat,
+                dayStartMeat = report.DayStartMeat,
+                budgets = report.Budgets,
+                settings = report.Settings,
+                universeCount = report.UniverseCount,
+                items = report.Items,
+                hits = report.Hits,
+                previews
+            });
+            return 0;
+        }
+
+        var purchases = new List<object>();
+        var executions = new List<object>();
+        var allSteps = new List<ArbitrageStepResult>();
+        var unitsBought = 0;
+        long meatSpent = 0;
+        var unclear = false;
+
+        foreach (var hit in report.Hits)
+        {
+            var remainingDayBudget = Math.Max(0, report.Budgets.DayBudgetMeat - ledger.CountedToday(accountKey));
+            var allowedForItem = Math.Min(report.Budgets.ItemBudgetMeat, remainingDayBudget);
+            if (allowedForItem <= 0) continue;
+
+            var liveMeat = await FreshMeatAsync(session, ct).ConfigureAwait(false);
+            if (liveMeat <= report.Budgets.ReserveMeat) continue;
+
+            var itemPlan = ArbitrageScanner.ReplanForExecution(
+                hit, report.Budgets.ItemBudgetMeat, remainingDayBudget, liveMeat, report.Budgets.ReserveMeat,
+                ownStoreIdStrings, ownStoreNames, scanOptions);
+            if (itemPlan is null || !itemPlan.HasWork) continue;
+
+            var run = await executor.ExecuteAsync(itemPlan, ct).ConfigureAwait(false);
+            allSteps.AddRange(run.Steps);
+            unitsBought += run.UnitsBought;
+            meatSpent = checked(meatSpent + run.MeatSpent);
+
+            foreach (var stepResult in run.Steps)
+            {
+                if (stepResult.Status != ArbitrageStepStatus.Purchased) continue;
+                purchases.Add(new
+                {
+                    itemId = hit.ItemId,
+                    name = hit.Name,
+                    storeId = stepResult.Step.StoreId,
+                    storeName = stepResult.Step.StoreName,
+                    quantity = stepResult.Quantity,
+                    unitPrice = stepResult.Step.UnitPrice,
+                    spent = stepResult.Spent
+                });
+                Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"PURCHASE item={hit.ItemId} ({hit.Name}) qty={stepResult.Quantity} unit={stepResult.Step.UnitPrice} total={stepResult.Spent} store={stepResult.Step.StoreId}"));
+            }
+
+            executions.Add(new
+            {
+                itemId = hit.ItemId,
+                name = hit.Name,
+                unitsBought = run.UnitsBought,
+                meatSpent = run.MeatSpent,
+                unclear = run.Unclear,
+                steps = run.Steps
+            });
+
+            if (run.Unclear)
+            {
+                unclear = true;
+                break;
+            }
+        }
+
+        var hasGuardOrRefusalOrRejection = allSteps.Any(s =>
+            s.Status == ArbitrageStepStatus.Rejected
+            || (s.Status == ArbitrageStepStatus.NotSent
+                && s.Reasons.Any(r => r is nameof(ActionDeniedException) or nameof(PurchaseStatus.Refused) or nameof(SessionExpiredException))));
+        var exitCode = unclear ? 4 : (unitsBought == 0 && hasGuardOrRefusalOrRejection ? 3 : 0);
+
+        WriteJson(new
+        {
+            command = "arbitrage scan",
+            readOnly = false,
+            autoBuy = true,
+            executed = true,
+            role = role.ToString(),
+            startMeat = report.StartMeat,
+            dayStartMeat = report.DayStartMeat,
+            budgets = report.Budgets,
+            settings = report.Settings,
+            universeCount = report.UniverseCount,
+            items = report.Items,
+            hits = report.Hits,
+            purchases,
+            executions,
+            unitsBought,
+            meatSpent,
+            unclear,
+            auditPath = effectiveAuditPath
+        });
+        return exitCode;
     }
 
     private static T ArbitrageNumber<T>(string[] args, string name, T fallback) where T : struct, IParsable<T>
