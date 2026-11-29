@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Net;
 using System.Text.RegularExpressions;
 
 namespace KoLibri.Desktop;
@@ -232,17 +233,31 @@ public sealed class EncounterBrowserViewModel : DesktopViewModel
 
     private static IEnumerable<EncounterBrowserLocationRow> BuildLocations(KoLmafiaCatalog catalog)
     {
+        // zones.jsonl also lists paths, events and effects as "access items"; only real catalog items count.
+        var itemNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in catalog.Items)
+        {
+            if (string.IsNullOrWhiteSpace(item.Name)) continue;
+            itemNames.Add(item.Name.Trim());
+            itemNames.Add(WebUtility.HtmlDecode(item.Name).Trim());
+        }
+        string? RealAccessItem(string? candidate)
+            => !string.IsNullOrWhiteSpace(candidate)
+               && (itemNames.Contains(candidate.Trim()) || itemNames.Contains(WebUtility.HtmlDecode(candidate).Trim()))
+                ? candidate
+                : null;
+
         var byZone = catalog.Zones.Select((zone, order) => (Zone: zone, Order: order))
             .ToDictionary(z => z.Zone.Id, StringComparer.OrdinalIgnoreCase);
         var areas = catalog.Zones.ToDictionary(zone => zone.Id, zone =>
         {
             var root = byZone[zone.Id];
-            var accessItem = zone.AccessItem;
+            var accessItem = RealAccessItem(zone.AccessItem);
             var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { zone.Id };
             while (byZone.TryGetValue(root.Zone.ParentZoneId, out var parent) && visited.Add(parent.Zone.Id))
             {
                 root = parent;
-                if (string.IsNullOrWhiteSpace(accessItem)) accessItem = parent.Zone.AccessItem;
+                if (string.IsNullOrWhiteSpace(accessItem)) accessItem = RealAccessItem(parent.Zone.AccessItem);
             }
             return (Zone: zone, Root: root.Zone, root.Order, AccessItem: accessItem);
         }, StringComparer.OrdinalIgnoreCase);

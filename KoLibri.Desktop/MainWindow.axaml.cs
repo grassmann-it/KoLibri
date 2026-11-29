@@ -659,8 +659,8 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         var inventory = await _live.LoadInventoryAsync(role, forceRefresh, _catalog, cancellationToken);
         if (status is null) return;
         if (role != _selectedRole) return;
-        _locationPicker?.SetCharacterMainStat(BuffedMainStatOf(status));
-        if (inventory.HasSession) SyncLocationPickerInventory(role, inventory.Items);
+        ApplyCharacterMainStat(role, status);
+        if (inventory.HasSession && !inventory.IsStale) SyncLocationPickerInventory(role, inventory.Items);
         if (_encounterBrowser?.ObserveAscension(role, session.Account.Id.Value, status.Ascensions) == true)
         {
             _locationPicker?.ClearAccess();
@@ -908,6 +908,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             _settings.GetRecentLocations(_selectedRole));
         _locationPicker?.ClearAccess();
         _locationPicker?.SetOwnedInventoryItems(null);
+        _mainStatObservedAt = null;
         _locationPicker?.SetCharacterMainStat(null);
         _chatCursor = 0;
         _chatMessages.Clear();

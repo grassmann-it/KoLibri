@@ -267,7 +267,7 @@ public sealed class LocationPickerViewModelTests
         Assert.Equal(all.Count(r => !r.IsArchived && r.Snarfblat > 0), Locations(p).Count());
         var bar = Assert.Single(p.Entries, e => e.Location?.Zone == "Speakeasy");
         Assert.Equal(LocationPickerViewModel.RequiresAccessSection, bar.Section);
-        Assert.Contains("Speakeasy · Requires deed to Oliver's Place", bar.Detail);
+        Assert.Contains("Speakeasy · Access: deed to Oliver's Place", bar.Detail); // inventory not loaded yet
         var desert = Assert.Single(Locations(p), r => r.Snarfblat == 373);
         Assert.Equal("Grimstone", desert.ParentZoneId);
         Assert.Equal("grimstone mask", desert.AccessItem);

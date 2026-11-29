@@ -85,7 +85,13 @@
               <TextBlock Text="Stop when this item is owned (optional)" Classes="muted" TextWrapping="Wrap" />
               <TextBox x:Name="EncounterBatchItem" Watermark="Item name or ID (optional)" AutomationProperties.Name="Stop item" />
               <ListBox x:Name="EncounterBatchItemSuggestions" MaxHeight="140" IsVisible="False"
+                       ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                        AutomationProperties.Name="Stop item suggestions">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="x:String">
+                    <TextBlock Text="{Binding}" TextTrimming="CharacterEllipsis" />
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
                 <ListBox.Styles>
                   <Style Selector="ListBoxItem">
                     <Setter Property="Padding" Value="6,3" />

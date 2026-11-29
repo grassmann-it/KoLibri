@@ -10,7 +10,7 @@ namespace KoLibri.Desktop;
 /// </summary>
 public sealed record AdventureJob(int Turns, string? ItemId, int MaxFightRounds, int MinimumHpPercent)
 {
-    private static readonly Regex SuggestedItemRegex = new(@"^.+?\s*\(#(?<id>-?\d+)\)$", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex SuggestedItemRegex = new(@"^(?<name>.+?)\s*\(#(?<id>-?\d+)\)$", RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     /// <summary>
     /// The combat plan for fights in this job as rule text (0.4 AutoCombatPolicy DSL or JSON, see
@@ -35,6 +35,17 @@ public sealed record AdventureJob(int Turns, string? ItemId, int MaxFightRounds,
         var trimmed = text?.Trim();
         if (string.IsNullOrEmpty(trimmed)) return true;
 
+        var catalogHasItems = catalog is not null && catalog.Items.Any();
+        var validItems = catalogHasItems
+            ? catalog!.Items
+                .Where(i => int.TryParse(i.Id, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
+                            && !string.IsNullOrWhiteSpace(i.Name))
+                .GroupBy(i => i.Id, StringComparer.Ordinal)
+                .Select(g => g.First())
+                .ToArray()
+            : Array.Empty<MafiaItemRecord>();
+
+        // 1. Plain integer text is always an item ID (an item literally named "0" exists), so it never reaches the name match.
         if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var numericId))
         {
             if (numericId <= 0)
@@ -42,10 +53,37 @@ public sealed record AdventureJob(int Turns, string? ItemId, int MaxFightRounds,
                 error = "Enter a positive item ID or leave it blank.";
                 return false;
             }
-            itemId = numericId.ToString(CultureInfo.InvariantCulture);
+            var numericText = numericId.ToString(CultureInfo.InvariantCulture);
+            if (catalogHasItems && !validItems.Any(i => string.Equals(i.Id, numericText, StringComparison.Ordinal)))
+            {
+                error = $"Unknown item ID #{numericText}.";
+                return false;
+            }
+            itemId = numericText;
             return true;
         }
 
+        // 2. Exact full-name match before any "(#ID)" suffix: real item names may themselves end in "(#1)" (Steam Card: Dungeon Fist (#1)).
+        if (catalogHasItems)
+        {
+            var exact = validItems
+                .Where(i => NameEquals(i.Name, trimmed))
+                .OrderBy(i => int.Parse(i.Id, CultureInfo.InvariantCulture))
+                .ToArray();
+            if (exact.Length == 1)
+            {
+                itemId = exact[0].Id;
+                return true;
+            }
+            if (exact.Length > 1)
+            {
+                var ids = string.Join(", ", exact.Select(i => $"#{i.Id}"));
+                error = $"Multiple items are named \"{trimmed}\" ({ids}). Pick one from suggestions or enter the item ID.";
+                return false;
+            }
+        }
+
+        // 3. Suggestion format "Name (#ID)": the name must agree with the catalog entry of that ID.
         var suggestedMatch = SuggestedItemRegex.Match(trimmed);
         if (suggestedMatch.Success)
         {
@@ -56,42 +94,28 @@ public sealed record AdventureJob(int Turns, string? ItemId, int MaxFightRounds,
                 return false;
             }
             var idText = suggestedId.ToString(CultureInfo.InvariantCulture);
-            if (catalog is not null && !catalog.Items.Any(i => string.Equals(i.Id, idText, StringComparison.Ordinal)))
+            if (catalogHasItems)
             {
-                error = $"No item with ID #{idText} was found in the catalog.";
-                return false;
+                var byId = validItems.FirstOrDefault(i => string.Equals(i.Id, idText, StringComparison.Ordinal));
+                if (byId is null)
+                {
+                    error = $"No item with ID #{idText} was found in the catalog.";
+                    return false;
+                }
+                var namePart = suggestedMatch.Groups["name"].Value.Trim();
+                if (!NameEquals(byId.Name, namePart))
+                {
+                    error = $"Item name '{namePart}' does not match item #{idText} ({WebUtility.HtmlDecode(byId.Name)}).";
+                    return false;
+                }
             }
             itemId = idText;
             return true;
         }
 
-        if (catalog is null)
+        if (!catalogHasItems)
         {
             error = "Enter a positive item ID or leave it blank.";
-            return false;
-        }
-
-        var validItems = catalog.Items
-            .Where(i => int.TryParse(i.Id, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
-                        && !string.IsNullOrWhiteSpace(i.Name))
-            .GroupBy(i => i.Id, StringComparer.Ordinal)
-            .Select(g => g.First())
-            .ToArray();
-
-        var exact = validItems
-            .Where(i => string.Equals(i.Name, trimmed, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(WebUtility.HtmlDecode(i.Name), trimmed, StringComparison.OrdinalIgnoreCase))
-            .OrderBy(i => int.Parse(i.Id, CultureInfo.InvariantCulture))
-            .ToArray();
-        if (exact.Length == 1)
-        {
-            itemId = exact[0].Id;
-            return true;
-        }
-        if (exact.Length > 1)
-        {
-            var ids = string.Join(", ", exact.Select(i => $"#{i.Id}"));
-            error = $"Multiple items are named \"{trimmed}\" ({ids}). Pick one from suggestions or enter the item ID.";
             return false;
         }
 
@@ -114,6 +138,10 @@ public sealed record AdventureJob(int Turns, string? ItemId, int MaxFightRounds,
         error = $"No item matches \"{trimmed}\". Enter an item name or positive ID.";
         return false;
     }
+
+    private static bool NameEquals(string catalogName, string text)
+        => string.Equals(catalogName, text, StringComparison.OrdinalIgnoreCase)
+           || string.Equals(WebUtility.HtmlDecode(catalogName), text, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Formats up to <paramref name="limit"/> item suggestions as "Name (#ID)" for autocomplete.</summary>
     public static IReadOnlyList<string> SuggestItems(string? query, KoLmafiaCatalog? catalog, int limit = 8)

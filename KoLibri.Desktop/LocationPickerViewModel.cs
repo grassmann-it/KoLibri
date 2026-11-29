@@ -69,7 +69,8 @@ public sealed class LocationPickerViewModel : DesktopViewModel
     private readonly List<string> _recent;
     private readonly HashSet<string> _collapsed = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (bool Accessible, string? Reason)> _access = new(StringComparer.OrdinalIgnoreCase);
-    private HashSet<string> _ownedInventoryItems = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Owned item names; null while the inventory is not loaded yet (unknown, not "empty").</summary>
+    private HashSet<string>? _ownedInventoryItems;
     private int? _characterMainStat;
     private string _searchText = string.Empty;
     private bool _showAllLocations;
@@ -215,9 +216,10 @@ public sealed class LocationPickerViewModel : DesktopViewModel
     /// <summary>Updates owned inventory item names (quantity &gt; 0) to sort owned access-item locations first without hiding others.</summary>
     public void SetOwnedInventoryItems(IEnumerable<string>? ownedItemNames)
     {
-        var next = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string>? next = null;
         if (ownedItemNames is not null)
         {
+            next = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var name in ownedItemNames)
             {
                 if (string.IsNullOrWhiteSpace(name)) continue;
@@ -227,7 +229,7 @@ public sealed class LocationPickerViewModel : DesktopViewModel
                 if (!string.IsNullOrWhiteSpace(decoded)) next.Add(decoded);
             }
         }
-        if (_ownedInventoryItems.SetEquals(next)) return;
+        if (next is null ? _ownedInventoryItems is null : _ownedInventoryItems is not null && _ownedInventoryItems.SetEquals(next)) return;
         _ownedInventoryItems = next;
         Rebuild();
     }
@@ -338,8 +340,8 @@ public sealed class LocationPickerViewModel : DesktopViewModel
     {
         if (string.IsNullOrWhiteSpace(row.AccessItem)) return false;
         var trimmed = row.AccessItem.Trim();
-        return _ownedInventoryItems.Contains(trimmed)
-            || _ownedInventoryItems.Contains(WebUtility.HtmlDecode(trimmed));
+        return _ownedInventoryItems is not null
+            && (_ownedInventoryItems.Contains(trimmed) || _ownedInventoryItems.Contains(WebUtility.HtmlDecode(trimmed)));
     }
 
     private static string SectionOf(EncounterBrowserLocationRow row)
@@ -420,7 +422,9 @@ public sealed class LocationPickerViewModel : DesktopViewModel
         if (!string.Equals(section, ZoneOf(row), StringComparison.OrdinalIgnoreCase)) detail += $" · {ZoneOf(row)}";
         if (row.IsArchived) detail += " · Archive";
         if (!string.IsNullOrWhiteSpace(row.AccessItem))
-            detail += HasAccessItem(row) ? $" · Has {row.AccessItem}" : $" · Requires {row.AccessItem}";
+            detail += _ownedInventoryItems is null ? $" · Access: {row.AccessItem}"
+                : HasAccessItem(row) ? $" · Has {row.AccessItem}"
+                : $" · Requires {row.AccessItem}";
         var isHighStatWarning = false;
         string? statWarningTip = null;
         if (row.RecommendedStat is { } req and > 0)

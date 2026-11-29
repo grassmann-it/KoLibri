@@ -317,6 +317,7 @@ public sealed class DesktopSettingsStore
             settings.FavoriteLocations = Strings(root, "favoriteLocations", LocationPickerViewModel.FavoriteLimit);
             settings.RecentLocations = Strings(root, "recentLocations", LocationPickerViewModel.RecentLimit);
             var migrationRole = Enum.TryParse<AccountRole>(settings.DefaultAccount, ignoreCase: true, out var defaultRole)
+                && Enum.IsDefined(typeof(AccountRole), defaultRole)
                 ? defaultRole.ToString()
                 : AccountRole.Main.ToString();
             if (root["favoriteLocationsByAccount"] is JsonObject favByAccount)

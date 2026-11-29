@@ -168,7 +168,7 @@ public partial class MainWindow
     /// Starts one adventure (turns = 1, "Adventure here") or the form's job at a location. The
     /// location menu and the Run turns button both end up here, so they run the same job.
     /// </summary>
-    private async Task StartLocationAsync(EncounterBrowserLocationRow row, int turns)
+    private async Task StartLocationAsync(EncounterBrowserLocationRow row, int turns, bool batchRun = false)
     {
         if (row.Snarfblat <= 0)
         {
@@ -187,8 +187,16 @@ public partial class MainWindow
             UpdateEncounterStatus("Resolve the current adventure before starting another one.");
             return;
         }
-        session.AccessObserved = ObserveLocationAccess;
-        if (turns <= 1)
+        var role = _selectedRole;
+        session.AccessObserved = (snarfblat, accessible, reason) => ObserveLocationAccess(role, session, snarfblat, accessible, reason);
+        var viaJob = turns > 1;
+        if (!viaJob && batchRun)
+        {
+            // A one-turn batch with a stop item must keep the inventory pre-check of RunJobAsync.
+            viaJob = AdventureJob.TryCreate(1, this.FindControl<TextBox>("EncounterBatchItem")?.Text, 0, 0, out _,
+                _catalog ?? _encounterBrowser?.Catalog) is { ItemId: { Length: > 0 } };
+        }
+        if (!viaJob)
         {
             _locationPicker?.MarkUsed(row.LocationId);
             _encounterBrowser.ApplyApprovalToken(Guid.NewGuid().ToString("N"));
@@ -228,13 +236,46 @@ public partial class MainWindow
             return;
         }
         _locationPicker!.Select(row.LocationId);
-        await StartLocationAsync(row, turns);
+        await StartLocationAsync(row, turns, target.IsBatchRun);
         RefreshEncounterStepLog();
     }
 
     /// <summary>An access result a start already read: the picker grays the location out when it is locked.</summary>
-    private void ObserveLocationAccess(int snarfblat, bool accessible, string? reason)
-        => Dispatcher.UIThread.Post(() => _locationPicker?.SetAccess(snarfblat, accessible, reason));
+    private void ObserveLocationAccess(
+        AccountRole role, EncounterBrowserSessionViewModel session, int snarfblat, bool accessible, string? reason)
+        => Dispatcher.UIThread.Post(() =>
+        {
+            // The post is delayed: an account switch or a new session in between must not gray out another account's picker.
+            if (!IsCurrentAccessContext(role, _selectedRole, session, _encounterBrowser?.Session)) return;
+            _locationPicker?.SetAccess(snarfblat, accessible, reason);
+        });
+
+    internal static bool IsCurrentAccessContext(
+        AccountRole role, AccountRole selectedRole, EncounterBrowserSessionViewModel? session, EncounterBrowserSessionViewModel? currentSession)
+        => role == selectedRole && session is not null && ReferenceEquals(session, currentSession);
+
+    private DateTimeOffset? _mainStatObservedAt;
+
+    /// <summary>
+    /// The one writer of the picker's main stat: a status older than the one already applied never overwrites a
+    /// newer value; a null status (signed out / expired) clears it.
+    /// </summary>
+    private void ApplyCharacterMainStat(AccountRole role, Status? status)
+    {
+        if (role != _selectedRole) return;
+        if (status is null)
+        {
+            _mainStatObservedAt = null;
+            _locationPicker?.SetCharacterMainStat(null);
+            return;
+        }
+        if (!ShouldApplyMainStat(_mainStatObservedAt, status.FetchedAt)) return;
+        _mainStatObservedAt = status.FetchedAt;
+        _locationPicker?.SetCharacterMainStat(BuffedMainStatOf(status));
+    }
+
+    internal static bool ShouldApplyMainStat(DateTimeOffset? appliedAt, DateTimeOffset incomingAt)
+        => appliedAt is null || incomingAt >= appliedAt.Value;
 
     /// <summary>Updates the picker's owned access-item cache when inventory changes for the active role.</summary>
     private void SyncLocationPickerInventory(AccountRole role, IEnumerable<DesktopInventoryItem>? items)

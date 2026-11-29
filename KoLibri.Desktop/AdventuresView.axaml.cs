@@ -233,7 +233,8 @@ public partial class AdventuresView : UserControl
                     e.Handled = true;
                     break;
                 case Key.Enter:
-                    if ((list.SelectedItem as string ?? currentSuggestions[0]) is { } chosen)
+                    // Only an explicitly marked row is taken; with no marked row Enter keeps its normal meaning.
+                    if (list.SelectedIndex >= 0 && list.SelectedItem is string chosen)
                     {
                         ApplySuggestion(chosen);
                         e.Handled = true;
@@ -245,6 +246,28 @@ public partial class AdventuresView : UserControl
                     break;
             }
         }, RoutingStrategies.Tunnel);
+
+        // A press inside the list may move focus away from the field before the tap arrives; never hide then.
+        var pointerInList = false;
+        list.AddHandler(InputElement.PointerPressedEvent, (_, _) => pointerInList = true,
+            RoutingStrategies.Tunnel, handledEventsToo: true);
+        list.AddHandler(InputElement.PointerReleasedEvent,
+            (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(() => pointerInList = false,
+                Avalonia.Threading.DispatcherPriority.Background),
+            RoutingStrategies.Bubble, handledEventsToo: true);
+
+        bool IsInsideSuggestions(object? focused)
+            => focused is Control c && (ReferenceEquals(c, list) || ReferenceEquals(c, box)
+                                        || c.FindAncestorOfType<ListBox>(includeSelf: true) == list);
+
+        // Focus left the field: close the list unless the focus moved into the list itself (so a click on a
+        // suggestion still arrives). Tab / click on Turns or "Run turns" therefore no longer leaves it open.
+        box.LostFocus += (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            if (!list.IsVisible || pointerInList) return;
+            if (IsInsideSuggestions(TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement())) return;
+            HideSuggestions();
+        }, Avalonia.Threading.DispatcherPriority.Input);
 
         list.AddHandler(Gestures.TappedEvent, (_, e) =>
         {

@@ -1,4 +1,5 @@
 using KoLibri.Desktop;
+using KoLibri.Desktop.ContextMenus;
 using KoLibri.Extras;
 using Xunit;
 
@@ -165,7 +166,9 @@ public sealed class LocationPickerStageBAndAdventureUxTests
         var gatedEntries = picker.Entries.Where(e => e.IsLocation && e.Section == LocationPickerViewModel.RequiresAccessSection).ToArray();
         Assert.Equal(2, gatedEntries.Length);
         Assert.Equal(new[] { grimstone, speakeasy }, gatedEntries.Select(e => e.Location)); // alphabetical by Zone: Grimstone < Speakeasy
-        Assert.All(gatedEntries, e => Assert.Contains("· Requires ", e.Detail));
+        // Inventory not loaded yet: neutral "Access:" text, never a false "Requires".
+        Assert.All(gatedEntries, e => Assert.Contains("· Access: ", e.Detail));
+        Assert.All(gatedEntries, e => Assert.DoesNotContain("Requires", e.Detail));
 
         // Inventory matching sorts owned items to the top ("· Has ...") WITHOUT hiding unowned ones ("· Requires ...").
         picker.SetOwnedInventoryItems(new[] { "DEED TO OLIVER'S PLACE" });
@@ -174,11 +177,41 @@ public sealed class LocationPickerStageBAndAdventureUxTests
         Assert.Contains("· Has deed to Oliver's Place", gatedEntries[0].Detail);
         Assert.Contains("· Requires grimstone mask", gatedEntries[1].Detail);
 
-        // Clearing owned items restores alphabetical order and "· Requires ...".
-        picker.SetOwnedInventoryItems(null);
+        // A loaded but empty inventory: nothing owned -> "· Requires ..." (permanent unlocks stay visible).
+        picker.SetOwnedInventoryItems(Array.Empty<string>());
         gatedEntries = picker.Entries.Where(e => e.IsLocation && e.Section == LocationPickerViewModel.RequiresAccessSection).ToArray();
         Assert.Equal(new[] { grimstone, speakeasy }, gatedEntries.Select(e => e.Location));
         Assert.Contains("· Requires deed to Oliver's Place", gatedEntries[1].Detail);
+
+        // Clearing back to "not loaded" restores the neutral text.
+        picker.SetOwnedInventoryItems(null);
+        gatedEntries = picker.Entries.Where(e => e.IsLocation && e.Section == LocationPickerViewModel.RequiresAccessSection).ToArray();
+        Assert.Equal(new[] { grimstone, speakeasy }, gatedEntries.Select(e => e.Location));
+        Assert.Contains("· Access: deed to Oliver's Place", gatedEntries[1].Detail);
+    }
+
+    [Fact]
+    public void PseudoAccessItemsFromZonesAreNotTreatedAsInventoryAccessItems()
+    {
+        var locations = AdventureKit.Browser().Locations;
+        var catalog = RealCatalog.Value;
+        var itemNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in catalog.Items)
+        {
+            itemNames.Add(item.Name);
+            itemNames.Add(System.Net.WebUtility.HtmlDecode(item.Name));
+        }
+
+        // Every remaining access item is a real catalog item.
+        Assert.All(locations.Where(r => !string.IsNullOrWhiteSpace(r.AccessItem)),
+            r => Assert.Contains(r.AccessItem!, itemNames));
+
+        // Pseudo access items (paths, events, effects) from zones.jsonl are dropped, real ones kept.
+        var pseudo = new[] { "Bugbear Invasion", "Grey Goo", "KOLHS", "Kingdom of Exploathing", "A Shrunken Adventurer am I" };
+        Assert.DoesNotContain(locations, r => r.AccessItem is not null && pseudo.Contains(r.AccessItem, StringComparer.OrdinalIgnoreCase));
+        var zonePseudo = catalog.Zones.Where(z => pseudo.Contains(z.AccessItem ?? "", StringComparer.OrdinalIgnoreCase)).ToArray();
+        Assert.NotEmpty(zonePseudo);
+        Assert.Contains(locations, r => string.Equals(r.AccessItem, "deed to Oliver's Place", StringComparison.OrdinalIgnoreCase));
     }
 
     // ── B2: Recommended stat parsing & main stat warning ─────────────────────────
@@ -280,6 +313,24 @@ public sealed class LocationPickerStageBAndAdventureUxTests
         Assert.False(AdventureJob.TryParseItem("-5", out _, out error, catalog));
         Assert.NotNull(error);
 
+        // Raw IDs must exist in a loaded catalog (without a catalog every positive ID stays valid).
+        Assert.False(AdventureJob.TryParseItem("999999", out _, out error, catalog));
+        Assert.Contains("#999999", error);
+        Assert.True(AdventureJob.TryParseItem("999999", out itemId, out error));
+        Assert.Equal("999999", itemId);
+        Assert.True(AdventureJob.TryParseItem("Whatever (#999999)", out itemId, out error));
+        Assert.Equal("999999", itemId);
+
+        // Real item names may end in "(#1)": the exact name wins over the ID suffix.
+        Assert.True(AdventureJob.TryParseItem("Steam Card: Dungeon Fist (#1)", out itemId, out error, catalog));
+        Assert.Equal("7406", itemId);
+        Assert.Null(error);
+
+        // Name and ID of "Name (#ID)" must agree.
+        Assert.False(AdventureJob.TryParseItem("fire flower (#471)", out _, out error, catalog));
+        Assert.Contains("#471", error);
+        Assert.Contains("hot wing", error);
+
         // Autocomplete format "Name (#ID)"
         Assert.True(AdventureJob.TryParseItem("hot wing (#471)", out itemId, out error, catalog));
         Assert.Equal("471", itemId);
@@ -340,5 +391,53 @@ public sealed class LocationPickerStageBAndAdventureUxTests
 
         var tipWhenNothingSelected = MainWindow.ResolveStartProblem(null, loginProblem: null, hasPane: true, isIdle: true, hasActiveSession: false);
         Assert.Equal("Select an adventure location.", tipWhenNothingSelected);
+    }
+
+    // ── Pass 2 regressions ───────────────────────────────────────────────────────
+
+    [Fact]
+    public void UndefinedDefaultAccountMigratesLegacyListsToMain()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "kolibri-picker-enum-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var store = new DesktopSettingsStore(Path.Combine(dir, "settings.json"));
+            File.WriteAllText(store.Path, """
+            {
+              "defaultAccount": "99",
+              "favoriteLocations": ["adventure=439:The Skeleton Store"]
+            }
+            """);
+            var loaded = store.Load();
+            Assert.Equal(new[] { "adventure=439:The Skeleton Store" }, loaded.GetFavoriteLocations(AccountRole.Main));
+            Assert.Empty(loaded.GetFavoriteLocations(AccountRole.Mallbot));
+        }
+        finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
+    }
+
+    [Fact]
+    public void MainStatNeverRegressesToAnOlderStatusAndAccessCallbacksAreContextBound()
+    {
+        var t0 = DateTimeOffset.UtcNow;
+        Assert.True(MainWindow.ShouldApplyMainStat(null, t0));
+        Assert.True(MainWindow.ShouldApplyMainStat(t0, t0.AddSeconds(1)));
+        Assert.True(MainWindow.ShouldApplyMainStat(t0, t0));
+        Assert.False(MainWindow.ShouldApplyMainStat(t0, t0.AddSeconds(-1)));
+
+        Assert.False(MainWindow.IsCurrentAccessContext(AccountRole.Main, AccountRole.Mallbot, null, null));
+    }
+
+    [Fact]
+    public void LocationMenuRunItemMarksBatchRunWhileAdventureHereDoesNot()
+    {
+        var seen = new List<(bool Batch, int Turns)>();
+        // The host is only used by the copy/wiki entries, which this test never invokes.
+        var menu = new KoLibri.Desktop.ContextMenus.LocationContextMenu(
+            null!, (target, turns) => seen.Add((target.IsBatchRun, turns)));
+        var items = menu.Build(new KoLibri.Desktop.ContextMenus.LocationMenuTarget("adventure=15:The Spooky Forest", "The Spooky Forest", null, 1, "24"));
+        items[0].Handler!();
+        items[1].Handler!();
+        Assert.Equal(new[] { (false, 1), (true, 1) }, seen);
     }
 }
