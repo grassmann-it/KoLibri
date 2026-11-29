@@ -185,7 +185,7 @@ public sealed class EncounterBrowserSessionViewModel : DesktopViewModel
         RunId = outcome.Status == AdventureStepStatus.Open || outcome.RequiresRefresh ? runId : null;
         LastMessage = outcome.IsAborted
             ? $"Adventure start stopped: {AdventureFailureMapper.Describe(outcome.Message ?? outcome.StopReason).Text}{outcome.SavedPageNote}"
-            : $"Started '{location.DisplayName}' as {runId}.";
+            : $"Started '{location.DisplayName}'.";
         AppendLog("start", outcome);
         RefreshEncounterSummary(outcome);
         browser.ShowEncounter(outcome.Encounter);

@@ -75,7 +75,8 @@ public sealed class DesktopInventoryActionsHeadlessTests(ITestOutputHelper outpu
             _current = window;
             try
             {
-                await Task.Delay(1500);
+                await WaitFor(() => window.FindControl<TextBlock>("SidebarName")?.Text == "Tester", "signed-in charpane");
+                Assert.False(window.FindControl<Button>("SignInButton")!.IsVisible);
                 window.FindControl<Button>("NavInventory")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 await Task.Delay(500);
                 var inv = Priv<InventoryViewModel>(window, "_inventory");
@@ -96,6 +97,7 @@ public sealed class DesktopInventoryActionsHeadlessTests(ITestOutputHelper outpu
                 Assert.Equal(2, inv.Items.Single().Quantity);
                 output.WriteLine("button: " + result.Text);
                 await WaitIdle(window);
+                Assert.Equal("Fullness 1 / 15", window.FindControl<TextBlock>("SidebarFullness")!.Text);
 
                 // 2. Context menu entry: the same path.
                 var menu = view.ItemMenu!;

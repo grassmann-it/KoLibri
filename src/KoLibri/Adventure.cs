@@ -666,7 +666,7 @@ namespace KoLibri
         // ------------------------------------------------------------------ parsing
 
         private static readonly Regex AcquireItem = new(
-            @"You acquire (?:an item|(?<n>[\d,]+) items?)?:?\s*(?:<[^>]+>\s*)*<b>(?<name>[^<]+)</b>(?:\s*\((?<count>[\d,]+)\))?",
+            @"You acquire (?:(?<single>an item)|(?<n>[\d,]+) items?)?:?\s*(?:<[^>]+>\s*)*<b>(?<name>[^<]+)</b>(?:\s*\((?<count>[\d,]+)\))?",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex GainMeat = new(@"You gain (?<n>[\d,]+) Meat", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex Title = new(@"<b>(?<t>[^<]{2,120})</b>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -677,9 +677,14 @@ namespace KoLibri
             foreach (Match match in AcquireItem.Matches(html))
             {
                 var name = WebUtility.HtmlDecode(match.Groups["name"].Value).Trim();
-                var count = ParseInt(match.Groups["count"].Value) ?? ParseInt(match.Groups["n"].Value) ?? 1;
-                var id = _session.Client.Data.FindItem(name)?.Item ?? new ItemRef(0);
-                items.Add(new InventoryItem(id, name, count));
+                var count = ParseInt(match.Groups["count"].Value) ?? ParseInt(match.Groups["n"].Value);
+                var item = _session.Client.Data.FindItem(name);
+                if (count is null && item is null && !match.Groups["single"].Success)
+                {
+                    (name, count) = CoreSpiel.DropTracker.SplitLeadingQuantity(name);
+                    if (count is not null) item = _session.Client.Data.FindItem(name);
+                }
+                items.Add(new InventoryItem(item?.Item ?? new ItemRef(0), name, count ?? 1));
             }
             long meat = GainMeat.Matches(html).Sum(m => (long)(ParseInt(m.Groups["n"].Value) ?? 0));
             return (items.ToArray(), meat);

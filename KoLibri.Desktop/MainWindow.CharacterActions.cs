@@ -7,6 +7,8 @@ namespace KoLibri.Desktop;
 
 public sealed record CharacterStoredItemRow(int ItemId, bool InCloset, string Label);
 
+internal sealed record EquipmentSlotRow(string Label, string Name);
+
 public partial class MainWindow
 {
     public async void OpenFriarsClick(object? sender, RoutedEventArgs e)
@@ -331,7 +333,7 @@ public partial class MainWindow
             if (!ReferenceEquals(inventory, _inventory)) return;
             inventory.ApplyLiveSnapshot(DesktopLiveDataProvider.ProjectInventory(role, result.Snapshot.Inventory, _catalog));
             SetStatus(result.Message);
-        });
+        }, forceSidebarRefresh: true);
     }
 
     public async void CastCharacterSkillClick(object? sender, RoutedEventArgs e)
@@ -389,8 +391,8 @@ public partial class MainWindow
         if (this.FindControl<Button>("CharacterCombineButton") is { } combine) combine.IsEnabled = false;
         if (this.FindControl<TextBlock>("CharacterAcquisitionStatus") is { } acquisition)
             acquisition.Text = string.Empty;
-        if (this.FindControl<TextBlock>("CharacterEquipmentStatus") is { } status)
-            status.Text = string.Empty;
+        if (this.FindControl<ItemsControl>("CharacterEquipmentStatus") is { } equipment)
+            equipment.ItemsSource = null;
         if (this.FindControl<TextBlock>("CharacterResourceStatus") is { } resources)
             resources.Text = string.Empty;
         if (this.FindControl<TextBlock>("CharacterStorageStatus") is { } storage)
@@ -437,9 +439,13 @@ public partial class MainWindow
                     : await DesktopCharacterActions.ExecuteAsync(session, action, token);
             if (!ReferenceEquals(inventory, _inventory)) return;
 
-            if (this.FindControl<TextBlock>("CharacterEquipmentStatus") is { } status)
-                status.Text = string.Join(" · ", new[] { $"Familiar {FamiliarNameOrId(snapshot.Status.FamiliarId)}" }
-                    .Concat(snapshot.Equipment.Slots.Select(pair => $"{EquipmentLabel(pair.Key)} {ItemNameOrId(pair.Value?.Id)}")));
+            if (this.FindControl<ItemsControl>("CharacterEquipmentStatus") is { } equipment)
+            {
+                var rows = CharacterSlotChoices.Append(EquipSlot.Familiar).Select(slot => new EquipmentSlotRow(
+                    EquipmentLabel(slot), ItemNameOrId(snapshot.Equipment.Slots.GetValueOrDefault(slot)?.Id)));
+                equipment.ItemsSource = rows.Append(new EquipmentSlotRow("Familiar",
+                    snapshot.Status.FamiliarName ?? FamiliarNameOrId(snapshot.Status.FamiliarId))).ToArray();
+            }
             if (this.FindControl<TextBlock>("CharacterResourceStatus") is { } resources)
             {
                 var observed = snapshot.Status;
@@ -470,23 +476,16 @@ public partial class MainWindow
             }
             if (ReferenceEquals(inventory, _inventory))
                 SetStatus(verifiedMessage ?? snapshot.RejectionReason ?? DescribeCharacterAction(action, snapshot));
-        });
+        }, forceSidebarRefresh: action is CastCharacterSkill or RestAtCampground);
     }
 
-    /// <summary>Equipment slot names as 0.4 showed them in the status line (KoL's slot keys).</summary>
     private static string EquipmentLabel(EquipSlot slot) => slot switch
     {
-        EquipSlot.Hat => "hat",
-        EquipSlot.Back => "container",
-        EquipSlot.Shirt => "shirt",
-        EquipSlot.Weapon => "weapon",
-        EquipSlot.OffHand => "offhand",
-        EquipSlot.Pants => "pants",
-        EquipSlot.Accessory1 => "acc1",
-        EquipSlot.Accessory2 => "acc2",
-        EquipSlot.Accessory3 => "acc3",
-        EquipSlot.Familiar => "familiarequip",
-        _ => slot.ToString().ToLowerInvariant()
+        EquipSlot.Accessory1 => "Accessory 1",
+        EquipSlot.Accessory2 => "Accessory 2",
+        EquipSlot.Accessory3 => "Accessory 3",
+        EquipSlot.Familiar => "Familiar equipment",
+        _ => InventoryActionPlanner.SlotLabel(slot)
     };
 
     /// <summary>The 0.4 text of one cast: confirmed or not, and the adventures it used (unknown without both statuses).</summary>

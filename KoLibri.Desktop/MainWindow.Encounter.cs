@@ -27,6 +27,7 @@ public partial class MainWindow
             _encounterBrowser.Initialise(catalogDir, tokenDirectory);
             _encounterBrowser.SelectAccount(_selectedRole);
             _encounterBrowser.OperationChanged += UpdateEncounterActions;
+            _encounterBrowser.RefreshSidebarAfterOperationAsync = () => RefreshSidebarAsync(forceRefresh: true);
         }
         catch (Exception exception)
         {
@@ -288,6 +289,8 @@ public partial class MainWindow
             if (this.FindControl<ItemsControl>("DecisionOptions") is { } list) list.ItemsSource = decisions?.Options;
         }
         panel.IsVisible = decisions?.IsVisible == true;
+        if (this.FindControl<Button>("DecisionRefresh") is { } refresh)
+            refresh.IsVisible = decisions is { IsChoiceOpen: true, IsFightOpen: false };
         if (decisions is null) return;
         if (this.FindControl<TextBlock>("DecisionTitle") is { } title)
             title.Text = decisions.IsFightOpen ? "Open fight"
@@ -311,6 +314,7 @@ public partial class MainWindow
 
     private void UpdateEncounterActions()
     {
+        SyncDecisionPanel();
         var pane = _encounterBrowser;
         var session = pane?.Session;
         var idle = pane is { IsOperating: false };
@@ -368,6 +372,7 @@ public partial class MainWindow
             var line = $"{entry.Kind} {entry.Status} {entry.StopReason}";
             if (_loggedSteps.Add($"{entry.At:O}|{line}")) _log.Adventure(line);
         }
+        // Step entries also carry an internal correlation ID, which the activity panel omits.
         var lines = session.StepLog.Take(10).Select(entry =>
             $"{entry.At:HH:mm:ss} {entry.Kind} {entry.Status} {entry.StopReason}");
         _encounterStepLogText.Text = string.Join("\n",

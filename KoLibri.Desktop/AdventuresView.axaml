@@ -129,7 +129,7 @@
               </ItemsControl>
               <StackPanel Orientation="Horizontal" Spacing="6">
                 <Button x:Name="DecisionApplyPolicy" Content="Apply policy" Classes="secondary" />
-                <Button x:Name="DecisionRefresh" Content="Re-read choice" Classes="secondary" />
+                <Button x:Name="DecisionRefresh" Content="Re-read choice" Classes="secondary" IsVisible="False" />
               </StackPanel>
             </StackPanel>
           </Border>

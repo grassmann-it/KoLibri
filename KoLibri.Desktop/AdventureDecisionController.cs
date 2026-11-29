@@ -99,7 +99,7 @@ public sealed class AdventureDecisionController : DesktopViewModel
     {
         if (_port is null) return Message = "No live session; the open choice cannot be read.";
         // On failure keep what is shown: "could not ask" must never look like "nothing is open".
-        try { ShowDetected(await _port.DetectAsync(cancellationToken).ConfigureAwait(false)); }
+        try { ShowDetected(await _port.DetectAsync(cancellationToken)); }
         catch (Exception e) when (e is not OperationCanceledException) { Message = AdventureFailureMapper.Describe(e).Text; }
         return Message;
     }
@@ -113,17 +113,17 @@ public sealed class AdventureDecisionController : DesktopViewModel
         try
         {
             if (ActiveRunSubmit is not null
-                && await ActiveRunSubmit(id, option, cancellationToken).ConfigureAwait(false) is { } handled)
+                && await ActiveRunSubmit(id, option, cancellationToken) is { } handled)
                 return Message = handled;
             if (!int.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var choiceId))
                 return Message = $"Choice {id} has no numeric id; nothing was sent.";
             Encounter next;
-            try { next = await _port.SubmitAsync(choiceId, option, cancellationToken).ConfigureAwait(false); }
+            try { next = await _port.SubmitAsync(choiceId, option, cancellationToken); }
             catch (KolibriException refused) when (refused is not SessionExpiredException)
             {
                 // KoLibri checks the open choice first and says "Nothing was sent" when it refuses; show what is open now.
                 var text = $"Not sent: {AdventureFailureMapper.Describe(refused.Message).Text}";
-                try { ShowDetected(await _port.DetectAsync(cancellationToken).ConfigureAwait(false)); }
+                try { ShowDetected(await _port.DetectAsync(cancellationToken)); }
                 catch (Exception e) when (e is not OperationCanceledException) { }
                 return Message = text;
             }
@@ -155,7 +155,7 @@ public sealed class AdventureDecisionController : DesktopViewModel
             if (resolution.Option is not { } option)
                 return Message = (done.Count == 0 ? "" : $"Policy applied: {string.Join("; ", done)}. ")
                     + $"The policy has no answer for choice {id}: {resolution.Reason} Pick an option yourself.";
-            await SubmitAsync(option, cancellationToken).ConfigureAwait(false);
+            await SubmitAsync(option, cancellationToken);
             if (Message.StartsWith("Not sent", StringComparison.Ordinal) || !Message.StartsWith("Chose", StringComparison.Ordinal))
                 return Message;
             done.Add($"choice {id} → option {option} ({resolution.Reason.TrimEnd('.')})");

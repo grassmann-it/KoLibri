@@ -24,9 +24,9 @@ public sealed class CharpaneViewModelTests
         var s = CharpaneState.FromStatus(Status(), "Main", Now);
         Assert.Equal("HP 50 / 200", s.Hp);
         Assert.Equal(0.25, s.HpFraction);
-        Assert.Equal("Fullness 3 / ?", s.Fullness);
-        Assert.Equal("Drunkenness 0 / ?", s.Drunk);
-        Assert.Equal("Spleen 7 / ?", s.Spleen);
+        Assert.Equal("Fullness 3", s.Fullness);
+        Assert.Equal("Drunkenness 0", s.Drunk);
+        Assert.Equal("Spleen 7", s.Spleen);
         Assert.Equal("Familiar #9 · 20 lb", s.Familiar);
         Assert.Equal("Ode to Booze · 12 turns", s.Effects[0].Display);
         Assert.Equal("Ur-Kel's · 1 turn", s.Effects[1].Display);
@@ -34,15 +34,15 @@ public sealed class CharpaneViewModelTests
     }
 
     [Fact]
-    public void Limits_from_the_charsheet_are_shown_and_unknown_ones_are_question_marks()
+    public void Limits_from_the_charsheet_are_shown_when_available()
     {
         var s = CharpaneState.FromStatus(Status(fullLimit: 15, drunkLimit: 19, spleenLimit: 15), "Main", Now);
         Assert.Equal("Fullness 3 / 15", s.Fullness);
         Assert.Equal("Drunkenness 0 / 19", s.Drunk);
         Assert.Equal("Fullness 3/15 · Inebriety 0/19 · Spleen 7/15",
             KoLibri.Desktop.OrganState.From(Status(fullLimit: 15, drunkLimit: 19, spleenLimit: 15)).Summary);
-        Assert.Equal("Drunkenness 0 / ?", CharpaneState.FromStatus(Status(), "Main", Now).Drunk);
-        Assert.Contains("?", KoLibri.Desktop.OrganState.From(Status()).Summary);
+        Assert.Equal("Drunkenness 0", CharpaneState.FromStatus(Status(), "Main", Now).Drunk);
+        Assert.Equal("Fullness 3 · Inebriety 0 · Spleen 7", KoLibri.Desktop.OrganState.From(Status()).Summary);
     }
 
     [Fact]
@@ -50,7 +50,7 @@ public sealed class CharpaneViewModelTests
     {
         var bare = new Status("", 0, 0, 1, Now);
         var b = CharpaneState.FromStatus(bare, "Main", Now);
-        Assert.Equal("Fullness 0 / ?", b.Fullness);
+        Assert.Equal("Fullness 0", b.Fullness);
         Assert.Equal("HP —", b.Hp);
         Assert.Equal("None", b.Familiar);
         Assert.Equal("None", b.EffectsText);

@@ -5,7 +5,16 @@
   <Border Classes="card">
     <StackPanel Spacing="12">
         <TextBlock Text="Equipment and familiar" Classes="h3" />
-        <TextBlock x:Name="CharacterEquipmentStatus" TextWrapping="Wrap" />
+        <ItemsControl x:Name="CharacterEquipmentStatus">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="local:EquipmentSlotRow">
+              <Grid ColumnDefinitions="128,*" ColumnSpacing="8" Margin="0,2">
+                <TextBlock Text="{Binding Label}" Classes="muted" />
+                <TextBlock Grid.Column="1" Text="{Binding Name}" TextWrapping="Wrap" />
+              </Grid>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
         <WrapPanel>
           <Button Content="Read equipment" Click="ReadCharacterEquipmentClick" />
           <ComboBox x:Name="CharacterSlotPicker" Width="135"

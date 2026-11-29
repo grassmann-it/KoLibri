@@ -541,21 +541,22 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         return true;
     }
 
-    private Task RunBusyOperationAsync(string operation, Func<CancellationToken, Task> action, bool refreshSidebar = true)
+    private Task RunBusyOperationAsync(string operation, Func<CancellationToken, Task> action,
+        bool refreshSidebar = true, bool forceSidebarRefresh = false)
     {
         // A second request while one runs is refused (BusyBlocked says so in the status bar and the log);
         // it must never share the running task, or its action would silently be dropped as "done".
         if (BusyBlocked())
             return Task.CompletedTask;
 
-        _busyTask = ExecuteBusyOperationAsync(operation, action, refreshSidebar);
+        _busyTask = ExecuteBusyOperationAsync(operation, action, refreshSidebar, forceSidebarRefresh);
         return _busyTask;
     }
 
     private async Task ExecuteBusyOperationAsync(
         string operation,
         Func<CancellationToken, Task> action,
-        bool refreshSidebar)
+        bool refreshSidebar, bool forceSidebarRefresh)
     {
         using var cancellation = new CancellationTokenSource();
         _refreshCancellation = cancellation;
@@ -580,12 +581,13 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         }
         finally
         {
+            if (forceSidebarRefresh) await RefreshSidebarAsync(forceRefresh: true);
             if (ReferenceEquals(_refreshCancellation, cancellation))
                 _refreshCancellation = null;
             SetBusy(false);
             if (string.Equals(_statusText?.Text, loading, StringComparison.Ordinal))
                 SetStatus(cancellation.IsCancellationRequested ? $"{operation} cancelled." : "Ready.");
-            if (refreshSidebar) _ = RefreshSidebarAsync();
+            if (refreshSidebar && !forceSidebarRefresh) _ = RefreshSidebarAsync();
         }
     }
 
@@ -891,7 +893,6 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         if (this.FindControl<ComboBox>("ClanStashDepositItems") is { } depositItems) depositItems.ItemsSource = null;
         if (this.FindControl<TextBox>("ClanStashDepositQuantity") is { } depositQuantity) depositQuantity.Text = string.Empty;
         _koLmailFolder = MailFolder.Inbox;
-        SetKoLmailDeleteConfirmation(false);
         SetKoLmailNavigation(1, false);
         if (this.FindControl<TextBox>("KoLmailRecipient") is { } recipient) recipient.Text = string.Empty;
         if (this.FindControl<TextBox>("KoLmailMessage") is { } message) message.Text = string.Empty;
@@ -899,6 +900,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         if (this.FindControl<TextBox>("KoLmailMeat") is { } meat) meat.Text = string.Empty;
         if (this.FindControl<TextBlock>("KoLmailSendStatus") is { } sendStatus) sendStatus.Text = string.Empty;
         if (this.FindControl<ListBox>("KoLmailInboxRows") is { } inbox) inbox.ItemsSource = null;
+        UpdateKoLmailSelection();
         if (this.FindControl<TextBlock>("KoLmailInboxStatus") is { } mail) mail.Text = string.Empty;
         RefreshEncounterStepLog();
         _inventory = new InventoryViewModel(_selectedRole, _live, _catalog);

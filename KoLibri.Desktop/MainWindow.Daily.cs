@@ -86,7 +86,7 @@ public partial class MainWindow
                 return;
             }
             await _daily.LoadAsync(forceRefresh: true, token);
-        });
+        }, forceSidebarRefresh: true);
     }
 
     private async Task<string> RunDailyActionsAsync(

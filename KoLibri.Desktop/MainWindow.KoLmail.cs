@@ -46,7 +46,6 @@ public partial class MainWindow
     private void ShowKoLmailPage(MailFolder folder, MailPage inbox)
     {
         _koLmailFolder = folder;
-        SetKoLmailDeleteConfirmation(false);
         SetKoLmailNavigation(inbox.Page, inbox.PageCount > inbox.Page);
         var entries = inbox.Entries.Select(entry => KoLMailEntry.From(entry, folder)).ToArray();
         if (this.FindControl<ListBox>("KoLmailInboxRows") is { } rows)
@@ -54,6 +53,7 @@ public partial class MainWindow
             rows.ItemsSource = entries;
             rows.SelectedIndex = -1;
         }
+        UpdateKoLmailSelection();
         if (this.FindControl<TextBlock>("KoLmailInboxStatus") is { } status)
             status.Text = entries.Length == 0 ? $"{folder} is empty."
                 : $"{(folder == MailFolder.Inbox ? "" : $"{folder} · ")}Page {inbox.Page} · {entries.Length} messages.";
@@ -84,7 +84,17 @@ public partial class MainWindow
     }
 
     private void KoLmailSelectionChanged(object? sender, SelectionChangedEventArgs e)
-        => SetKoLmailDeleteConfirmation(false);
+        => UpdateKoLmailSelection();
+
+    private void UpdateKoLmailSelection()
+    {
+        SetKoLmailDeleteConfirmation(false);
+        var selected = this.FindControl<ListBox>("KoLmailInboxRows")?.SelectedItem is KoLMailEntry;
+        if (this.FindControl<Button>("KoLmailSave") is { } save)
+            save.IsEnabled = selected && _koLmailFolder == MailFolder.Inbox;
+        if (this.FindControl<Button>("KoLmailDelete") is { } delete)
+            delete.IsEnabled = selected;
+    }
 
     private void SetKoLmailDeleteConfirmation(bool visible)
     {

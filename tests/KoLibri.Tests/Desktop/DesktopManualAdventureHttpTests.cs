@@ -27,6 +27,8 @@ public sealed class DesktopManualAdventureHttpTests
 
             var start = await session.StartAdventureAsync(AdventureKit.Garden, browser);
             Assert.IsType<FightEncounter>(start?.Encounter);
+            Assert.NotNull(start!.RunId);
+            Assert.DoesNotContain(start.RunId, session.LastMessage);
             Assert.Null(await session.StartAdventureAsync(AdventureKit.Garden, browser)); // one open encounter at a time
             Assert.Single(kol.Posts());
 
@@ -57,6 +59,29 @@ public sealed class DesktopManualAdventureHttpTests
             var afterChoice = kol.Requests.SkipWhile(r => !(r.Method == "POST" && r.Path.StartsWith("/choice.php"))).Skip(1).ToArray();
             Assert.All(afterChoice, r => Assert.Equal("GET", r.Method));
             Assert.Contains(afterChoice, r => r.Path.StartsWith("/api.php?what=status"));
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task Loot_counts_inside_the_item_text_are_shown_once()
+    {
+        var root = Directory.CreateTempSubdirectory("kolibri-loot-");
+        try
+        {
+            var kol = new FakeKol().On("POST adventure.php", """
+                <html><body><b>Leaves</b><p>You acquire <b>2 inflammable leaves</b></p>
+                <p>You acquire an item: <b>334 scroll</b></p></body></html>
+                """);
+            var session = AdventureKit.Session(kol, root.FullName, out var accounts);
+            await using var accountLease = accounts;
+
+            var outcome = await session.StartAdventureAsync(AdventureKit.Garden, AdventureKit.Browser());
+
+            Assert.Collection(outcome!.Drops,
+                drop => Assert.Equal(("inflammable leaves", 2), (drop.Name, drop.Quantity)),
+                drop => Assert.Equal(("334 scroll", 1), (drop.Name, drop.Quantity)));
+            Assert.Contains("Loot: 2 × inflammable leaves, 1 × 334 scroll", session.LastEncounterSummary);
         }
         finally { root.Delete(recursive: true); }
     }

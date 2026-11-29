@@ -94,11 +94,11 @@ public sealed record CharpaneState
         return $"{name}{weight}";
     }
 
-    /// <summary>"Fullness 3 / 15". A limit the status did not report is shown as unknown: "3 / ?".</summary>
+    /// <summary>Shows the current fill and includes the limit when reported.</summary>
     private static string Organ(string label, int? value, int? reported)
         => value is not { } v ? $"{label} —"
             : reported is > 0 ? $"{label} {v.ToString("N0", CultureInfo.InvariantCulture)} / {reported}"
-            : $"{label} {v.ToString("N0", CultureInfo.InvariantCulture)} / ?";
+            : $"{label} {v.ToString("N0", CultureInfo.InvariantCulture)}";
 
     private static double Fraction(int current, int maximum)
         => maximum > 0 ? Math.Clamp((double)current / maximum, 0, 1) : 0;
