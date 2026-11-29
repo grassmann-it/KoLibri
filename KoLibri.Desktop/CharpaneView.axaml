@@ -26,6 +26,13 @@
             <ProgressBar x:Name="SidebarMpBar" Height="6" MinHeight="6" Minimum="0" Maximum="1" Value="0" Background="Transparent" />
           </Border>
         </StackPanel>
+        <Separator x:Name="SidebarStatsSeparator" IsVisible="False" />
+        <StackPanel x:Name="SidebarStatsSection" Spacing="2" IsVisible="False">
+          <TextBlock Text="Stats" Classes="muted" FontSize="10" />
+          <TextBlock x:Name="SidebarMuscle" Text="Muscle —" FontSize="12" />
+          <TextBlock x:Name="SidebarMysticality" Text="Mysticality —" FontSize="12" />
+          <TextBlock x:Name="SidebarMoxie" Text="Moxie —" FontSize="12" />
+        </StackPanel>
         <Separator />
         <StackPanel Spacing="4">
           <TextBlock Text="Resources" Classes="muted" FontSize="10" />

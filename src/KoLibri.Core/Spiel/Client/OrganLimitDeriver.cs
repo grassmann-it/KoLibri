@@ -20,6 +20,12 @@ public sealed record OrganLimits(int? Fullness, int? Inebriety, int? Spleen, Org
     public static OrganLimits Unknown(string note) => new(null, null, null, OrganLimitConfidence.Unknown, note);
 }
 
+/// <summary>Buffed and base main stats parsed from charsheet.php as a fallback when api.php omits them.</summary>
+public sealed record CharsheetStats(
+    int? BuffedMuscle, int? BaseMuscle,
+    int? BuffedMysticality, int? BaseMysticality,
+    int? BuffedMoxie, int? BaseMoxie);
+
 /// <summary>
 /// Port of KoLmafia's KoLCharacter.getStomachCapacity / getLiverCapacity / getSpleenLimit
 /// (base capacity of the class or path + the Stomach/Liver/Spleen Capacity modifiers). The modifier table below is the
@@ -160,6 +166,38 @@ public static class OrganLimitDeriver
                 found.Add(name);
         }
         return found.ToArray();
+    }
+
+    /// <summary>Reads Muscle, Mysticality and Moxie (buffed and optional base in parentheses) from a charsheet.php page.
+    /// Returns null when none of the three main stats are present.</summary>
+    public static CharsheetStats? ParseCharsheetStats(string html)
+    {
+        if (string.IsNullOrWhiteSpace(html)) return null;
+        var text = WebUtility.HtmlDecode(Regex.Replace(html, "<[^>]+>", " ")).Replace('\u00A0', ' ');
+        var muscle = ParseStat(text, "Muscle");
+        var mysticality = ParseStat(text, "Mysticality");
+        var moxie = ParseStat(text, "Moxie");
+        if (muscle is null && mysticality is null && moxie is null) return null;
+        return new CharsheetStats(
+            muscle?.Buffed, muscle?.Base,
+            mysticality?.Buffed, mysticality?.Base,
+            moxie?.Buffed, moxie?.Base);
+    }
+
+    private static (int Buffed, int Base)? ParseStat(string text, string label)
+    {
+        var match = Regex.Match(
+            text,
+            $@"\b{label}\s*:\s*(?<buffed>[0-9][0-9,]*)(?:\s*\(\s*(?:base\s*:?\s*)?(?<base>[0-9][0-9,]*)\s*\))?",
+            RegexOptions.IgnoreCase);
+        if (!match.Success) return null;
+        if (!int.TryParse(match.Groups["buffed"].Value.Replace(",", ""), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var buffed))
+            return null;
+        var @base = buffed;
+        if (match.Groups["base"].Success
+            && int.TryParse(match.Groups["base"].Value.Replace(",", ""), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var parsedBase))
+            @base = parsedBase;
+        return (buffed, @base);
     }
 
     private static string NormalizeSkill(string raw)

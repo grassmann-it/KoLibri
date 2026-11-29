@@ -23,6 +23,8 @@ public sealed partial class MainWindow
     {
         _charpaneView?.Show(state);
         _skillsEffectsModel?.ApplyStatus(status);
+        if (_inventory is not null)
+            _inventory.ActiveEffects = status?.Effects.Where(e => e.Turns > 0).Select(e => e.Name).ToArray();
     }
 
     /// <summary>Reloads the pane for the selected account; never throws.</summary>
@@ -102,6 +104,8 @@ public sealed partial class MainWindow
         _adventureLogin = null;
         _adventureLoginProblem = null;
         _skillsEffectsModel?.ApplyStatus(null);
+        if (_inventory is not null)
+            _inventory.ActiveEffects = null;
         UpdateEncounterActions();
     }
 
@@ -137,6 +141,8 @@ public sealed partial class MainWindow
         _adventureLogin = null;
         _adventureLoginProblem = "The KoL session has expired. Sign in again in Settings.";
         _skillsEffectsModel?.ApplyStatus(null);
+        if (_inventory is not null)
+            _inventory.ActiveEffects = null;
         UpdateEncounterActions();
     }
 

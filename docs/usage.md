@@ -20,6 +20,7 @@ KoLibri has four ways in. All of them use the same stored game sessions and the 
 ```bash
 kolibri login main                  # once per account; password is asked, session stored encrypted
 kolibri status --role main
+kolibri diet preview --role main    # read-only consumable ranking, greedy diet plan and Ode/Milk warnings
 kolibri adventure run --location 113 --max-turns 5      # preview of a bounded auto-combat run
 kolibri daily run --role main       # preview of the day
 kolibri daily run --role main --execute --approval-token TOKEN
@@ -44,6 +45,14 @@ the choice policy (below). Farm runs support `--combat-rules` or `--combat-rules
 `--recover-mp`, `--upkeep` and stop flags such as `--stop-item` and `--stop-on-turtle`. Turtle Tamer encounters are
 clicked through by default. `--max-recovery-adventures N` sets the paid-rest budget, which defaults to zero.
 See `kolibri adventure run --help` for flag syntax.
+
+### Diet preview
+
+```bash
+kolibri diet preview --role main [--kind all|food|drink|spleen] [--top N] [--refresh]
+```
+
+Strictly read-only (`readOnly: true`, `previewOnly: true`, exit `0`, zero write requests). Reads live status and inventory, ranks held consumables by `adventuresPerOrgan` (tie-break: `averageAdventures`, then `name`), builds a deterministic greedy `suggestedPlan` within remaining organ capacities and level requirements, and warns if *Ode to Booze* (for drinks) or *Got Milk* / *Milk of Magnesium* (`#1650`, for food) is not currently active.
 
 ### Daily routine
 

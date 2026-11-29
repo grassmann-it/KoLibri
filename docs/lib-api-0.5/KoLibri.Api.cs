@@ -242,6 +242,9 @@ namespace KoLibri
         public int MaxHp { get; init; }
         public int Mp { get; init; }
         public int MaxMp { get; init; }
+        public StatValue? Muscle { get; init; }
+        public StatValue? Mysticality { get; init; }
+        public StatValue? Moxie { get; init; }
         public OrganState Fullness { get; init; }
         public OrganState Inebriety { get; init; }
         public OrganState Spleen { get; init; }
@@ -259,6 +262,7 @@ namespace KoLibri
         public bool? Hardcore { get; init; }
     }
 
+    public readonly record struct StatValue(int Buffed, int Base);
     public readonly record struct OrganState(int Current, int? Limit);
     public sealed record ActiveEffect(int Id, string Name, int Turns);
 
@@ -300,6 +304,12 @@ namespace KoLibri
     public sealed record ItemInfo(ItemRef Item, string Name, ItemUse Use, bool Tradeable, int AutosellPrice)
     {
         public int OrganSize { get; init; }
+        public int LevelRequired { get; init; }
+        public string? Quality { get; init; }
+        public int AdventuresMin { get; init; }
+        public int AdventuresMax { get; init; }
+        public double AverageAdventures => throw new NotImplementedException();
+        public double AdventuresPerOrgan => throw new NotImplementedException();
         public EquipSlot? Slot { get; init; }
     }
     public sealed record SkillInfo(SkillRef Skill, string Name, int MpCost, bool UsableInCombat);

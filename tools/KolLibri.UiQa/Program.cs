@@ -378,7 +378,10 @@ static void SeedCharpane(MainWindow w, bool withSkills = false)
     var status = new Status("QA Tester", 13, 2345678, 87, now)
     {
         Hp = 120, MaxHp = 200, Mp = 85, MaxMp = 150,
-        Fullness = new global::KoLibri.OrganState(5, null), Inebriety = new global::KoLibri.OrganState(3, null), Spleen = new global::KoLibri.OrganState(7, null),
+        Muscle = new StatValue(210, 150),
+        Mysticality = new StatValue(185, 160),
+        Moxie = new StatValue(140, 140),
+        Fullness = new global::KoLibri.OrganState(5, 15), Inebriety = new global::KoLibri.OrganState(3, 19), Spleen = new global::KoLibri.OrganState(7, 15),
         FamiliarId = 9, FamiliarWeight = 20,
         Effects = [new(71, "Ode to Booze", 14), new(0, "Ur-Kel's Aria of Annoyance", 120), new(0, "Polka of Plenty", 1)]
     };
@@ -433,7 +436,8 @@ static void SeedFixtures(MainWindow w)
     // tamarind gum (potion), seal-clubbing club, Knob Goblin harem veil (hat), action figure body (quest, q), meat paste.
     var items = new (string Id, string Name, int Qty, string[] Flags)[]
     {
-        ("471", "hot wing", 12, new[] { "t", "d" }), ("41", "ice-cold Sir Schlitz", 3, new[] { "t", "d" }),
+        ("471", "hot wing", 12, new[] { "t", "d" }), ("3178", "3vi1 pr0n m4nic0tti", 2, new[] { "t", "d" }),
+        ("41", "ice-cold Sir Schlitz", 3, new[] { "t", "d" }), ("682", "a little sump'm sump'm", 2, new[] { "t", "d" }),
         ("14", "moxie weed", 4, new[] { "t", "d" }), ("297", "tamarind-flavored chewing gum", 2, new[] { "t", "d" }),
         ("1", "seal-clubbing club", 1, new[] { "t", "d" }), ("306", "Knob Goblin harem veil", 1, new[] { "t", "d" }),
         ("63", "action figure body", 1, new[] { "q" }), ("25", "meat paste", 340, new[] { "t", "d" })

@@ -20,6 +20,16 @@ public sealed record DesktopInventoryItem
     public long? CheapestMallPrice { get; init; }
     /// <summary>Classified kind shown in the list (Food, Booze, Spleen, Usable, Quest, Equipment, Misc); set by the inventory view model.</summary>
     public string KindLabel { get; init; } = string.Empty;
+    /// <summary>Organ cost metadata from KoLmafia's fullness/inebriety/spleenhit catalogs.</summary>
+    public int OrganSize { get; init; }
+    public int? LevelRequired { get; init; }
+    public string? Quality { get; init; }
+    public int? AdventuresMin { get; init; }
+    public int? AdventuresMax { get; init; }
+    public double? AverageAdventures => AdventuresMin is { } min && AdventuresMax is { } max ? (min + max) / 2.0 : null;
+    public double? AdventuresPerOrgan => OrganSize > 0 && AverageAdventures is { } avg ? avg / OrganSize : null;
+    /// <summary>Compact list column text such as "4.0 adv/full", "3.5 adv/drunk", or empty for non-consumables.</summary>
+    public string AdventuresPerOrganText { get; init; } = string.Empty;
 }
 
 /// <summary>One inventory category, derived from the catalog's access flags.</summary>
