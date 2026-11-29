@@ -119,14 +119,16 @@ internal static partial class KolibriCli
             resolvedStep.Id,
             resolvedStep.Times);
 
+        MoodCompiler.ValidateEntries([entry]);
         var store = OpenMoodStore(role, env);
-        var current = store.GetProfile(profileName);
-        var updated = current.Entries
-            .Where(e => e.EffectId != entry.EffectId && !string.Equals(e.EffectName, entry.EffectName, StringComparison.OrdinalIgnoreCase))
-            .Append(entry)
-            .ToArray();
-        var saved = new MoodProfile(profileName, updated);
-        store.Save(saved);
+        var saved = store.MutateProfile(profileName, current =>
+        {
+            var updated = current.Entries
+                .Where(e => e.EffectId != entry.EffectId && !string.Equals(e.EffectName, entry.EffectName, StringComparison.OrdinalIgnoreCase))
+                .Append(entry)
+                .ToArray();
+            return new MoodProfile(profileName, updated);
+        });
 
         WriteJson(new
         {
@@ -158,25 +160,24 @@ internal static partial class KolibriCli
         var effectText = StrictOptions.Value(args, "--effect")
             ?? throw new ArgumentException("--effect ID_OR_NAME is required.");
 
-        var store = OpenMoodStore(role, env);
-        var current = store.GetProfile(profileName);
-        int effectId;
-        if (int.TryParse(effectText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) && parsed > 0)
-        {
-            effectId = parsed;
-        }
-        else if (current.Entries.FirstOrDefault(e => string.Equals(e.EffectName, effectText.Trim(), StringComparison.OrdinalIgnoreCase)) is { } existing)
-        {
-            effectId = existing.EffectId;
-        }
-        else
-        {
-            var catalog = LoadMoodCatalog();
-            effectId = MoodParser.ResolveEffect(effectText, catalog).Id;
-        }
+        var trimmed = effectText.Trim();
+        if (trimmed.Length == 0)
+            throw new ArgumentException("--effect ID_OR_NAME is required.");
 
-        var removed = store.Remove(profileName, effectId);
-        var after = store.GetProfile(profileName);
+        var isNumeric = int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out _);
+        var catalog = isNumeric ? null : LoadMoodCatalog();
+        var store = OpenMoodStore(role, env);
+
+        var (effectId, removed, after) = store.MutateProfile(profileName, current =>
+        {
+            var targetEffectId = ResolveRemoveEffectId(trimmed, current, catalog);
+            var filtered = current.Entries.Where(e => e.EffectId != targetEffectId).ToArray();
+            if (filtered.Length == current.Entries.Count)
+                return (null, (targetEffectId, false, current));
+            var updated = new MoodProfile(profileName, filtered);
+            return (updated, (targetEffectId, true, updated));
+        });
+
         WriteJson(new
         {
             command = "mood remove",
@@ -191,14 +192,63 @@ internal static partial class KolibriCli
         return 0;
     }
 
+    private static int ResolveRemoveEffectId(string trimmed, MoodProfile current, KoLmafiaCatalog? catalog)
+    {
+        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+        {
+            if (parsed <= 0)
+                throw new ArgumentException($"Effect ID must be a positive integer (got '{trimmed}').");
+            return parsed;
+        }
+
+        var catalogMatches = catalog?.Effects
+            .Where(e => e.Id > 0 && string.Equals(MoodParser.DecodeCatalogText(e.Name), trimmed, StringComparison.OrdinalIgnoreCase))
+            .GroupBy(e => e.Id)
+            .Select(g => g.First())
+            .ToArray() ?? Array.Empty<MafiaEffectRecord>();
+
+        if (catalogMatches.Length > 1)
+        {
+            throw new ArgumentException(
+                $"Ambiguous effect name '{trimmed}' (IDs: {string.Join(", ", catalogMatches.Select(m => m.Id))}). Pass the numeric effect ID instead.");
+        }
+
+        var profileMatches = current.Entries
+            .Where(e => string.Equals(e.EffectName, trimmed, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+
+        if (profileMatches.Length > 1)
+        {
+            throw new ArgumentException(
+                $"Ambiguous effect name '{trimmed}' in profile (IDs: {string.Join(", ", profileMatches.Select(m => m.EffectId))}). Pass the numeric effect ID instead.");
+        }
+
+        if (profileMatches.Length == 1)
+        {
+            if (catalogMatches.Length == 1 && catalogMatches[0].Id != profileMatches[0].EffectId)
+            {
+                throw new ArgumentException(
+                    $"Ambiguous effect name '{trimmed}' (profile has #{profileMatches[0].EffectId}, catalog has #{catalogMatches[0].Id}). Pass the numeric effect ID instead.");
+            }
+            return profileMatches[0].EffectId;
+        }
+
+        return MoodParser.ResolveEffect(trimmed, catalog).Id;
+    }
+
     private static int MoodClear(string[] args, Func<string, string?> env)
     {
         StrictOptions.Only(args, ["--role", "--profile"], Array.Empty<string>());
         var role = StrictOptions.Role(args);
         var profileName = ReadProfileName(args);
         var store = OpenMoodStore(role, env);
-        var cleared = store.Clear(profileName);
-        var after = store.GetProfile(profileName);
+        var (cleared, after) = store.MutateProfile(profileName, current =>
+        {
+            if (current.Entries.Count == 0)
+                return (null, (false, current));
+            var empty = new MoodProfile(profileName, Array.Empty<MoodEntry>());
+            return (empty, (true, empty));
+        });
         WriteJson(new
         {
             command = "mood clear",

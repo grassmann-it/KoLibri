@@ -10,15 +10,49 @@ public sealed class MoodRowViewModel : DesktopViewModel
     private string _minTurnsText = "5";
     private string _stepText = string.Empty;
     private string _previewStatus = string.Empty;
+    private int? _loadedEffectId;
+    private string? _loadedEffectName;
+    private string? _loadedDisplayText;
 
     public MoodRowViewModel() { }
 
     public MoodRowViewModel(string effectText, int minTurns, string stepText, string previewStatus = "")
     {
-        _effectText = effectText;
+        _effectText = effectText ?? string.Empty;
         _minTurnsText = Math.Max(1, minTurns).ToString(CultureInfo.InvariantCulture);
-        _stepText = stepText;
-        _previewStatus = previewStatus;
+        _stepText = stepText ?? string.Empty;
+        _previewStatus = previewStatus ?? string.Empty;
+    }
+
+    internal static MoodRowViewModel FromEntry(MoodEntry entry, KoLmafiaCatalog? catalog, GameData? data)
+    {
+        var displayEffect = MoodParser.FormatEffect(entry, catalog);
+        return new MoodRowViewModel(
+            displayEffect,
+            entry.MinTurns,
+            MoodParser.FormatStep(entry, catalog, data))
+        {
+            _loadedEffectId = entry.EffectId,
+            _loadedEffectName = entry.EffectName,
+            _loadedDisplayText = displayEffect.Trim()
+        };
+    }
+
+    public int? LoadedEffectId => _loadedEffectId;
+
+    internal bool TryGetUnchangedLoadedEffect(out int effectId, out string effectName)
+    {
+        if (_loadedEffectId is > 0
+            && !string.IsNullOrWhiteSpace(_loadedEffectName)
+            && string.Equals(_effectText.Trim(), _loadedDisplayText, StringComparison.Ordinal))
+        {
+            effectId = _loadedEffectId.Value;
+            effectName = _loadedEffectName;
+            return true;
+        }
+        effectId = 0;
+        effectName = string.Empty;
+        return false;
     }
 
     public string EffectText
@@ -60,6 +94,7 @@ public sealed class MoodEditorViewModel : DesktopViewModel
     private string _profileName = MoodStore.DefaultProfileName;
     private string _statusMessage = "Add buffs to maintain during adventure runs or apply now.";
     private bool _hasError;
+    private string? _loadError;
 
     public MoodEditorViewModel(string stateRoot, KoLmafiaCatalog? catalog = null, GameData? data = null)
     {
@@ -96,6 +131,18 @@ public sealed class MoodEditorViewModel : DesktopViewModel
         set => SetProperty(ref _hasError, value);
     }
 
+    public bool HasLoadError => _loadError is not null;
+
+    public string? LoadError => _loadError;
+
+    private void SetLoadError(string? message)
+    {
+        if (string.Equals(_loadError, message, StringComparison.Ordinal)) return;
+        _loadError = message;
+        OnPropertyChanged(nameof(HasLoadError));
+        OnPropertyChanged(nameof(LoadError));
+    }
+
     public MoodStore StoreForCurrentRole()
         => MoodStore.ForAccount(_stateRoot, DesktopAccounts.IdOf(_role));
 
@@ -106,6 +153,7 @@ public sealed class MoodEditorViewModel : DesktopViewModel
             ProfileName = profileName;
         OnPropertyChanged(nameof(Role));
         Rows.Clear();
+        SetLoadError(null);
         HasError = false;
         try
         {
@@ -113,10 +161,7 @@ public sealed class MoodEditorViewModel : DesktopViewModel
             var profile = store.GetProfile(_profileName);
             foreach (var entry in profile.Entries)
             {
-                Rows.Add(new MoodRowViewModel(
-                    entry.EffectName,
-                    entry.MinTurns,
-                    MoodParser.FormatStep(entry, _catalog, _data)));
+                Rows.Add(MoodRowViewModel.FromEntry(entry, _catalog, _data));
             }
             StatusMessage = Rows.Count == 0
                 ? $"No mood effects saved for {role} ({profile.Name})."
@@ -124,6 +169,7 @@ public sealed class MoodEditorViewModel : DesktopViewModel
         }
         catch (Exception ex) when (ex is MoodStoreException or ArgumentException)
         {
+            SetLoadError(ex.Message);
             HasError = true;
             StatusMessage = ex.Message;
         }
@@ -133,17 +179,51 @@ public sealed class MoodEditorViewModel : DesktopViewModel
     {
         var row = new MoodRowViewModel(effectText, minTurns, stepText);
         Rows.Add(row);
-        HasError = false;
+        if (!HasLoadError)
+            HasError = false;
         return row;
     }
 
     public void RemoveRow(MoodRowViewModel row)
     {
-        if (Rows.Remove(row))
+        if (Rows.Remove(row) && !HasLoadError)
             HasError = false;
     }
 
     public bool TryBuildProfile(out MoodProfile? profile, out string? error)
+    {
+        profile = null;
+        error = null;
+
+        if (_loadError is not null)
+        {
+            // Check whether the underlying file on disk has been repaired; if not, keep failing closed.
+            try
+            {
+                _ = StoreForCurrentRole().GetProfile(_profileName);
+                if (Rows.Count == 0)
+                    LoadForRole(_role, _profileName);
+                else
+                    SetLoadError(null);
+            }
+            catch (Exception ex) when (ex is MoodStoreException or ArgumentException)
+            {
+                SetLoadError(ex.Message);
+                error = _loadError;
+                return false;
+            }
+
+            if (_loadError is not null)
+            {
+                error = _loadError;
+                return false;
+            }
+        }
+
+        return TryBuildProfileFromRows(out profile, out error);
+    }
+
+    private bool TryBuildProfileFromRows(out MoodProfile? profile, out string? error)
     {
         profile = null;
         error = null;
@@ -170,7 +250,7 @@ public sealed class MoodEditorViewModel : DesktopViewModel
             }
             try
             {
-                var effect = MoodParser.ResolveEffect(row.EffectText, _catalog);
+                var effect = ResolveRowEffect(row);
                 var step = MoodParser.ParseStep(row.StepText, _catalog, _data);
                 entries.Add(new MoodEntry(effect.Id, effect.Name, minTurns, step.Kind, step.Id, step.Times));
             }
@@ -195,9 +275,22 @@ public sealed class MoodEditorViewModel : DesktopViewModel
         return true;
     }
 
+    private MoodParser.ResolvedEffect ResolveRowEffect(MoodRowViewModel row)
+    {
+        try
+        {
+            return MoodParser.ResolveEffect(row.EffectText, _catalog);
+        }
+        catch (ArgumentException) when (row.TryGetUnchangedLoadedEffect(out var loadedId, out var loadedName))
+        {
+            // Preserves custom non-catalog effect IDs loaded from moods.json when the user did not edit EffectText.
+            return new MoodParser.ResolvedEffect(loadedId, loadedName);
+        }
+    }
+
     public bool Save()
     {
-        if (!TryBuildProfile(out var profile, out var error))
+        if (!TryBuildProfileFromRows(out var profile, out var error))
         {
             HasError = true;
             StatusMessage = error!;
@@ -206,12 +299,15 @@ public sealed class MoodEditorViewModel : DesktopViewModel
         try
         {
             StoreForCurrentRole().Save(profile!);
+            SetLoadError(null);
             HasError = false;
             StatusMessage = $"Saved {profile!.Entries.Count} mood effect(s) for {_role} ({profile.Name}).";
             return true;
         }
         catch (Exception ex) when (ex is MoodStoreException or ArgumentException or IOException or UnauthorizedAccessException)
         {
+            if (ex is MoodStoreException)
+                SetLoadError(ex.Message);
             HasError = true;
             StatusMessage = ex.Message;
             return false;
@@ -256,7 +352,7 @@ public sealed class MoodEditorViewModel : DesktopViewModel
 
         var okCount = previews.Count(p => p.Verdict == "ok");
         var needCount = previews.Count(p => p.Verdict is "needs-cast" or "needs-item");
-        var blockedCount = previews.Count(p => p.Verdict is "no-mp" or "no-item");
+        var blockedCount = previews.Count(p => p.Verdict is "no-mp" or "no-item" or "unknown-skill");
         HasError = blockedCount > 0;
         StatusMessage = $"Preview (cached): {okCount} ok · {needCount} to renew"
             + (blockedCount > 0 ? $" · {blockedCount} blocked (low MP/item)" : string.Empty);
@@ -270,6 +366,7 @@ public sealed class MoodEditorViewModel : DesktopViewModel
         "needs-item" => $"use ({preview.CurrentTurns}t)",
         "no-mp" => $"no MP ({preview.CurrentTurns}t)",
         "no-item" => $"no item ({preview.CurrentTurns}t)",
+        "unknown-skill" => $"unknown skill ({preview.CurrentTurns}t)",
         _ => preview.Verdict
     };
 }

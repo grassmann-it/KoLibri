@@ -222,4 +222,32 @@ public sealed class CliMoodTests : IDisposable
         Assert.Contains(_kol.Requests, r => r.Method == "POST" && r.Path.Contains("runskillz.php"));
         Assert.Contains(_kol.Requests, r => r.Method == "POST" && r.Path.Contains("adventure.php"));
     }
+
+    [Fact]
+    public async Task Mood_remove_rejects_ambiguous_effect_name_even_when_present_in_profile_until_numeric_id_given()
+    {
+        // #597 is one of 6 "A Little Bit Evil" effects in the catalog
+        var (addCode, addJson, _) = await RunCli(
+            "mood", "add", "--role", "main", "--effect", "597", "--min-turns", "5", "--step", "item:seal eyeball");
+        Assert.Equal(0, addCode);
+        Assert.Equal(597, addJson.GetProperty("entry").GetProperty("effectId").GetInt32());
+        Assert.Equal("A Little Bit Evil", addJson.GetProperty("entry").GetProperty("effectName").GetString());
+
+        var (ambCode, _, ambErr) = await RunCli(
+            "mood", "remove", "--role", "main", "--effect", "A Little Bit Evil");
+        Assert.Equal(2, ambCode);
+        Assert.Contains("Ambiguous", ambErr);
+        Assert.Contains("597", ambErr);
+
+        // Entry #597 is still intact
+        var (listCode, listJson, _) = await RunCli("mood", "list", "--role", "main");
+        Assert.Equal(0, listCode);
+        Assert.Equal(1, listJson.GetProperty("entries").GetArrayLength());
+
+        // Removing by numeric ID succeeds
+        var (rmCode, rmJson, _) = await RunCli("mood", "remove", "--role", "main", "--effect", "597");
+        Assert.Equal(0, rmCode);
+        Assert.True(rmJson.GetProperty("removed").GetBoolean());
+        Assert.Equal(0, rmJson.GetProperty("entries").GetArrayLength());
+    }
 }

@@ -45,20 +45,7 @@ public sealed class RelayServer : IDisposable
     public const string EntryPath = "/__kolibri/enter";
     public const string MainpaneParameter = "__kolibri_mainpane";
 
-    private static readonly Regex FrameTagRegex = new(
-        @"<frame\b[^>]*>",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
-        TimeSpan.FromSeconds(1));
-
-    private static readonly Regex FrameNameMainpaneRegex = new(
-        @"(?<=\s)name\s*=\s*(?:""mainpane""|'mainpane'|mainpane)(?=[\s/>])",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
-        TimeSpan.FromSeconds(1));
-
-    private static readonly Regex FrameSrcAttrRegex = new(
-        @"(?<=\s)src\s*=\s*(?:""[^""]*""|'[^']*'|[^\s/>]+)",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
-        TimeSpan.FromSeconds(1));
+    private readonly record struct FrameAttribute(string Name, string Value, int Start, int End);
 
     private static readonly HashSet<string> SafeLoggedValues = new(StringComparer.OrdinalIgnoreCase)
         { "snarfblat", "action", "whichchoice", "option", "which", "whichitem", "ajax" };
@@ -285,7 +272,7 @@ public sealed class RelayServer : IDisposable
             {
                 var v = req.Headers[name];
                 if (v is null) continue;
-                v = v.Replace(Origin, _o.KolOrigin, StringComparison.OrdinalIgnoreCase);
+                v = RewriteForwardedHeader(name, v);
                 if (outgoing.Headers.TryAddWithoutValidation(name, v))
                     sentHeaders[name] = SafeLoggedHeaders.Contains(name) ? v : "…";
             }
@@ -394,6 +381,48 @@ public sealed class RelayServer : IDisposable
 
     // ---------------------------------------------------------------- mainpane frameset
 
+    private string RewriteForwardedHeader(string name, string value)
+    {
+        if (name.Equals("Referer", StringComparison.OrdinalIgnoreCase)
+            && Uri.TryCreate(value, UriKind.Absolute, out var refUri)
+            && refUri.Scheme == "http" && refUri.Host == "127.0.0.1" && refUri.Port == _o.Port)
+        {
+            var cleaned = StripMainpaneParameter(refUri.PathAndQuery);
+            return _o.KolOrigin.TrimEnd('/') + cleaned + refUri.Fragment;
+        }
+        return value.Replace(Origin, _o.KolOrigin, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static string StripMainpaneParameter(string rawUrl)
+    {
+        if (string.IsNullOrEmpty(rawUrl)) return rawUrl;
+        var q = rawUrl.IndexOf('?');
+        if (q < 0) return rawUrl;
+        var hash = rawUrl.IndexOf('#', q);
+        var query = hash >= 0 ? rawUrl[(q + 1)..hash] : rawUrl[(q + 1)..];
+        var fragment = hash >= 0 ? rawUrl[hash..] : string.Empty;
+        var remaining = new List<string>();
+        var removed = false;
+        foreach (var part in query.Split('&'))
+        {
+            if (part.Length == 0) continue;
+            var eq = part.IndexOf('=');
+            var rawKey = eq >= 0 ? part[..eq] : part;
+            string key;
+            try { key = Uri.UnescapeDataString(rawKey.Replace('+', ' ')); }
+            catch (UriFormatException) { remaining.Add(part); continue; }
+            if (key.Equals(MainpaneParameter, StringComparison.OrdinalIgnoreCase))
+            {
+                removed = true;
+                continue;
+            }
+            remaining.Add(part);
+        }
+        if (!removed) return rawUrl;
+        var rebuilt = remaining.Count == 0 ? rawUrl[..q] : rawUrl[..q] + "?" + string.Join("&", remaining);
+        return rebuilt + fragment;
+    }
+
     internal static bool IsValidMainpaneTarget(string? value)
     {
         if (string.IsNullOrEmpty(value) || value.Length > 512) return false;
@@ -404,17 +433,80 @@ public sealed class RelayServer : IDisposable
             if (ch is '\\' or '"' or '\'' or '<' or '>' or '`') return false;
         }
         if (value.Contains("://", StringComparison.Ordinal)) return false;
-        if (value.StartsWith("/__kolibri/", StringComparison.OrdinalIgnoreCase)) return false;
+        if (HasControlPercentEscape(value)) return false;
+
         var sep = value.IndexOfAny(['?', '#']);
         var pathPart = sep >= 0 ? value[..sep] : value;
-        if (pathPart.Equals("/game.php", StringComparison.OrdinalIgnoreCase)) return false;
-        string decoded;
-        try { decoded = Uri.UnescapeDataString(value); }
-        catch (UriFormatException) { return false; }
-        foreach (var ch in decoded)
-            if (ch < 0x20 || ch == 0x7F) return false;
+        if (!IsAllowedMainpanePath(pathPart)) return false;
+        if (pathPart.Contains('%', StringComparison.Ordinal))
+        {
+            var decodedPath = DecodePercentAscii(pathPart);
+            if (!IsAllowedMainpanePath(decodedPath)) return false;
+        }
         return true;
     }
+
+    private static bool IsAllowedMainpanePath(string pathPart)
+    {
+        if (string.IsNullOrEmpty(pathPart) || pathPart[0] != '/' || pathPart.StartsWith("//", StringComparison.Ordinal))
+            return false;
+        if (pathPart.Contains('\\', StringComparison.Ordinal))
+            return false;
+        if (pathPart.Equals("/__kolibri", StringComparison.OrdinalIgnoreCase)
+            || pathPart.StartsWith("/__kolibri/", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (pathPart.Equals("/game.php", StringComparison.OrdinalIgnoreCase))
+            return false;
+        foreach (var segment in pathPart[1..].Split('/'))
+        {
+            if (segment is "." or "..") return false;
+        }
+        return true;
+    }
+
+    private static bool HasControlPercentEscape(string value)
+    {
+        for (var i = 0; i + 2 < value.Length; i++)
+        {
+            if (value[i] != '%') continue;
+            var hi = HexDigit(value[i + 1]);
+            var lo = HexDigit(value[i + 2]);
+            if (hi < 0 || lo < 0) continue;
+            var b = (hi << 4) | lo;
+            if (b <= 0x1F || b == 0x7F) return true;
+            i += 2;
+        }
+        return false;
+    }
+
+    private static string DecodePercentAscii(string input)
+    {
+        var sb = new StringBuilder(input.Length);
+        for (var i = 0; i < input.Length; i++)
+        {
+            if (input[i] == '%' && i + 2 < input.Length)
+            {
+                var hi = HexDigit(input[i + 1]);
+                var lo = HexDigit(input[i + 2]);
+                if (hi >= 0 && lo >= 0)
+                {
+                    sb.Append((char)((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            sb.Append(input[i]);
+        }
+        return sb.ToString();
+    }
+
+    private static int HexDigit(char c) => c switch
+    {
+        >= '0' and <= '9' => c - '0',
+        >= 'a' and <= 'f' => c - 'a' + 10,
+        >= 'A' and <= 'F' => c - 'A' + 10,
+        _ => -1
+    };
 
     internal static bool TryParseMainpane(string rawUrl, out string upstreamRawUrl, out string? target, out bool invalid)
     {
@@ -443,7 +535,10 @@ public sealed class RelayServer : IDisposable
             {
                 count++;
                 if (eq < 0) { found = string.Empty; continue; }
-                try { found = Uri.UnescapeDataString(part[(eq + 1)..]); }
+                var rawVal = part[(eq + 1)..];
+                foreach (var ch in rawVal)
+                    if (ch is < (char)0x21 or > (char)0x7E) { invalid = true; return false; }
+                try { found = Uri.UnescapeDataString(rawVal); }
                 catch (UriFormatException) { invalid = true; return false; }
             }
             else
@@ -464,18 +559,145 @@ public sealed class RelayServer : IDisposable
 
     internal static string RewriteMainpaneFrame(string html, string target)
     {
+        if (string.IsNullOrEmpty(html)) return html;
         var encoded = WebUtility.HtmlEncode(target);
         var replacement = $"src=\"{encoded}\"";
-        return FrameTagRegex.Replace(html, match =>
+        StringBuilder? sb = null;
+        var lastCopied = 0;
+        var idx = 0;
+        while (idx < html.Length)
         {
-            var tag = match.Value;
-            if (!FrameNameMainpaneRegex.IsMatch(tag)) return tag;
-            if (FrameSrcAttrRegex.IsMatch(tag))
-                return FrameSrcAttrRegex.Replace(tag, _ => replacement, count: 1);
-            return tag.EndsWith("/>", StringComparison.Ordinal)
-                ? tag[..^2] + " " + replacement + "/>"
-                : tag[..^1] + " " + replacement + ">";
-        });
+            var tagStart = html.IndexOf("<frame", idx, StringComparison.OrdinalIgnoreCase);
+            if (tagStart < 0) break;
+            var afterTag = tagStart + 6;
+            if (afterTag >= html.Length || !(IsHtmlSpace(html[afterTag]) || html[afterTag] == '/' || html[afterTag] == '>'))
+            {
+                idx = afterTag;
+                continue;
+            }
+            if (!TryScanFrameTag(html, afterTag, out var tagEnd, out var selfClosing, out var attrs))
+            {
+                idx = afterTag;
+                continue;
+            }
+            var hasName = false;
+            var isMainpane = false;
+            foreach (var attr in attrs)
+            {
+                if (!attr.Name.Equals("name", StringComparison.OrdinalIgnoreCase)) continue;
+                hasName = true;
+                isMainpane = WebUtility.HtmlDecode(attr.Value).Equals("mainpane", StringComparison.OrdinalIgnoreCase);
+                break;
+            }
+            if (hasName && isMainpane)
+            {
+                sb ??= new StringBuilder(html.Length + 64);
+                sb.Append(html, lastCopied, tagStart - lastCopied);
+                sb.Append(RewriteSingleFrameTag(html, tagStart, tagEnd, selfClosing, attrs, replacement));
+                lastCopied = tagEnd;
+            }
+            idx = tagEnd;
+        }
+        if (sb is null) return html;
+        sb.Append(html, lastCopied, html.Length - lastCopied);
+        return sb.ToString();
+    }
+
+    private static bool IsHtmlSpace(char c) => c is ' ' or '\t' or '\r' or '\n' or '\f';
+
+    private static bool TryScanFrameTag(string html, int pos, out int tagEnd, out bool selfClosing, out List<FrameAttribute> attrs)
+    {
+        tagEnd = pos;
+        selfClosing = false;
+        attrs = new List<FrameAttribute>(4);
+        while (pos < html.Length)
+        {
+            while (pos < html.Length && IsHtmlSpace(html[pos])) pos++;
+            if (pos >= html.Length) return false;
+            if (html[pos] == '>') { tagEnd = pos + 1; return true; }
+            if (html[pos] == '/')
+            {
+                if (pos + 1 < html.Length && html[pos + 1] == '>') { selfClosing = true; tagEnd = pos + 2; return true; }
+                pos++;
+                continue;
+            }
+            var attrStart = pos;
+            while (pos < html.Length && !IsHtmlSpace(html[pos]) && html[pos] is not ('=' or '/' or '>')) pos++;
+            if (pos == attrStart) { pos++; continue; }
+            var attrName = html[attrStart..pos];
+            var nameEnd = pos;
+            while (pos < html.Length && IsHtmlSpace(html[pos])) pos++;
+            if (pos < html.Length && html[pos] == '=')
+            {
+                pos++;
+                while (pos < html.Length && IsHtmlSpace(html[pos])) pos++;
+                if (pos >= html.Length) return false;
+                if (html[pos] is '"' or '\'')
+                {
+                    var quote = html[pos++];
+                    var valStart = pos;
+                    while (pos < html.Length && html[pos] != quote) pos++;
+                    if (pos >= html.Length) return false;
+                    var attrVal = html[valStart..pos];
+                    pos++;
+                    attrs.Add(new FrameAttribute(attrName, attrVal, attrStart, pos));
+                }
+                else if (html[pos] == '>')
+                {
+                    attrs.Add(new FrameAttribute(attrName, string.Empty, attrStart, pos));
+                }
+                else
+                {
+                    var valStart = pos;
+                    while (pos < html.Length && !IsHtmlSpace(html[pos]) && html[pos] != '>') pos++;
+                    attrs.Add(new FrameAttribute(attrName, html[valStart..pos], attrStart, pos));
+                }
+            }
+            else
+            {
+                attrs.Add(new FrameAttribute(attrName, string.Empty, attrStart, nameEnd));
+            }
+        }
+        return false;
+    }
+
+    private static string RewriteSingleFrameTag(string html, int tagStart, int tagEnd, bool selfClosing,
+        List<FrameAttribute> attrs, string replacement)
+    {
+        var srcIndices = new List<int>();
+        for (var i = 0; i < attrs.Count; i++)
+        {
+            if (attrs[i].Name.Equals("src", StringComparison.OrdinalIgnoreCase))
+                srcIndices.Add(i);
+        }
+        if (srcIndices.Count == 0)
+        {
+            var closeLen = selfClosing ? 2 : 1;
+            var beforeClose = html[tagStart..(tagEnd - closeLen)];
+            var sep = beforeClose.Length > 0 && IsHtmlSpace(beforeClose[^1]) ? "" : " ";
+            return beforeClose + sep + replacement + html[(tagEnd - closeLen)..tagEnd];
+        }
+        var outTag = new StringBuilder(tagEnd - tagStart + replacement.Length);
+        var cursor = tagStart;
+        for (var s = 0; s < srcIndices.Count; s++)
+        {
+            var attr = attrs[srcIndices[s]];
+            if (s == 0)
+            {
+                outTag.Append(html, cursor, attr.Start - cursor);
+                outTag.Append(replacement);
+                cursor = attr.End;
+            }
+            else
+            {
+                var trimStart = attr.Start;
+                while (trimStart > cursor && IsHtmlSpace(html[trimStart - 1])) trimStart--;
+                outTag.Append(html, cursor, trimStart - cursor);
+                cursor = attr.End;
+            }
+        }
+        outTag.Append(html, cursor, tagEnd - cursor);
+        return outTag.ToString();
     }
 
     private string RewriteOrigins(string text)
@@ -507,7 +729,8 @@ public sealed class RelayServer : IDisposable
         {
             var text = RewriteOrigins(enc.GetString(buffer.GetBuffer(), 0, (int)buffer.Length));
             if (mainpaneTarget is not null && statusCode == 200
-                && string.Equals(ctype?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                && string.Equals(ctype?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase)
+                && IsMainpaneEncoding(enc))
             {
                 text = RewriteMainpaneFrame(text, mainpaneTarget);
                 res.Headers["Cache-Control"] = "no-store";
@@ -530,8 +753,14 @@ public sealed class RelayServer : IDisposable
         var cs = ctype?.CharSet;
         if (string.IsNullOrWhiteSpace(cs))
             return string.Equals(ctype?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase) ? Encoding.Latin1 : new UTF8Encoding(false);
-        try { return Encoding.GetEncoding(cs.Trim('"', '\'')); } catch { return null; }
+        var trimmed = cs.Trim('"', '\'');
+        if (trimmed.Equals("utf-8", StringComparison.OrdinalIgnoreCase) || trimmed.Equals("utf8", StringComparison.OrdinalIgnoreCase))
+            return new UTF8Encoding(false);
+        try { return Encoding.GetEncoding(trimmed); } catch { return null; }
     }
+
+    private static bool IsMainpaneEncoding(Encoding enc)
+        => enc.CodePage == Encoding.UTF8.CodePage || enc.CodePage == Encoding.Latin1.CodePage;
 
     private static async Task WriteAsync(Stream output, byte[] data, CancellationToken ct)
     {

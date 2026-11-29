@@ -91,6 +91,8 @@ public sealed class MoodsTests : IDisposable
     [InlineData("a/b")]
     [InlineData("a\\b")]
     [InlineData("Main")]
+    [InlineData("main\n")]
+    [InlineData("default\n")]
     [InlineData("has space")]
     [InlineData("a_very_long_identifier_over_32_characters")]
     public void MoodStore_rejects_invalid_account_and_profile_identifiers(string bad)
@@ -99,6 +101,53 @@ public sealed class MoodsTests : IDisposable
         var store = MoodStore.ForAccount(_state, "main");
         Assert.Throws<ArgumentException>(() => store.GetProfile(bad));
         Assert.Throws<ArgumentException>(() => store.Save(new MoodProfile(bad, Array.Empty<MoodEntry>())));
+    }
+
+    [Theory]
+    [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":5,"id":6006}]}}}""")]
+    [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":5,"kind":0,"id":6006}]}}}""")]
+    [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":5,"kind":"cast","id":6006}]}}}""")]
+    [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":5,"kind":"Rest","id":6006}]}}}""")]
+    [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":0,"kind":"Cast","id":6006}]}}}""")]
+    [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":5,"kind":"Cast","id":6006,"times":0}]}}}""")]
+    [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":5,"kind":"Cast","id":6006,"times":51}]}}}""")]
+    [InlineData("""{"version":1,"profiles":{"main\n":{"entries":[]}}}""")]
+    public void MoodStore_Load_rejects_missing_or_invalid_kind_times_minTurns_and_profile_names(string badJson)
+    {
+        var store = MoodStore.ForAccount(_state, "main");
+        Directory.CreateDirectory(Path.GetDirectoryName(store.FilePath)!);
+        File.WriteAllText(store.FilePath, badJson);
+
+        Assert.Throws<MoodStoreException>(() => store.Load());
+        Assert.Equal(badJson, File.ReadAllText(store.FilePath));
+    }
+
+    [Fact]
+    public async Task MoodStore_uses_lock_file_unique_tmp_and_atomic_MutateProfile()
+    {
+        var store = MoodStore.ForAccount(_state, "main", lockTimeoutMs: 120);
+        Directory.CreateDirectory(Path.GetDirectoryName(store.FilePath)!);
+
+        // Holding an exclusive lock on FilePath + ".lock" simulates another process holding the lock
+        using (var held = new FileStream(store.FilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Throws<MoodStoreException>(() =>
+                store.Save(new MoodProfile("default", [new MoodEntry(63, "Polka of Plenty", 5, MoodStepKind.Cast, 6006)])));
+        }
+
+        // Concurrent MutateProfile calls across threads must preserve every entry and leave zero .tmp files
+        var tasks = Enumerable.Range(1, 10).Select(i => Task.Run(() =>
+        {
+            var s = MoodStore.ForAccount(_state, "main");
+            s.MutateProfile("default", current =>
+                new MoodProfile("default", current.Entries.Append(new MoodEntry(i, $"Effect {i}", 5, MoodStepKind.Cast, 6006)).ToArray()));
+        }));
+        await Task.WhenAll(tasks);
+
+        var final = store.GetProfile("default");
+        Assert.Equal(10, final.Entries.Count);
+        var dirFiles = Directory.GetFiles(Path.GetDirectoryName(store.FilePath)!);
+        Assert.DoesNotContain(dirFiles, f => f.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase));
     }
 
     // ------------------------------------------------------------------ MoodCompiler
@@ -173,6 +222,90 @@ public sealed class MoodsTests : IDisposable
         var bigProfile = new MoodProfile("big", Enumerable.Range(1, 6)
             .Select(i => new MoodEntry(i, $"Effect {i}", 5, MoodStepKind.Cast, 6006)).ToArray());
         Assert.Equal(8, MoodCompiler.StepsPerTurn(bigProfile));
+
+        var multiItemProfile = new MoodProfile("items",
+            [new MoodEntry(999, "Custom Buff", 15, MoodStepKind.UseItem, 231, 6)]);
+        Assert.Equal(8, MoodCompiler.StepsPerTurn(multiItemProfile));
+    }
+
+    [Fact]
+    public async Task MoodCompiler_UseItem_with_Times_greater_than_1_emits_up_to_Times_uses_per_turn()
+    {
+        await using var client = CreateClient(new FakeKol());
+        var profile = new MoodProfile("default",
+            [new MoodEntry(999, "Custom Buff", 10, MoodStepKind.UseItem, 231, 3)]);
+        var policy = MoodCompiler.ToRecoveryPolicy(profile, client.Data);
+        var baseStatus = new Status("Tester", 10, 1000, 50, DateTimeOffset.UtcNow) { Hp = 100, MaxHp = 100, Mp = 50, MaxMp = 50 };
+
+        // Step 1: 3 owned, 0 done -> UseItem(231)
+        var inv3 = new Inventory([new InventoryItem(231, "Doc Galaktik's Pungent Unguent", 3)], DateTimeOffset.UtcNow);
+        var s1 = policy.Next(new RecoveryContext(baseStatus, inv3, Array.Empty<RecoveryStep>()));
+        Assert.Equal(RecoveryStep.UseItem(231), s1);
+
+        // Step 2: 2 owned, 1 done, 4 turns (< 10) -> UseItem(231) (not blocked by UpkeepPolicy!)
+        var inv2 = new Inventory([new InventoryItem(231, "Doc Galaktik's Pungent Unguent", 2)], DateTimeOffset.UtcNow);
+        var status4 = baseStatus with { Effects = [new ActiveEffect(999, "Custom Buff", 4)] };
+        var s2 = policy.Next(new RecoveryContext(status4, inv2, [RecoveryStep.UseItem(231)]));
+        Assert.Equal(RecoveryStep.UseItem(231), s2);
+
+        // Step 3: 1 owned, 2 done, 8 turns (< 10) -> UseItem(231)
+        var inv1 = new Inventory([new InventoryItem(231, "Doc Galaktik's Pungent Unguent", 1)], DateTimeOffset.UtcNow);
+        var status8 = baseStatus with { Effects = [new ActiveEffect(999, "Custom Buff", 8)] };
+        var s3 = policy.Next(new RecoveryContext(status8, inv1, [RecoveryStep.UseItem(231), RecoveryStep.UseItem(231)]));
+        Assert.Equal(RecoveryStep.UseItem(231), s3);
+
+        // Once done == Times (3), even if turns < MinTurns -> None
+        var status9 = baseStatus with { Effects = [new ActiveEffect(999, "Custom Buff", 9)] };
+        var s4 = policy.Next(new RecoveryContext(status9, inv1, [RecoveryStep.UseItem(231), RecoveryStep.UseItem(231), RecoveryStep.UseItem(231)]));
+        Assert.Equal(RecoveryStep.None, s4);
+    }
+
+    [Fact]
+    public async Task Unknown_skill_fails_closed_and_long_mp_math_and_times_bounds_prevent_overflow()
+    {
+        var kol = new FakeKol();
+        await using var client = CreateClient(kol);
+        await using var session = await client.OpenAsync("main");
+
+        var unknownProfile = new MoodProfile("default",
+            [new MoodEntry(63, "Polka of Plenty", 5, MoodStepKind.Cast, 999_999, 1)]);
+        var status = new Status("Tester", 10, 1000, 50, DateTimeOffset.UtcNow) { Hp = 100, MaxHp = 100, Mp = 500, MaxMp = 500 };
+
+        // 1. Offline Preview reports "unknown-skill" with zero network calls
+        var offline = MoodExecutor.Preview(status, null, unknownProfile, client.Data);
+        Assert.Empty(kol.Requests);
+        Assert.Equal("unknown-skill", offline.Single().Verdict);
+
+        // 2. MoodCompiler stops before any cast
+        var policy = MoodCompiler.ToRecoveryPolicy(unknownProfile, client.Data);
+        var stopStep = policy.Next(new RecoveryContext(status, null, Array.Empty<RecoveryStep>()));
+        Assert.Equal(RecoveryStepKind.Stop, stopStep.Kind);
+        Assert.Equal("Unknown skill #999999; MP cost cannot be verified.", stopStep.Reason);
+
+        // 3. ApplyNowAsync stops before any POST
+        var applyRes = await MoodExecutor.ApplyNowAsync(session, unknownProfile);
+        Assert.False(applyRes.Satisfied);
+        Assert.Equal("Unknown skill #999999; MP cost cannot be verified.", applyRes.StopReason);
+        Assert.DoesNotContain(kol.Requests, r => r.Method == "POST");
+
+        // 4. Long MP calculation: 100_000_000 * 30 = 3_000_000_000L (> int.MaxValue) must NOT overflow to negative
+        var hugeCatalog = new KoLmafiaCatalog(
+            Monsters: [], Items: [],
+            Skills: [new MafiaSkillRecord { Id = 77777, Name = "Mega Buff", MpCost = 100_000_000 }],
+            Adventures: [], Zones: [], Effects: [], Modifiers: [], Concoctions: [], MonsterParts: [], Restores: [],
+            LoadedAt: DateTimeOffset.UtcNow, SourcePath: "test");
+        var hugeEval = MoodExecutor.Evaluate(
+            new MoodProfile("default", [new MoodEntry(63, "Polka of Plenty", 5, MoodStepKind.Cast, 77777, 30)]),
+            status, null, data: null, catalog: hugeCatalog);
+        Assert.Equal("no-mp", hugeEval.Single().Verdict);
+
+        // 5. Times bounds 1..50 enforced in MoodCompiler.ValidateEntries and MoodParser.ParseStep
+        Assert.Throws<ArgumentException>(() => MoodCompiler.ValidateEntries(
+            [new MoodEntry(63, "Polka of Plenty", 5, MoodStepKind.Cast, 6006, 51)]));
+        Assert.Throws<ArgumentException>(() => MoodParser.ParseStep("cast 51 6006", hugeCatalog, client.Data));
+        Assert.Throws<ArgumentException>(() => MoodParser.ParseStep("cast 0 6006", hugeCatalog, client.Data));
+        Assert.Throws<ArgumentException>(() => MoodParser.ParseStep("use 999999999999 231", hugeCatalog, client.Data));
+        Assert.Equal(50, MoodParser.ParseStep("cast 50 6006", hugeCatalog, client.Data).Times);
     }
 
     // ------------------------------------------------------------------ MoodExecutor
@@ -260,7 +393,7 @@ public sealed class MoodsTests : IDisposable
         Assert.Contains("Not enough", noItemRes.StopReason);
         Assert.DoesNotContain(noItemKol.Requests, r => r.Method == "POST");
 
-        // Cap at maxSteps = 1
+        // Cap at maxSteps = 2 even when entry.Times == 10: must send at most 2 single POSTs!
         var capKol = new FakeKol();
         var capTurns = 0;
         capKol.On("GET api.php?what=status", (_, _) => FakeKol.Html(capTurns == 0
@@ -274,10 +407,22 @@ public sealed class MoodsTests : IDisposable
         await using var capClient = CreateClient(capKol);
         await using var capSession = await capClient.OpenAsync("main");
         var capped = await MoodExecutor.ApplyNowAsync(capSession, new MoodProfile("default",
-            [new MoodEntry(63, "Polka of Plenty", 10, MoodStepKind.Cast, 6006)]), maxSteps: 1);
+            [new MoodEntry(63, "Polka of Plenty", 20, MoodStepKind.Cast, 6006, Times: 10)]), maxSteps: 2);
         Assert.False(capped.Satisfied);
-        Assert.Single(capped.Steps);
-        Assert.Contains("Reached max mood steps (1)", capped.StopReason);
+        Assert.Equal(2, capped.Steps.Count);
+        Assert.Equal(2, capKol.Requests.Count(r => r.Method == "POST" && r.Path.Contains("runskillz.php")));
+        Assert.Contains("Reached max mood steps (2)", capped.StopReason);
+
+        // No-progress with Times == 5 must abort after 1 single POST (never 5 POSTs!)
+        var stuckMultiKol = new FakeKol();
+        stuckMultiKol.On("POST runskillz.php", (_, _) => FakeKol.Html("<html><body>You acquire an effect: <b>Polka of Plenty</b></body></html>"));
+        await using var stuckMultiClient = CreateClient(stuckMultiKol);
+        await using var stuckMultiSession = await stuckMultiClient.OpenAsync("main");
+        var stuckMulti = await MoodExecutor.ApplyNowAsync(stuckMultiSession, new MoodProfile("default",
+            [new MoodEntry(63, "Polka of Plenty", 20, MoodStepKind.Cast, 6006, Times: 5)]), maxSteps: 10);
+        Assert.False(stuckMulti.Satisfied);
+        Assert.Single(stuckMulti.Steps);
+        Assert.Equal(1, stuckMultiKol.Requests.Count(r => r.Method == "POST"));
     }
 
     [Fact]

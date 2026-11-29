@@ -27,7 +27,7 @@ public sealed class BrowserView : UserControl, IDisposable
     private AccountRole? _hostRole;
     private KolibriSession? _hostBinding;
     private IEmbeddedBrowser? _web;
-    private string? _lastCompletedUrl;
+    private readonly BrowserAddressState _addressState = new();
     private bool _engineSeen;
     private bool _navigated;
     private bool _disposed;
@@ -267,9 +267,9 @@ public sealed class BrowserView : UserControl, IDisposable
             web.NavigationCompleted += url => Dispatcher.UIThread.Post(() =>
             {
                 if (generation != _generation) return;
-                _engineSeen = true; _navigated = true; _lastCompletedUrl = url; UpdateNavButtons();
-                var shown = BrowserNavigationPolicy.DisplayPath(origin, url);
-                if (shown.Length > 0) _address.Text = shown;
+                _engineSeen = true; _navigated = true; UpdateNavButtons();
+                var shown = _addressState.OnNavigationCompleted(origin, url);
+                if (!string.IsNullOrEmpty(shown)) _address.Text = shown;
             });
             // A new window is never opened here; same-origin targets load in this view, others ask first.
             web.NewWindowRequested += url => Dispatcher.UIThread.Post(async () =>
@@ -338,10 +338,12 @@ public sealed class BrowserView : UserControl, IDisposable
         }
         if (string.Equals(resolved, "/game.php", StringComparison.OrdinalIgnoreCase))
         {
+            var shownTop = _addressState.RecordMainpaneNavigation("/game.php");
+            _address.Text = shownTop;
             if (_web is { } topWeb)
             {
                 topWeb.Navigate(_host.EntryUri("/game.php"));
-                _status("Browser: /game.php");
+                _status($"Browser: {shownTop}");
             }
             return;
         }
@@ -350,23 +352,32 @@ public sealed class BrowserView : UserControl, IDisposable
             _status("The address bar only opens valid KoL pages, for example /main.php.");
             return;
         }
-        if (_web is not { } web) return;
-        if (_navigated && BrowserNavigationPolicy.IsGameFramesetUrl(_hostOrigin, _lastCompletedUrl))
+        var redacted = BrowserNavigationPolicy.RedactUrl(resolved);
+        if (_web is not { } web)
+        {
+            _addressState.RecordMainpaneNavigation(resolved);
+            _address.Text = redacted;
+            return;
+        }
+        if (_navigated && BrowserNavigationPolicy.IsGameFramesetUrl(_hostOrigin, _addressState.LastCompletedUrl))
         {
             var generation = _generation;
             if (await web.TryExecuteScriptAsync(BrowserNavigationPolicy.MainpaneScript(resolved)))
             {
                 if (generation == _generation)
                 {
-                    _address.Text = resolved;
-                    _status($"Browser: {resolved}");
+                    var shown = _addressState.RecordMainpaneNavigation(resolved);
+                    _address.Text = shown;
+                    _status($"Browser: {shown}");
                 }
                 return;
             }
             if (generation != _generation || _host is null || !ReferenceEquals(_web, web)) return;
         }
+        var fallbackShown = _addressState.RecordMainpaneNavigation(resolved);
+        _address.Text = fallbackShown;
         web.Navigate(_host.EntryUri(BrowserNavigationPolicy.FramesetPath(resolved)));
-        _status($"Browser: {resolved}");
+        _status($"Browser: {fallbackShown}");
     }
 
     private void UpdateNavButtons()
@@ -399,7 +410,7 @@ public sealed class BrowserView : UserControl, IDisposable
     {
         var web = _web;
         _web = null;
-        _lastCompletedUrl = null;
+        _addressState.ClearCompletedUrl();
         _body.Content = _messagePanel;
         SetControlsEnabled(false);
         if (web is WebKitGtkView gtk) gtk.Release();
@@ -416,10 +427,7 @@ public sealed class BrowserView : UserControl, IDisposable
         {
             if (_host is null) await OpenAsync();
             if (_host is null) { _status("Sign in first: the relay needs a KoL session."); return; }
-            var current = BrowserNavigationPolicy.ResolveTyped(_hostOrigin, _address.Text);
-            var target = current is not null && current != "/" && BrowserNavigationPolicy.IsValidMainpaneTarget(current)
-                ? BrowserNavigationPolicy.FramesetPath(current)
-                : "/game.php";
+            var target = _addressState.ResolveSystemBrowserTarget(_hostOrigin, _address.Text);
             // The URL carries this run's secret; it goes to the default browser only, never into a log.
             Process.Start(new ProcessStartInfo(_host.EntryUri(target).ToString()) { UseShellExecute = true });
             _status("The relay was opened in your system browser.");
@@ -469,6 +477,7 @@ public sealed class BrowserView : UserControl, IDisposable
         DetachWebView();
         if (_host is { } host) DisposeInBackground(host);
         _host = null; _hostRole = null; _hostBinding = null; _hostOrigin = "";
+        _addressState.Reset();
         _address.Text = "";
     }
 

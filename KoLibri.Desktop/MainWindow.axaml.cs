@@ -805,6 +805,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
 
             status.Text = "Logging in…";
             status.Foreground = ThemeBrush("WarningBrush", Brushes.DarkGoldenrod);
+            CancelMoodApply();
             _browserPanel?.StopForLogin(); // the old relay host still holds the previous login's cookie
             if (reuseStored)
             {
