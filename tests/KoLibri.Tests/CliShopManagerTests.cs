@@ -211,4 +211,76 @@ public sealed class CliShopManagerTests : IDisposable
         Assert.Equal("Updated", allowedJson.GetProperty("results")[0].GetProperty("status").GetString());
         Assert.Equal(1, _kol.Count("POST", "backoffice.php"));
     }
+
+    [Theory]
+    [InlineData("http500")]
+    [InlineData("unexpected")]
+    [InlineData("login")]
+    public async Task Shop_take_back_returns_unclear_exit_4_when_post_verification_get_fails_or_is_unrecognized(string mode)
+    {
+        var token = await MintApprovalTokenAsync();
+        var postDone = false;
+        _kol.On("GET backoffice.php", (_, _) =>
+        {
+            if (!postDone)
+                return FakeKol.Html(ShopHtml((10881, "11-leaf clover", 2, 25_000, 0)));
+            return mode switch
+            {
+                "http500" => new HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError)
+                {
+                    Content = new StringContent("server error")
+                },
+                "login" => FakeKol.Html("""<html><body><form action="login.php"><input name="loginname"><input name="pwd" value="x"></form></body></html>"""),
+                _ => FakeKol.Html("<html><body>Temporary error page without store form</body></html>")
+            };
+        });
+        _kol.On("POST backoffice.php", (_, _) =>
+        {
+            postDone = true;
+            return FakeKol.Html("<!-- U:ok -->");
+        });
+
+        // Take back all 2 units: an unexpected/empty page must NEVER look like Done, and a failed GET must NEVER fall back to cache and look like Rejected!
+        var (code, json, err) = await Cli(
+            "shop", "take-back", "--role", "mallbot", "--item", "10881", "--qty", "2",
+            "--execute", "--approval-token", token);
+        Assert.True(code == 4, $"Mode '{mode}': expected exit 4 (Unclear), got {code}. stderr={err}");
+        Assert.True(json.GetProperty("executed").GetBoolean());
+        var outcome = json.GetProperty("outcome");
+        Assert.True(outcome.GetProperty("unclear").GetBoolean());
+        Assert.False(outcome.GetProperty("confirmed").GetBoolean());
+        Assert.Equal(1, _kol.Count("POST", "backoffice.php"));
+    }
+
+    [Fact]
+    public async Task Apply_prices_rejects_price_above_999_999_999_before_any_http()
+    {
+        var (code, _, err) = await Cli(
+            "--experimental", "apply-prices", "--role", "mallbot", "--set", "10881:25000:1000000000");
+        Assert.NotEqual(0, code);
+        Assert.Contains("999,999,999", err);
+        Assert.Empty(_kol.Requests);
+    }
+
+    [Fact]
+    public async Task Apply_prices_mixed_batch_blocks_when_expected_price_reaches_hoarding_threshold_even_if_live_price_differs()
+    {
+        // Live price for 194 is below 100M (95M), while ExpectedCurrentPrice is 100M (>= threshold) and NewPrice lowers it.
+        _kol.On("GET backoffice.php", ShopHtml(
+            (10881, "11-leaf clover", 4, 25_000, 0),
+            (194, "Mr. Accessory", 1, 95_000_000, 0)));
+
+        var (code, json, _) = await Cli(
+            "--experimental", "apply-prices", "--role", "mallbot",
+            "--set", "10881:25000:24000",
+            "--set", "194:100000000:50000000",
+            "--commit");
+        Assert.Equal(3, code);
+        Assert.False(json.GetProperty("committed").GetBoolean());
+        Assert.False(json.GetProperty("succeeded").GetBoolean());
+        var results = json.GetProperty("results").EnumerateArray().ToArray();
+        Assert.Equal("Ready", results.Single(r => r.GetProperty("itemId").GetString() == "10881").GetProperty("status").GetString());
+        Assert.Equal("HoardingProtected", results.Single(r => r.GetProperty("itemId").GetString() == "194").GetProperty("status").GetString());
+        Assert.Equal(0, _kol.Count("POST", "backoffice.php"));
+    }
 }

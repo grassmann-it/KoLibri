@@ -176,9 +176,9 @@ internal static partial class KolibriCli
         var confirmed = result.Status == ActionStatus.Done;
         var unclear = result.Status == ActionStatus.Unclear;
         ShopListing? after = null;
-        if (confirmed || unclear)
+        if (confirmed)
         {
-            try { after = (await session.Shop.GetListingsAsync(refresh: true)).FirstOrDefault(l => l.Item.Id == item); }
+            try { after = (await session.Shop.GetListingsAsync(refresh: false)).FirstOrDefault(l => l.Item.Id == item); }
             catch (KolibriException) { }
         }
         var outcome = new
@@ -232,9 +232,9 @@ internal static partial class KolibriCli
         var confirmed = result.Status == ActionStatus.Done;
         var unclear = result.Status == ActionStatus.Unclear;
         ShopListing? after = null;
-        if (confirmed || unclear)
+        if (confirmed)
         {
-            try { after = (await session.Shop.GetListingsAsync(refresh: true)).FirstOrDefault(l => l.Item.Id == item); }
+            try { after = (await session.Shop.GetListingsAsync(refresh: false)).FirstOrDefault(l => l.Item.Id == item); }
             catch (KolibriException) { }
         }
         var sent = confirmed || unclear || (result.Rejection is { } r && !r.Contains("Nothing was sent", StringComparison.OrdinalIgnoreCase));

@@ -299,4 +299,251 @@ public sealed class DesktopShopManagerTests
         Assert.Equal(1, vm.Rows.Single(r => r.ItemId == "10881").Quantity);
         Assert.Contains(log.Entries, e => e.Message.Contains("Took back 2"));
     }
+
+    [Fact]
+    public async Task Pure_price_edit_sends_null_LimitPerDay_and_preserves_externally_set_daily_limit()
+    {
+        var livePrice = 28_000L;
+        var liveLimit = 0;
+        var postedForm = string.Empty;
+        var kol = new FakeKol()
+            .On("GET backoffice.php", (_, _) => FakeKol.Html(ShopHtml((10881, "11-leaf clover", 4, livePrice, liveLimit))))
+            .On("POST backoffice.php", (_, form) =>
+            {
+                postedForm = Uri.UnescapeDataString(form);
+                livePrice = 26_500L;
+                return FakeKol.Html("<!-- U:ok -->");
+            });
+
+        await using var accounts = CreateAccountsWithMainAndMallbot(kol);
+        var vm = new LiveMallViewModel(AccountRole.Mallbot, new DesktopLiveDataProvider(accounts));
+        await vm.LoadAsync();
+
+        // User edits ONLY the price (limit stays untouched at 0)
+        var clover = Assert.Single(vm.Rows);
+        clover.DraftPriceText = "26500";
+
+        // Meanwhile, an external tool sets a daily limit of 5 in KoL
+        liveLimit = 5;
+
+        var result = await vm.SaveChangesAsync();
+        Assert.Equal(ActionStatus.Done, result.Status);
+        Assert.Contains("price[10881]=26500", postedForm);
+        Assert.Contains("limit[10881]=5", postedForm);
+        Assert.Equal(5, Assert.Single(vm.Rows).CurrentLimitPerDay);
+    }
+
+    [Fact]
+    public async Task SaveChangesAsync_executes_exact_confirmed_snapshot_even_if_drafts_change_later()
+    {
+        var cloverPrice = 28_000L;
+        var meatcarPrice = 17_999L;
+        var postedForm = string.Empty;
+        var kol = new FakeKol()
+            .On("GET backoffice.php", (_, _) => FakeKol.Html(ShopHtml(
+                (10881, "11-leaf clover", 4, cloverPrice, 0),
+                (989, "tiny plastic bitchin' meatcar", 10, meatcarPrice, 0))))
+            .On("POST backoffice.php", (_, form) =>
+            {
+                postedForm = Uri.UnescapeDataString(form);
+                cloverPrice = 26_500L;
+                return FakeKol.Html("<!-- U:ok -->");
+            });
+
+        await using var accounts = CreateAccountsWithMainAndMallbot(kol);
+        var vm = new LiveMallViewModel(AccountRole.Mallbot, new DesktopLiveDataProvider(accounts));
+        await vm.LoadAsync();
+
+        var clover = vm.Rows.Single(r => r.ItemId == "10881");
+        var meatcar = vm.Rows.Single(r => r.ItemId == "989");
+        clover.DraftPriceText = "26500";
+
+        // Snapshot confirmed in the modal
+        var confirmed = vm.GetPendingChanges().ToArray();
+        Assert.Single(confirmed);
+
+        // Mutate drafts after snapshot (including an invalid value on another row)
+        clover.DraftPriceText = "19000";
+        meatcar.DraftPriceText = "not-a-number";
+
+        var result = await vm.SaveChangesAsync(confirmed);
+        Assert.Equal(ActionStatus.Done, result.Status);
+        Assert.Contains("price[10881]=26500", postedForm);
+        Assert.DoesNotContain("price[10881]=19000", postedForm);
+        Assert.DoesNotContain("price[989]=", postedForm);
+
+        // Also rejects > 999,999,999 in confirmed snapshot and in draft validation
+        Assert.False(MallStoreRow.TryParsePrice("1000000000", out _));
+        var overMax = await vm.SaveChangesAsync([new ShopPendingChange(10881, "11-leaf clover", 4, 26_500, 1_000_000_000, 0, 0)]);
+        Assert.Equal(ActionStatus.Rejected, overMax.Status);
+    }
+
+    [Fact]
+    public async Task Role_switch_or_window_close_during_modal_prevents_sending_action_and_load_errors_are_caught()
+    {
+        var kol = new FakeKol()
+            .On("GET backoffice.php", ShopHtml((10881, "11-leaf clover", 4, 28_000, 0)))
+            .On("GET api.php?what=inventory", (_, _) => FakeKol.Html("""{"10881":"5"}"""));
+
+        await using var accounts = CreateAccountsWithMainAndMallbot(kol);
+        var provider = new DesktopLiveDataProvider(accounts);
+        var mallbotVm = new LiveMallViewModel(AccountRole.Mallbot, provider);
+        var mainVm = new LiveMallViewModel(AccountRole.Main, provider);
+        await mallbotVm.LoadAsync();
+
+        var clover = Assert.Single(mallbotVm.Rows);
+        clover.DraftPriceText = "26500";
+
+        // 1. Role switch while Save confirmation dialog is open -> 0 POSTs
+        LiveMallViewModel? currentOwn = mallbotVm;
+        var ownerVisible = true;
+        await OwnShopActionFlow.SaveAsync(
+            () => currentOwn,
+            () => ownerVisible,
+            (_, _) =>
+            {
+                currentOwn = mainVm; // role switched!
+                return Task.FromResult<ShopConfirmResult?>(new ShopConfirmResult(Confirmed: true, HoardingUnlocked: false));
+            });
+        Assert.Equal(0, kol.Count("POST", "backoffice.php"));
+
+        // 2. Window closes while Take-back dialog is open -> 0 POSTs
+        currentOwn = mallbotVm;
+        ownerVisible = true;
+        await OwnShopActionFlow.TakeBackAsync(
+            () => currentOwn,
+            () => ownerVisible,
+            clover,
+            (_, _) =>
+            {
+                ownerVisible = false; // window closed!
+                return Task.FromResult<int?>(2);
+            });
+        Assert.Equal(0, kol.Count("POST", "backoffice.php"));
+
+        // 3. Role switch during inventory fetch (before Add dialog opens) -> dialog never opens, 0 POSTs
+        currentOwn = mallbotVm;
+        ownerVisible = true;
+        var addDialogOpened = false;
+        var switchingKol = new FakeKol()
+            .On("GET backoffice.php", ShopHtml((10881, "11-leaf clover", 4, 28_000, 0)))
+            .On("GET api.php?what=inventory", (_, _) =>
+            {
+                currentOwn = mainVm; // role switched during async inventory fetch!
+                return FakeKol.Html("""{"10881":"5"}""");
+            });
+        await using var switchingAccounts = CreateAccountsWithMainAndMallbot(switchingKol);
+        var switchingProvider = new DesktopLiveDataProvider(switchingAccounts);
+        var switchingMallbot = new LiveMallViewModel(AccountRole.Mallbot, switchingProvider);
+        currentOwn = switchingMallbot;
+        await OwnShopActionFlow.AddFromInventoryAsync(
+            () => currentOwn,
+            () => ownerVisible,
+            (_, _) =>
+            {
+                addDialogOpened = true;
+                return Task.FromResult<ShopAddRequest?>(new ShopAddRequest(10881, "11-leaf clover", 1, 25_000, 0));
+            });
+        Assert.False(addDialogOpened);
+        Assert.Equal(0, switchingKol.Count("POST", "backoffice.php"));
+
+        // 4. Inventory fetch error is caught cleanly and surfaced on own.ActionError (never crashes async void)
+        var failingKol = new FakeKol()
+            .On("GET api.php?what=inventory", (_, _) => new HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError));
+        await using var failingAccounts = CreateAccountsWithMainAndMallbot(failingKol);
+        var failingVm = new LiveMallViewModel(AccountRole.Mallbot, new DesktopLiveDataProvider(failingAccounts));
+        LiveMallViewModel? currentFailing = failingVm;
+        await OwnShopActionFlow.AddFromInventoryAsync(
+            () => currentFailing,
+            () => true,
+            (_, _) => Task.FromResult<ShopAddRequest?>(null));
+        Assert.True(failingVm.HasActionError);
+        Assert.False(failingVm.IsOwnShopBusy);
+    }
+
+    [Fact]
+    public async Task Unclear_take_back_preserves_error_banner_after_reload_and_busy_disables_controls()
+    {
+        var postDone = false;
+        var postCount = 0;
+        var kol = new FakeKol()
+            .On("GET backoffice.php", (_, _) =>
+            {
+                if (postDone && postCount == 1)
+                {
+                    postCount++;
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError);
+                }
+                return FakeKol.Html(ShopHtml((10881, "11-leaf clover", 4, 28_000, 0)));
+            })
+            .On("POST backoffice.php", (_, _) =>
+            {
+                postDone = true;
+                postCount = 1;
+                return FakeKol.Html("<!-- U:ok -->");
+            });
+
+        await using var accounts = CreateAccountsWithMainAndMallbot(kol);
+        var vm = new LiveMallViewModel(AccountRole.Mallbot, new DesktopLiveDataProvider(accounts));
+        await vm.LoadAsync();
+
+        var row = Assert.Single(vm.Rows);
+        Assert.True(vm.CanInteract);
+        Assert.True(row.CanTakeBack);
+
+        // TakeBack control GET returns 500 -> Unclear -> subsequent reload succeeds, but error banner MUST stay visible!
+        var unclear = await vm.TakeBackAsync(10881, 2);
+        Assert.Equal(ActionStatus.Unclear, unclear.Status);
+        Assert.True(vm.HasActionError);
+        Assert.Contains("not readable", vm.ActionError ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.False(vm.IsOwnShopBusy);
+        Assert.True(vm.CanInteract);
+        Assert.True(Assert.Single(vm.Rows).CanTakeBack);
+    }
+
+    [Fact]
+    public async Task CheckPrices_disables_all_own_shop_actions_while_running_and_reenables_on_cancel()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var kol = new FakeKol()
+            .On("GET backoffice.php", ShopHtml((10881, "11-leaf clover", 4, 28_000, 0)))
+            .On("POST mall.php", (_, _) =>
+            {
+                entered.TrySetResult();
+                release.Task.Wait(TimeSpan.FromSeconds(5));
+                return FakeKol.Html(MallOffersHtml(10881, "11-leaf clover", (CompetitorStoreId, "Other", 26_000, 10)));
+            });
+
+        await using var accounts = CreateAccountsWithMainAndMallbot(kol);
+        var vm = new LiveMallViewModel(AccountRole.Mallbot, new DesktopLiveDataProvider(accounts));
+        await vm.LoadAsync();
+        var row = Assert.Single(vm.Rows);
+        row.DraftPriceText = "27000";
+
+        var checkTask = Task.Run(() => vm.CheckPricesAsync());
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(vm.IsOwnShopBusy);
+        Assert.True(vm.IsCheckingPrices);
+        Assert.False(vm.CanInteract);
+        Assert.False(vm.CanCheckPrices);
+        Assert.False(vm.CanSaveChanges);
+        Assert.False(vm.CanResetEdits);
+        Assert.False(row.CanTakeBack);
+
+        // Concurrent Save while CheckPrices is running must be rejected without sending any POST
+        var blockedSave = await vm.SaveChangesAsync();
+        Assert.Equal(ActionStatus.Rejected, blockedSave.Status);
+        Assert.Equal(0, kol.Count("POST", "backoffice.php"));
+
+        vm.CancelPriceCheck();
+        release.TrySetResult();
+        await checkTask;
+
+        Assert.False(vm.IsOwnShopBusy);
+        Assert.False(vm.IsCheckingPrices);
+        Assert.True(vm.CanInteract);
+        Assert.True(row.CanTakeBack);
+    }
 }

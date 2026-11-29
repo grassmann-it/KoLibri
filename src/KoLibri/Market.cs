@@ -499,38 +499,47 @@ namespace KoLibri
                     return new ActionResult(ActionStatus.Rejected, 0,
                         $"Only {existing.Quantity} of item {item.Id} are in the store (requested {quantity}). Nothing was sent.", null);
 
+                var mutationClient = new CoreMarkt.KoLShopMutationClient(_session.Http, _session.Client.Options.BaseUri);
+                var attemptedPost = false;
                 try
                 {
-                    await _session.ActAsync(() => new CoreMarkt.KoLShopMutationClient(_session.Http, _session.Client.Options.BaseUri)
-                        .TakeBackAsync(item.Id, quantity, cancellationToken)).ConfigureAwait(false);
+                    await _session.ActAsync(() => mutationClient
+                        .TakeBackAsync(item.Id, quantity, () => attemptedPost = true, cancellationToken)).ConfigureAwait(false);
                 }
-                catch (InvalidOperationException ex) when (ex.Message.Contains("form token", StringComparison.OrdinalIgnoreCase))
+                catch (InvalidOperationException ex) when (!attemptedPost && ex.Message.Contains("form token", StringComparison.OrdinalIgnoreCase))
                 {
                     return new ActionResult(ActionStatus.Rejected, 0, ex.Message + " Nothing was sent.", null);
                 }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException
-                    && KoLibri.Core.Basis.KoLHtmlResponseClassifier.IsActionFailure(ex, cancellationToken))
+                catch (Exception ex) when (attemptedPost && ex is not OutOfMemoryException)
                 {
+                    _session.MallReader.Invalidate();
                     return new ActionResult(ActionStatus.Unclear, 0,
                         $"The take-back request got no usable answer ({ex.Message}); check the store before repeating.", null);
                 }
 
-                IReadOnlyList<ShopListing> after;
+                IReadOnlyList<CoreMarkt.OwnShopListing> afterRaw;
+                DateTimeOffset observedAt;
                 try
                 {
-                    after = await GetListingsAsync(refresh: true, cancellationToken).ConfigureAwait(false);
+                    (observedAt, afterRaw) = await _session.ActAsync(() => mutationClient
+                        .ReadFreshOwnShopAsync(cancellationToken)).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException
-                    && KoLibri.Core.Basis.KoLHtmlResponseClassifier.IsActionFailure(ex, cancellationToken))
+                catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
+                    _session.MallReader.Invalidate();
                     return new ActionResult(ActionStatus.Unclear, 0,
                         $"The store was not readable after taking back item {item.Id} ({ex.Message}); check it before repeating.", null);
                 }
 
-                var qtyAfter = after.FirstOrDefault(l => l.Item == item)?.Quantity ?? 0;
+                var itemKey = item.Id.ToString(CultureInfo.InvariantCulture);
+                var qtyAfter = afterRaw.Where(l => string.Equals(l.ItemId, itemKey, StringComparison.Ordinal)).Sum(l => l.Quantity);
                 var removed = existing.Quantity - qtyAfter;
                 if (removed == quantity)
+                {
+                    _session.MallReader.ReplaceOwnShopCache(afterRaw, observedAt);
                     return new ActionResult(ActionStatus.Done, quantity, null, null);
+                }
+                _session.MallReader.Invalidate();
                 if (removed == 0)
                     return new ActionResult(ActionStatus.Rejected, 0,
                         $"KoL did not remove item {item.Id} from the store (quantity still {qtyAfter}).", null);

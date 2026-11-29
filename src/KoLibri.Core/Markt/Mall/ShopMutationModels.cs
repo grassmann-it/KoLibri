@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.RegularExpressions;
+using KoLibri.Core.Basis;
 using KoLibri.Core.Spiel;
 
 namespace KoLibri.Core.Markt;
@@ -15,6 +16,8 @@ public sealed record ShopPriceUpdate(
     long NewPrice,
     int? ExpectedPurchaseLimit = null)
 {
+    public const long MaxMallPrice = 999_999_999L;
+
     /// <summary>Optional new per-day purchase limit (0 = unlimited, null = keep existing limit).</summary>
     public int? NewPurchaseLimit { get; init; }
 
@@ -24,8 +27,8 @@ public sealed record ShopPriceUpdate(
             throw new ArgumentException("ItemId must be a numeric KoL item id.", nameof(ItemId));
         if (ExpectedCurrentPrice < 0)
             throw new ArgumentOutOfRangeException(nameof(ExpectedCurrentPrice));
-        if (NewPrice < 100)
-            throw new ArgumentOutOfRangeException(nameof(NewPrice), "KoL mall prices must be at least 100 Meat.");
+        if (NewPrice < 100 || NewPrice > MaxMallPrice)
+            throw new ArgumentOutOfRangeException(nameof(NewPrice), "KoL mall prices must be between 100 and 999,999,999 Meat.");
         if (ExpectedPurchaseLimit is < 0)
             throw new ArgumentOutOfRangeException(nameof(ExpectedPurchaseLimit));
         if (NewPurchaseLimit is < 0)
@@ -155,6 +158,7 @@ public sealed class KoLShopMutationClient
     internal async Task<(bool Sent, string? Error)> TakeBackAsync(
         int itemId,
         int quantity,
+        Action? beforePost = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(itemId);
@@ -172,9 +176,44 @@ public sealed class KoLShopMutationClient
                 ["qty"] = quantity.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 ["pwd"] = before.Pwd
             };
+            beforePost?.Invoke();
             await PostAsync(new Uri(_baseUri, KoLRoutes.Backoffice), values, cancellationToken)
                 .ConfigureAwait(false);
             return (true, null);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    internal async Task<(DateTimeOffset ObservedAt, IReadOnlyList<OwnShopListing> Listings)> ReadFreshOwnShopAsync(
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var uri = new Uri(_baseUri, KoLRoutes.StoreInventory);
+            using var response = await _http.GetAsync(uri, cancellationToken).ConfigureAwait(false);
+            var html = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            KoLHtmlResponseClassifier.ThrowIfLoginPage(response, html);
+            response.EnsureSuccessStatusCode();
+            if (string.IsNullOrWhiteSpace(html))
+                throw new InvalidOperationException("KoL returned an empty store page.");
+            var pwd = ExtractInputValue(html, "pwd");
+            if (string.IsNullOrWhiteSpace(pwd))
+                throw new InvalidOperationException("KoL did not provide a recognizable store management page.");
+            var rowCount = KoLMallReadClient.CountOwnShopRows(html);
+            if (rowCount == 0 && (html.Contains("Recent Store Activity", StringComparison.OrdinalIgnoreCase)
+                || html.Contains("Nightly Maintenance", StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new InvalidOperationException("KoL did not return the store inventory tab.");
+            }
+            var parsed = KoLMallReadClient.ParseOwnShop(html);
+            var priceInputs = ParseListings(html);
+            if (rowCount > parsed.Count || (priceInputs.Count > 0 && parsed.Count < priceInputs.Count))
+                throw new InvalidOperationException("KoL returned store rows that could not be parsed reliably.");
+            return (DateTimeOffset.UtcNow, parsed);
         }
         finally
         {
@@ -194,7 +233,7 @@ public sealed class KoLShopMutationClient
                     update.ExpectedPurchaseLimit, null, ShopPriceUpdateStatus.Missing, "Item is not in the own shop.");
             }
             if (current.Price != update.ExpectedCurrentPrice ||
-                (update.ExpectedPurchaseLimit is not null && current.Limit != update.ExpectedPurchaseLimit))
+                (update.ExpectedPurchaseLimit is not null && (current.Limit ?? 0) != update.ExpectedPurchaseLimit.Value))
             {
                 return new ShopPriceUpdateResult(update.ItemId, update.ExpectedCurrentPrice, current.Price, update.NewPrice,
                     update.ExpectedPurchaseLimit, current.Limit, ShopPriceUpdateStatus.Conflict,
@@ -251,8 +290,9 @@ public sealed class KoLShopMutationClient
     {
         var uri = new Uri(_baseUri, KoLRoutes.StoreInventory);
         using var response = await _http.GetAsync(uri, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
         var html = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        KoLHtmlResponseClassifier.ThrowIfLoginPage(response, html);
+        response.EnsureSuccessStatusCode();
         var pwd = ExtractInputValue(html, "pwd");
         if (string.IsNullOrWhiteSpace(pwd))
             throw new InvalidOperationException("KoL did not provide a shop form token.");

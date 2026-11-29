@@ -132,11 +132,64 @@ public sealed class ShopRepriceApprovalServiceTests
         Assert.Equal(posts, fixture.PostCount);
     }
 
+    [Fact]
+    public void ShopPriceUpdate_rejects_price_above_999_999_999()
+    {
+        new ShopPriceUpdate("42", 1000, 999_999_999).Validate();
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ShopPriceUpdate("42", 1000, 1_000_000_000).Validate());
+    }
+
+    [Fact]
+    public async Task Fingerprint_includes_NewPurchaseLimit_and_VerifyCoreAsync_checks_target_limit()
+    {
+        var now = new DateTimeOffset(2026, 11, 17, 12, 0, 0, TimeSpan.Zero);
+        var fixture = new ShopFixtureHandler(1000);
+        using var http = new HttpClient(fixture);
+        using var service = new ShopRepriceApprovalService(
+            new KoLShopMutationClient(http, new Uri("https://fixture.invalid/")),
+            new ShopRepricePolicy { DryRun = false, RequireApproval = true },
+            new SerialAccountLane("mallbot"),
+            new FixedTimeProvider(now));
+
+        var reqLimit3 = new ShopRepriceRequest(
+            [new ShopPriceUpdate("42", 1000, 900, ExpectedPurchaseLimit: 1) { NewPurchaseLimit = 3 }],
+            "mallbot", idempotencyKey: "shop-op-limit");
+        var reqLimit5 = new ShopRepriceRequest(
+            [new ShopPriceUpdate("42", 1000, 900, ExpectedPurchaseLimit: 1) { NewPurchaseLimit = 5 }],
+            "mallbot", idempotencyKey: "shop-op-limit");
+        var reqKeepLimit = new ShopRepriceRequest(
+            [new ShopPriceUpdate("42", 1000, 900, ExpectedPurchaseLimit: 1)],
+            "mallbot", idempotencyKey: "shop-op-limit");
+
+        Assert.NotEqual(reqLimit3.Fingerprint(), reqLimit5.Fingerprint());
+        Assert.NotEqual(reqLimit3.Fingerprint(), reqKeepLimit.Fingerprint());
+
+        var preview1 = await service.PreviewAsync(reqLimit3);
+        Assert.True(preview1.IsReady);
+
+        // Same idempotency key with different NewPurchaseLimit MUST conflict instead of replaying preview1
+        var preview2 = await service.PreviewAsync(reqLimit5);
+        Assert.False(preview2.IsReady);
+        Assert.Contains(ShopRepriceAbortReason.IdempotencyConflict, preview2.AbortReasons);
+
+        // VerifyAsync checks against NewPurchaseLimit (3), not old ExpectedPurchaseLimit (1)
+        fixture.Price = 900;
+        fixture.Limit = 1; // old limit, not target 3
+        var mismatch = await service.VerifyAsync(preview1);
+        Assert.False(mismatch.Verified);
+        Assert.Contains(ShopRepriceAbortReason.VerificationFailed, mismatch.AbortReasons);
+
+        fixture.Limit = 3; // matches NewPurchaseLimit
+        var verified = await service.VerifyAsync(preview1);
+        Assert.True(verified.Verified);
+    }
+
     private sealed class ShopFixtureHandler(long initialPrice) : HttpMessageHandler
     {
         private readonly object _gate = new();
 
         public long Price { get; set; } = initialPrice;
+        public int Limit { get; set; } = 1;
         public int GetCount { get; private set; }
         public int PostCount { get; private set; }
 
@@ -152,7 +205,7 @@ public sealed class ShopRepriceApprovalServiceTests
                     GetCount++;
                     var body = $"<input type=\"hidden\" name=\"pwd\" value=\"fixture-token\" />" +
                                $"<input name=\"price[42]\" value=\"{Price}\" />" +
-                               "<input name=\"limit[42]\" value=\"1\" />" +
+                               $"<input name=\"limit[42]\" value=\"{Limit}\" />" +
                                "<input name=\"price[43]\" value=\"500\" />";
                     return Task.FromResult(Response(body));
                 }

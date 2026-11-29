@@ -54,6 +54,7 @@ public sealed class MallStoreRow : INotifyPropertyChanged
     private long? _pricegunMedian;
     private long? _suggestedPrice;
     private string? _suggestionText;
+    private bool _canTakeBack = true;
 
     public required string ItemId { get; init; }
     public required string ItemName { get; init; }
@@ -78,6 +79,17 @@ public sealed class MallStoreRow : INotifyPropertyChanged
     public string AccessiblePriceName => $"New price for {ItemName}";
     public string AccessibleLimitName => $"Daily limit for {ItemName}";
     public string AccessibleTakeBackName => $"Take back {ItemName}";
+
+    public bool CanTakeBack
+    {
+        get => _canTakeBack;
+        internal set
+        {
+            if (_canTakeBack == value) return;
+            _canTakeBack = value;
+            Raise();
+        }
+    }
 
     public string DraftPriceText
     {
@@ -363,9 +375,12 @@ public sealed class LiveMallViewModel : DesktopViewModel
     public int SuggestionCount => Rows.Count(r => r.HasSuggestion);
     public bool HasInvalidDrafts => Rows.Any(r => r.HasInvalidDraft);
     public bool HasChanges => Rows.Any(r => r.HasValidChange || r.HasInvalidDraft);
-    public bool CanSaveChanges => !IsActionBusy && ChangedCount > 0 && !HasInvalidDrafts;
-    public bool CanApplySuggestions => !IsActionBusy && Rows.Any(r => !r.IsHoarding && r.SuggestedPrice is { } s && s != r.Price);
-    public bool CanCheckPrices => !IsActionBusy && VisibleRows.Count > 0;
+    public bool IsOwnShopBusy => IsBusy || IsActionBusy || IsCheckingPrices;
+    public bool CanInteract => !IsOwnShopBusy;
+    public bool CanResetEdits => !IsOwnShopBusy && HasChanges;
+    public bool CanSaveChanges => !IsOwnShopBusy && ChangedCount > 0 && !HasInvalidDrafts;
+    public bool CanApplySuggestions => !IsOwnShopBusy && Rows.Any(r => !r.IsHoarding && r.SuggestedPrice is { } s && s != r.Price);
+    public bool CanCheckPrices => !IsOwnShopBusy && VisibleRows.Count > 0;
 
     public bool IsActionBusy
     {
@@ -387,6 +402,7 @@ public sealed class LiveMallViewModel : DesktopViewModel
             if (_isCheckingPrices == value) return;
             _isCheckingPrices = value;
             OnPropertyChanged();
+            NotifyActionState();
         }
     }
 
@@ -441,10 +457,15 @@ public sealed class LiveMallViewModel : DesktopViewModel
     public long TotalOffered => Rows.Sum(r => r.Price * r.Quantity);
 
     /// <summary>Loads the selected account’s store.</summary>
-    public async Task LoadAsync(bool forceRefresh = false, CancellationToken cancellationToken = default)
+    public async Task LoadAsync(
+        bool forceRefresh = false,
+        CancellationToken cancellationToken = default,
+        bool preserveNotice = false)
     {
         LoadState = DesktopLoadState.Loading;
-        ActionError = null;
+        NotifyActionState();
+        if (!preserveNotice)
+            ActionError = null;
         try
         {
             var listings = await _provider.LoadOwnShopAsync(_role, cancellationToken, forceRefresh);
@@ -484,7 +505,13 @@ public sealed class LiveMallViewModel : DesktopViewModel
     }
 
     public Task RefreshAsync(CancellationToken cancellationToken = default)
-        => LoadAsync(forceRefresh: true, cancellationToken);
+        => IsOwnShopBusy ? Task.CompletedTask : LoadAsync(forceRefresh: true, cancellationToken);
+
+    internal void ReportActionError(string message)
+    {
+        ActionError = message;
+        _log?.Error(message);
+    }
 
     /// <summary>Seeds rows offline (used by UiQa and tests without touching KoL).</summary>
     public void SeedRowsForQa(IEnumerable<MallStoreRow> rows, string? summary = null)
@@ -545,7 +572,7 @@ public sealed class LiveMallViewModel : DesktopViewModel
     /// </summary>
     public async Task CheckPricesAsync(CancellationToken cancellationToken = default)
     {
-        if (IsActionBusy) return;
+        if (IsOwnShopBusy) return;
         var targets = VisibleRows.ToArray();
         if (targets.Length == 0) return;
 
@@ -643,20 +670,49 @@ public sealed class LiveMallViewModel : DesktopViewModel
     /// Saves all pending price/limit edits through <see cref="Shop.RepriceAsync"/>.
     /// Refuses without sending any request if a hoarding item is being lowered without explicit unlock.
     /// </summary>
-    public async Task<ActionResult> SaveChangesAsync(bool hoardingUnlocked = false, CancellationToken cancellationToken = default)
+    public Task<ActionResult> SaveChangesAsync(bool hoardingUnlocked = false, CancellationToken cancellationToken = default)
     {
         ActionError = null;
         if (HasInvalidDrafts)
         {
             const string msg = "Fix invalid price or daily limit values before saving.";
             ActionError = msg;
+            return Task.FromResult(new ActionResult(ActionStatus.Rejected, 0, msg, null));
+        }
+        return SaveChangesAsync(GetPendingChanges(), hoardingUnlocked, cancellationToken);
+    }
+
+    /// <summary>
+    /// Saves the exact <paramref name="confirmedChanges"/> snapshot confirmed in the dialog through <see cref="Shop.RepriceAsync"/>.
+    /// Refuses without sending any request if a hoarding item is being lowered without explicit unlock.
+    /// </summary>
+    public async Task<ActionResult> SaveChangesAsync(
+        IReadOnlyList<ShopPendingChange> confirmedChanges,
+        bool hoardingUnlocked = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(confirmedChanges);
+        ActionError = null;
+        if (IsOwnShopBusy)
+        {
+            const string msg = "Another store operation is already running.";
+            ActionError = msg;
             return new ActionResult(ActionStatus.Rejected, 0, msg, null);
         }
-        var changes = GetPendingChanges();
-        if (changes.Count == 0)
+        var changes = confirmedChanges.ToArray();
+        if (changes.Length == 0)
         {
             const string msg = "No shop changes to save.";
             StatusNote = msg;
+            return new ActionResult(ActionStatus.Rejected, 0, msg, null);
+        }
+        if (changes.Any(c => c.ItemId <= 0 || c.CurrentPrice < 0
+                || c.NewPrice < MallStoreRow.MinMallPrice || c.NewPrice > MallStoreRow.MaxMallPrice
+                || c.NewLimit < 0)
+            || changes.GroupBy(c => c.ItemId).Any(g => g.Count() > 1))
+        {
+            const string msg = "Price must be between 100 and 999,999,999 Meat, daily limit must not be negative, and each item may appear once.";
+            ActionError = msg;
             return new ActionResult(ActionStatus.Rejected, 0, msg, null);
         }
         if (RequiresHoardingUnlock(changes) && !hoardingUnlocked)
@@ -669,7 +725,10 @@ public sealed class LiveMallViewModel : DesktopViewModel
         IsActionBusy = true;
         try
         {
-            var payload = changes.Select(c => new ShopPriceChange(c.ItemId, c.NewPrice, c.NewLimit)
+            var payload = changes.Select(c => new ShopPriceChange(
+                c.ItemId,
+                c.NewPrice,
+                c.NewLimit == c.CurrentLimit ? null : c.NewLimit)
             {
                 ExpectedPrice = c.CurrentPrice
             }).ToArray();
@@ -677,12 +736,12 @@ public sealed class LiveMallViewModel : DesktopViewModel
             var result = await _provider.RepriceOwnShopAsync(_role, payload, cancellationToken);
             if (result.Status == ActionStatus.Done)
             {
-                var summary = $"Updated {changes.Count} own-shop listing(s): "
+                var summary = $"Updated {changes.Length} own-shop listing(s): "
                     + string.Join(", ", changes.Take(3).Select(c => $"{c.ItemName} ({c.PriceChangeText})"))
-                    + (changes.Count > 3 ? $" +{changes.Count - 3} more" : string.Empty);
+                    + (changes.Length > 3 ? $" +{changes.Length - 3} more" : string.Empty);
                 StatusNote = summary;
                 _log?.Info(summary);
-                await LoadAsync(forceRefresh: true, cancellationToken);
+                await LoadAsync(forceRefresh: true, cancellationToken, preserveNotice: false);
             }
             else
             {
@@ -690,7 +749,7 @@ public sealed class LiveMallViewModel : DesktopViewModel
                 ActionError = msg;
                 _log?.Error($"Own shop update failed ({result.Status}): {msg}");
                 if (result.Status is ActionStatus.Partial or ActionStatus.Unclear)
-                    await LoadAsync(forceRefresh: true, cancellationToken);
+                    await LoadAsync(forceRefresh: true, cancellationToken, preserveNotice: true);
             }
             return result;
         }
@@ -711,6 +770,12 @@ public sealed class LiveMallViewModel : DesktopViewModel
     public async Task<ActionResult> TakeBackAsync(int itemId, int quantity, CancellationToken cancellationToken = default)
     {
         ActionError = null;
+        if (IsOwnShopBusy)
+        {
+            const string msg = "Another store operation is already running.";
+            ActionError = msg;
+            return new ActionResult(ActionStatus.Rejected, 0, msg, null);
+        }
         if (itemId <= 0 || quantity <= 0)
         {
             const string msg = "Item ID and quantity must be positive.";
@@ -728,7 +793,7 @@ public sealed class LiveMallViewModel : DesktopViewModel
                 var msg = $"Took back {quantity:N0} × {itemName} from store.";
                 StatusNote = msg;
                 _log?.Info(msg);
-                await LoadAsync(forceRefresh: true, cancellationToken);
+                await LoadAsync(forceRefresh: true, cancellationToken, preserveNotice: false);
             }
             else
             {
@@ -736,7 +801,7 @@ public sealed class LiveMallViewModel : DesktopViewModel
                 ActionError = msg;
                 _log?.Error($"Take back {quantity} × {itemName} failed: {msg}");
                 if (result.Status == ActionStatus.Unclear)
-                    await LoadAsync(forceRefresh: true, cancellationToken);
+                    await LoadAsync(forceRefresh: true, cancellationToken, preserveNotice: true);
             }
             return result;
         }
@@ -754,14 +819,30 @@ public sealed class LiveMallViewModel : DesktopViewModel
     }
 
     /// <summary>Loads inventory for the Add-from-inventory dialog.</summary>
-    public Task<DesktopInventorySnapshot> LoadInventoryForAddAsync(bool forceRefresh = true, CancellationToken cancellationToken = default)
-        => _provider.LoadInventoryAsync(_role, forceRefresh, _catalog, cancellationToken);
+    public async Task<DesktopInventorySnapshot> LoadInventoryForAddAsync(bool forceRefresh = true, CancellationToken cancellationToken = default)
+    {
+        IsActionBusy = true;
+        try
+        {
+            return await _provider.LoadInventoryAsync(_role, forceRefresh, _catalog, cancellationToken);
+        }
+        finally
+        {
+            IsActionBusy = false;
+        }
+    }
 
     /// <summary>Adds inventory items to the own store through <see cref="Shop.AddAsync"/>.</summary>
     public async Task<ActionResult> AddFromInventoryAsync(
         int itemId, int quantity, long price, int limitPerDay = 0, CancellationToken cancellationToken = default)
     {
         ActionError = null;
+        if (IsOwnShopBusy)
+        {
+            const string msg = "Another store operation is already running.";
+            ActionError = msg;
+            return new ActionResult(ActionStatus.Rejected, 0, msg, null);
+        }
         if (itemId <= 0 || quantity <= 0 || price < MallStoreRow.MinMallPrice || price > MallStoreRow.MaxMallPrice || limitPerDay < 0)
         {
             const string msg = "Invalid item, quantity, price (100–999,999,999) or daily limit.";
@@ -780,7 +861,7 @@ public sealed class LiveMallViewModel : DesktopViewModel
                     $"Added {quantity:N0} × item #{itemId} to store at {price:N0} Meat{limitText}.");
                 StatusNote = msg;
                 _log?.Info(msg);
-                await LoadAsync(forceRefresh: true, cancellationToken);
+                await LoadAsync(forceRefresh: true, cancellationToken, preserveNotice: false);
             }
             else
             {
@@ -788,7 +869,7 @@ public sealed class LiveMallViewModel : DesktopViewModel
                 ActionError = msg;
                 _log?.Error($"Add item #{itemId} to store failed: {msg}");
                 if (result.Status == ActionStatus.Unclear)
-                    await LoadAsync(forceRefresh: true, cancellationToken);
+                    await LoadAsync(forceRefresh: true, cancellationToken, preserveNotice: true);
             }
             return result;
         }
@@ -813,6 +894,7 @@ public sealed class LiveMallViewModel : DesktopViewModel
 
     private void AddRow(MallStoreRow row)
     {
+        row.CanTakeBack = CanInteract;
         row.PropertyChanged += RowPropertyChanged;
         Rows.Add(row);
     }
@@ -900,6 +982,11 @@ public sealed class LiveMallViewModel : DesktopViewModel
 
     private void NotifyActionState()
     {
+        var canInteract = CanInteract;
+        foreach (var row in Rows) row.CanTakeBack = canInteract;
+        OnPropertyChanged(nameof(IsOwnShopBusy));
+        OnPropertyChanged(nameof(CanInteract));
+        OnPropertyChanged(nameof(CanResetEdits));
         OnPropertyChanged(nameof(CanSaveChanges));
         OnPropertyChanged(nameof(CanApplySuggestions));
         OnPropertyChanged(nameof(CanCheckPrices));

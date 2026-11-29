@@ -169,6 +169,16 @@ async Task RunAsync()
                     CheckTextFits(mall.FindControl<TextBlock>("OwnShopSummary")!, mustWrap: false);
                     CheckTextFits(mall.FindControl<TextBlock>("OwnShopFilterSummary")!, mustWrap: false);
                     Shot(window, P("mall-own-shop"));
+                    var hoardConfirm = new ShopConfirmDialog(AccountRole.Mallbot,
+                        [new ShopPendingChange(194, "Mr. Accessory", 2, 999_999_999, 50_000_000, 0, 0)]);
+                    if (!hoardConfirm.RequiresHoardingUnlock || hoardConfirm.IsConfirmButtonEnabled)
+                        throw new InvalidOperationException("ShopConfirmDialog must disable Confirm before the hoarding unlock checkbox is checked.");
+                    hoardConfirm.SetHoardingUnlocked(true);
+                    if (!hoardConfirm.IsConfirmButtonEnabled)
+                        throw new InvalidOperationException("ShopConfirmDialog must enable Confirm once the hoarding unlock checkbox is checked.");
+                    hoardConfirm.SetHoardingUnlocked(false);
+                    if (hoardConfirm.IsConfirmButtonEnabled)
+                        throw new InvalidOperationException("ShopConfirmDialog must disable Confirm again when the hoarding unlock checkbox is unchecked.");
                 }
             }
             if (set("daily") || set("daily-stale") || set("daily-invalid-cargo"))

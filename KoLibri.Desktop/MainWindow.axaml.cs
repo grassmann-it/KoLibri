@@ -293,6 +293,8 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             _refreshCancellation?.Cancel();
             _encounterBrowser?.Dispose();
             _browserPanel?.Dispose();
+            _mallSearch?.CancelOwnShop();
+            _mall?.CancelPriceCheck();
             _mallSearchModel?.DetachQueue();
             foreach (var queue in _mallQueues.Values) queue.Dispose();
             _live.Dispose();

@@ -296,7 +296,8 @@ internal static partial class KolibriCli
                 $"Invalid --set '{specification}'. Expected ITEM_ID:EXPECTED_PRICE:NEW_PRICE[:NEW_LIMIT].");
         if (!fields[0].All(char.IsDigit)) throw new ArgumentException("ItemId must be a numeric KoL item id.");
         if (expected < 0) throw new ArgumentOutOfRangeException(nameof(specification), "The expected price must not be negative.");
-        if (proposed < 100) throw new ArgumentOutOfRangeException(nameof(specification), "KoL mall prices must be at least 100 Meat.");
+        if (proposed < 100 || proposed > 999_999_999L)
+            throw new ArgumentOutOfRangeException(nameof(specification), "KoL mall prices must be between 100 and 999,999,999 Meat.");
         int? newLimit = null;
         if (fields.Length == 4)
         {

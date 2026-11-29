@@ -597,7 +597,7 @@ public class ShopRepriceApprovalService : IDisposable
             // Asking the existing client to compare NewPrice with NewPrice is
             // a safe read-only way to reuse its parser and fresh-read gate.
             var target = preview.Request.Updates
-                .Select(x => new ShopPriceUpdate(x.ItemId, x.NewPrice, x.NewPrice, x.ExpectedPurchaseLimit))
+                .Select(x => new ShopPriceUpdate(x.ItemId, x.NewPrice, x.NewPrice, x.NewPurchaseLimit ?? x.ExpectedPurchaseLimit))
                 .ToArray();
             mutation = await _client.ApplyPriceUpdatesAsync(target, commit: false, cancellationToken)
                 .ConfigureAwait(false);

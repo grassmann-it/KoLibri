@@ -124,7 +124,8 @@ public sealed record ShopRepriceRequest
                 .Select(x => string.Join(":", x.ItemId,
                     x.ExpectedCurrentPrice.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     x.NewPrice.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    x.ExpectedPurchaseLimit?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? ""))),
+                    x.ExpectedPurchaseLimit?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "",
+                    x.NewPurchaseLimit?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? ""))),
             (Reason ?? string.Empty).Trim());
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
