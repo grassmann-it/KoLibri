@@ -33,7 +33,7 @@ internal static partial class KolibriCli
             case "bribes-sample":
                 return DailyRemoved(sub, "The foreign-bribe path is gone in 0.5.");
             case "send-items":
-                return DailyRemoved(sub, "There are no transfer commands in the 0.5 CLI.");
+                return DailyRemoved(sub, "Use 'transfer' or 'mail send' instead.");
             case "item-arbitrage":
                 return DailyRemoved(sub, "Use 'arbitrage plan' instead.");
             default: return Fail($"Unknown daily command: {args[0]}");

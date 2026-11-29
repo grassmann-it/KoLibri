@@ -680,8 +680,40 @@ namespace KoLibri
             var snapshot = await _session.ReadAsync(r => r.FetchMailboxPageAsync(core, page, cancellationToken), cancellationToken).ConfigureAwait(false);
             var entries = snapshot.Entries.Select(e => new MailEntry(e.Id, e.Recipient is null ? e.Sender : e.Recipient,
                 DateTimeOffset.TryParse(e.Date, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? at : null,
-                e.Text, Array.Empty<InventoryItem>(), e.AttachedMeat)).ToArray();
+                e.Text, MapAttachedItems(e.AttachedItems, _session.Client.Data), e.AttachedMeat)).ToArray();
             return new MailPage(folder, snapshot.Page, snapshot.HasNextPage ? snapshot.Page + 1 : snapshot.Page, entries);
+        }
+
+        private static IReadOnlyList<InventoryItem> MapAttachedItems(
+            IReadOnlyList<CoreSpiel.KoLMailParsedItem> parsed, GameData data)
+        {
+            if (parsed.Count == 0)
+                return Array.Empty<InventoryItem>();
+
+            var result = new List<InventoryItem>(parsed.Count);
+            var indexById = new Dictionary<int, int>();
+            foreach (var item in parsed)
+            {
+                if (item.Quantity <= 0) continue;
+                ItemInfo? info = item.ItemId is > 0 ? data.Item(new ItemRef(item.ItemId.Value)) : null;
+                if (info is null && !string.IsNullOrWhiteSpace(item.DescId) && data.FindItemByDescId(item.DescId) is { } byDesc)
+                    info = data.Item(new ItemRef(byDesc.Id));
+                info ??= !string.IsNullOrWhiteSpace(item.Name) ? data.FindItem(item.Name) ?? data.FindPluralItem(item.Name) : null;
+
+                var itemRef = info?.Item ?? new ItemRef(item.ItemId is > 0 ? item.ItemId.Value : 0);
+                var name = info?.Name ?? (!string.IsNullOrWhiteSpace(item.Name) ? item.Name : $"Item #{itemRef.Id}");
+                if (itemRef.Id > 0 && indexById.TryGetValue(itemRef.Id, out var existingIndex))
+                {
+                    var existing = result[existingIndex];
+                    result[existingIndex] = existing with { Quantity = existing.Quantity + item.Quantity };
+                    continue;
+                }
+
+                if (itemRef.Id > 0)
+                    indexById[itemRef.Id] = result.Count;
+                result.Add(new InventoryItem(itemRef, name, item.Quantity));
+            }
+            return result.Count == 0 ? Array.Empty<InventoryItem>() : result;
         }
 
         public Task<MailSendResult> SendAsync(MailMessage message, CancellationToken cancellationToken = default)
