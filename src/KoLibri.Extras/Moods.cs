@@ -258,8 +258,8 @@ public sealed class MoodStore
                     var kindStr = kindEl.GetString();
                     MoodStepKind kind = kindStr switch
                     {
-                        "Cast" => MoodStepKind.Cast,
-                        "UseItem" => MoodStepKind.UseItem,
+                        not null when kindStr.Equals("Cast", StringComparison.OrdinalIgnoreCase) => MoodStepKind.Cast,
+                        not null when kindStr.Equals("UseItem", StringComparison.OrdinalIgnoreCase) => MoodStepKind.UseItem,
                         _ => throw new MoodStoreException(
                             $"Mood profile '{profileName}' in '{FilePath}' has invalid step kind '{kindStr}' (expected 'Cast' or 'UseItem').")
                     };

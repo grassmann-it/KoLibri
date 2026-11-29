@@ -106,7 +106,6 @@ public sealed class MoodsTests : IDisposable
     [Theory]
     [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":5,"id":6006}]}}}""")]
     [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":5,"kind":0,"id":6006}]}}}""")]
-    [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":5,"kind":"cast","id":6006}]}}}""")]
     [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":5,"kind":"Rest","id":6006}]}}}""")]
     [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":0,"kind":"Cast","id":6006}]}}}""")]
     [InlineData("""{"version":1,"profiles":{"default":{"entries":[{"effectId":63,"effectName":"Polka","minTurns":5,"kind":"Cast","id":6006,"times":0}]}}}""")]
@@ -120,6 +119,32 @@ public sealed class MoodsTests : IDisposable
 
         Assert.Throws<MoodStoreException>(() => store.Load());
         Assert.Equal(badJson, File.ReadAllText(store.FilePath));
+    }
+
+    [Fact]
+    public void MoodStore_Load_accepts_camelCase_cast_and_useItem_kinds_for_v1_compatibility()
+    {
+        var store = MoodStore.ForAccount(_state, "main");
+        Directory.CreateDirectory(Path.GetDirectoryName(store.FilePath)!);
+        File.WriteAllText(store.FilePath, """
+            {
+              "version": 1,
+              "profiles": {
+                "default": {
+                  "entries": [
+                    { "effectId": 63, "effectName": "Polka of Plenty", "minTurns": 5, "kind": "cast", "id": 6006, "times": 1 },
+                    { "effectId": 100, "effectName": "Test Buff", "minTurns": 10, "kind": "useItem", "id": 42, "times": 2 }
+                  ]
+                }
+              }
+            }
+            """);
+
+        var loaded = store.GetProfile("default");
+        Assert.Equal(2, loaded.Entries.Count);
+        Assert.Equal(MoodStepKind.Cast, loaded.Entries[0].Kind);
+        Assert.Equal(MoodStepKind.UseItem, loaded.Entries[1].Kind);
+        Assert.Equal(2, loaded.Entries[1].Times);
     }
 
     [Fact]
