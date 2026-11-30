@@ -608,10 +608,24 @@ namespace KoLibri
             ArgumentOutOfRangeException.ThrowIfLessThan(page, 1);
             var core = CoreFolder(folder);
             var snapshot = await _session.ReadAsync(r => r.FetchMailboxPageAsync(core, page, cancellationToken), cancellationToken).ConfigureAwait(false);
+            if (!snapshot.Recognized)
+                throw new KolibriException($"KoL returned an unrecognized {folder} mailbox page.");
             var entries = snapshot.Entries.Select(e => new MailEntry(e.Id, e.Recipient is null ? e.Sender : e.Recipient,
-                DateTimeOffset.TryParse(e.Date, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? at : null,
-                e.Text, Array.Empty<InventoryItem>(), e.AttachedMeat)).ToArray();
+                ParseMailDate(e.Date), e.Text, Array.Empty<InventoryItem>(), e.AttachedMeat)).ToArray();
             return new MailPage(folder, snapshot.Page, snapshot.HasNextPage ? snapshot.Page + 1 : snapshot.Page, entries);
+        }
+
+        // KoL writes "Monday, November 30, 2026, 01:59AM" (no space before AM/PM).
+        private static readonly string[] MailDateFormats =
+            ["dddd, MMMM d, yyyy, h:mmtt", "dddd, MMMM d, yyyy, h:mm tt", "MMMM d, yyyy, h:mmtt", "MMMM d, yyyy, h:mm tt"];
+
+        private static DateTimeOffset? ParseMailDate(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            return DateTimeOffset.TryParseExact(text.Trim(), MailDateFormats, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AllowWhiteSpaces, out var exact) ? exact
+                : DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? at
+                : null;
         }
 
         public Task<MailSendResult> SendAsync(MailMessage message, CancellationToken cancellationToken = default)
