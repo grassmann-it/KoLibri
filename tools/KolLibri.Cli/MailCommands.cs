@@ -97,10 +97,11 @@ internal static partial class KolibriCli
 
         var stateDir = ConfiguredStateDirectory
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoLibri");
-        using var sendLock = execute ? TryAcquireMailSendLock(stateDir, fromRole, out var lockPath) : null;
+        var lockPath = Path.Combine(stateDir, MailSendLockFileName(fromRole));
+        using var sendLock = execute ? TryAcquireMailSendLock(stateDir, fromRole) : null;
         if (execute && sendLock is null)
         {
-            WriteMailSendLocked("transfer", fromRole, Path.Combine(stateDir, MailSendLockFileName(fromRole)));
+            WriteMailSendLocked("transfer", fromRole, lockPath);
             return 3;
         }
 
@@ -239,10 +240,11 @@ internal static partial class KolibriCli
 
         var stateDir = ConfiguredStateDirectory
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoLibri");
-        using var sendLock = execute ? TryAcquireMailSendLock(stateDir, role, out var lockPath) : null;
+        var lockPath = Path.Combine(stateDir, MailSendLockFileName(role));
+        using var sendLock = execute ? TryAcquireMailSendLock(stateDir, role) : null;
         if (execute && sendLock is null)
         {
-            WriteMailSendLocked("mail", role, Path.Combine(stateDir, MailSendLockFileName(role)));
+            WriteMailSendLocked("mail", role, lockPath);
             return 3;
         }
 
@@ -256,6 +258,11 @@ internal static partial class KolibriCli
         auditJournal?.Attach(session.Events);
 
         var status = await session.Character.GetStatusAsync(refresh: true).ConfigureAwait(false);
+        if (!VerifyRoleLiveIdentity(role, session.Account, status, out var idReason, out var idError))
+        {
+            return WriteBlockedSend("mail", role, status, recipient, null, null, meat, reserve,
+                idReason, idError, Array.Empty<object>());
+        }
 
         return await ExecuteOrPreviewSendAsync(
             kind: "mail",
@@ -890,11 +897,13 @@ internal static partial class KolibriCli
             break;
         }
 
+        var partial = batchesSent > 0 && batchesSent < batches.Count;
         WriteJson(new
         {
             kind,
             executed = true,
             sent = !refused && !unclear && batchesSent == batches.Count,
+            partial,
             refused,
             unclear,
             fromRole = fromRole.ToString(),
@@ -915,7 +924,7 @@ internal static partial class KolibriCli
             skippedUntradeable
         });
 
-        if (unclear) return 4;
+        if (unclear || (refused && batchesSent > 0)) return 4;
         if (refused) return 3;
         return 0;
     }
@@ -923,10 +932,10 @@ internal static partial class KolibriCli
     private static string MailSendLockFileName(AccountRole role)
         => $"mail-send-{role.ToString().ToLowerInvariant()}.lock";
 
-    private static FileStream? TryAcquireMailSendLock(string stateDir, AccountRole role, out string lockPath)
+    private static FileStream? TryAcquireMailSendLock(string stateDir, AccountRole role)
     {
         Directory.CreateDirectory(stateDir);
-        lockPath = Path.Combine(stateDir, MailSendLockFileName(role));
+        var lockPath = Path.Combine(stateDir, MailSendLockFileName(role));
         try
         {
             return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);

@@ -309,8 +309,7 @@ public sealed class CliMailAndTransferTests : IDisposable
         var ids = Enumerable.Range(969, 23).ToArray();
         _mainInventory = "{" + string.Join(",", ids.Select(id => $"\"{id}\":1")) + "}";
 
-        // Case 1: Batch 1 Sent, Batch 2 HTTP 400 Refused -> Exit 3, stops before Batch 3
-        _kol.On("POST sendmessage.php", "<center>Message sent.</center>");
+        // Case 0: Batch 1 HTTP 400 Refused (nothing sent) -> Exit 3, partial: false, stops before Batch 2
         _kol.On("POST sendmessage.php", (_, _) => FakeKol.Html("<html>bad request</html>", HttpStatusCode.BadRequest));
 
         var args = new List<string>
@@ -324,9 +323,23 @@ public sealed class CliMailAndTransferTests : IDisposable
             args.Add(id.ToString());
         }
 
+        var (cFirstRefused, jFirstRefused, _) = await RunCliAsync(args.ToArray());
+        Assert.Equal(3, cFirstRefused);
+        Assert.True(jFirstRefused.GetProperty("refused").GetBoolean());
+        Assert.False(jFirstRefused.GetProperty("partial").GetBoolean());
+        Assert.Equal(1, jFirstRefused.GetProperty("batchesAttempted").GetInt32());
+        Assert.Equal(0, jFirstRefused.GetProperty("batchesSent").GetInt32());
+        Assert.Equal(1, _kol.Count("POST", "sendmessage.php"));
+
+        // Case 1: Batch 1 Sent, Batch 2 HTTP 400 Refused (partial delivery!) -> Exit 4 (NOT 3), stops before Batch 3
+        _kol.Requests.Clear();
+        _kol.On("POST sendmessage.php", "<center>Message sent.</center>");
+        _kol.On("POST sendmessage.php", (_, _) => FakeKol.Html("<html>bad request</html>", HttpStatusCode.BadRequest));
+
         var (cRefused, jRefused, _) = await RunCliAsync(args.ToArray());
-        Assert.Equal(3, cRefused);
+        Assert.Equal(4, cRefused);
         Assert.True(jRefused.GetProperty("refused").GetBoolean());
+        Assert.True(jRefused.GetProperty("partial").GetBoolean());
         Assert.Equal(2, jRefused.GetProperty("batchesAttempted").GetInt32());
         Assert.Equal(1, jRefused.GetProperty("batchesSent").GetInt32());
         Assert.Equal("Sent", jRefused.GetProperty("batches")[0].GetProperty("status").GetString());
@@ -341,6 +354,7 @@ public sealed class CliMailAndTransferTests : IDisposable
         var (cExpired, jExpired, _) = await RunCliAsync(args.ToArray());
         Assert.Equal(4, cExpired);
         Assert.True(jExpired.GetProperty("unclear").GetBoolean());
+        Assert.True(jExpired.GetProperty("partial").GetBoolean());
         Assert.Equal(2, jExpired.GetProperty("batchesAttempted").GetInt32());
         Assert.Equal(1, jExpired.GetProperty("batchesSent").GetInt32());
         Assert.Equal("Sent", jExpired.GetProperty("batches")[0].GetProperty("status").GetString());

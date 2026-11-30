@@ -22,6 +22,7 @@ internal sealed class FakeKol : HttpMessageHandler
             return response;
         });
         On("GET main.php", (_, _) => Html("<html><body>The Kingdom</body></html>"));
+        On("GET messages.php", (_, _) => Html("<p>There are no messages in this mailbox.</p>"));
     }
 
     public FakeKol On(string route, Func<HttpRequestMessage, string, HttpResponseMessage> respond)
