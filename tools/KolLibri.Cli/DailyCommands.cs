@@ -33,7 +33,7 @@ internal static partial class KolibriCli
             case "bribes-sample":
                 return DailyRemoved(sub, "The foreign-bribe path is gone in 0.5.");
             case "send-items":
-                return DailyRemoved(sub, "There are no transfer commands in the 0.5 CLI.");
+                return DailyRemoved(sub, "Use 'transfer' or 'mail send' instead.");
             case "item-arbitrage":
                 return DailyRemoved(sub, "Use 'arbitrage plan' instead.");
             default: return Fail($"Unknown daily command: {args[0]}");
@@ -313,6 +313,6 @@ internal static partial class KolibriCli
         Console.WriteLine("  daily hermit-reconcile [--role main|mallbot] [--settle|--release]   inspect an unclear trade or record its verified outcome");
         Console.WriteLine("  daily audit [--tail N] [--verify] [--role main|mallbot|all] [--account A]   read-only bridge audit log (fixed location)");
         Console.WriteLine("  Aliases: daily campfire|hermit|internet-shop|meme-shop|toaster|vip|cargo|chess = daily run --only STEP; daily routine|go|bridge|breakfast = daily run.");
-        Console.WriteLine("  Removed: daily bribes-sample, send-items (no transfer commands), item-arbitrage (use 'arbitrage plan').");
+        Console.WriteLine("  Removed: daily bribes-sample, send-items (use 'transfer' or 'mail send'), item-arbitrage (use 'arbitrage plan').");
     }
 }

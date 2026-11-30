@@ -177,6 +177,25 @@ kolibri --experimental apply-prices --role mallbot --set ITEM_ID:EXPECTED:NEW[:L
 - `apply-prices` supports an optional fourth `:NEW_LIMIT` field (`0` = unlimited; omitted = keep existing limit).
 - **Hoarding protection (`>= 100,000,000` Meat):** `reprice` never suggests lowering hoarding items, and `apply-prices` blocks any price reduction on items priced at `>= 100,000,000` Meat with status `HoardingProtected` (exit `3`, nothing sent) unless `--allow-hoarding-reprice` is explicitly passed.
 
+### KMail and account transfers (`mail` / `kmail` & `transfer`)
+
+```bash
+kolibri mail inbox|saved|outbox [--role main|mallbot] [--page N]
+kolibri mail list [--folder inbox|saved|outbox] [--role main|mallbot] [--page N]
+kolibri mail send --to PLAYER_OR_ID [--role main|mallbot] [--text MSG] [--meat N] [--reserve N] [--item ID_OR_NAME[:QTY|all]]... [--execute --approval-token TOKEN]
+kolibri mail save --id MSG_ID [--role main|mallbot] [--execute --approval-token TOKEN]
+kolibri mail delete --id MSG_ID [--folder inbox|saved|outbox] [--role main|mallbot] [--execute --approval-token TOKEN]
+
+kolibri transfer --from main|mallbot --to main|mallbot [--item ID_OR_NAME[:QTY|all]]... [--all-tiny-plastics] [--meat N] [--reserve N] [--text MSG] [--execute --approval-token TOKEN]
+```
+
+- `mail` (alias `kmail`) reads received items and Meat attachments from Inbox/Saved (`inbox|saved|list`; Outbox lists sent message headers/body without received-attachment parsing). `send`, `save`, and `delete` preview by default (`send` previews perform read-only status/inventory GETs without auto-reconnect; `save`/`delete` previews perform no HTTP requests).
+- `transfer` sends items and/or Meat between your own `main` and `mallbot` accounts. It opens both sessions, verifies that each live session's `PlayerId`/`PlayerName` matches its stored role identity and that both roles are distinct accounts, and refuses mismatches or same-account transfers (`exit 3`, nothing sent).
+- Every item is checked against live inventory and KoLmafia tradeability before anything is sent (untradeable items, insufficient quantity, insufficient Meat, or reserve breaches exit `3` with nothing sent).
+- Live sends acquire a per-sender lock (`mail-send-<role>.lock`) and refresh balances inside the lock so concurrent `mail`/`transfer` CLI invocations cannot breach `--reserve`.
+- Payloads with more than 11 distinct items are automatically split into sequential 11-item KMail batches (Meat attached to batch 1 only). If batch 1 is refused with nothing sent, the command exits `3`; if any batch returns `Unclear`, throws an exception, or is refused after an earlier batch already succeeded (`partial: true`), remaining batches stop immediately without retry and the command exits `4` with the full batch report (including the confirmed prefix).
+- Live writes require `--execute --approval-token TOKEN` (validated before AgentGuard and before any HTTP request; invalid token exits `2`), verify `save`/`delete` via mailbox read-back, and record every write to `<stateDir>/audit.jsonl`.
+
 ### Relay browser (debugging)
 
 ```bash

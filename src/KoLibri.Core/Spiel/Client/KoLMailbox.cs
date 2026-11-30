@@ -5,12 +5,23 @@ using KoLibri.Core.Basis;
 
 namespace KoLibri.Core.Spiel;
 
+public sealed record KoLMailParsedItem(int? ItemId, string? DescId, string Name, int Quantity);
+
 public sealed record KoLMailEntry(string Id, string Sender, string Date, string Text)
 {
     public string? Recipient { get; init; }
     public long AttachedMeat { get; init; }
+    public IReadOnlyList<KoLMailParsedItem> AttachedItems { get; init; } = Array.Empty<KoLMailParsedItem>();
     public bool HasAttachedMeat => AttachedMeat > 0;
+    public bool HasAttachedItems => AttachedItems.Count > 0;
     public string AttachedMeatLabel => $"{AttachedMeat:N0} Meat";
+    public string AttachedItemsLabel => AttachedItems.Count == 0
+        ? string.Empty
+        : string.Join(", ", AttachedItems.Select(i =>
+        {
+            var label = !string.IsNullOrWhiteSpace(i.Name) ? i.Name : i.ItemId is > 0 ? $"Item #{i.ItemId}" : "Item";
+            return i.Quantity > 1 ? $"{i.Quantity:N0}x {label}" : label;
+        }));
     public string Correspondent => Recipient is null ? Sender : $"To {Recipient}";
 }
 
@@ -46,8 +57,6 @@ public static partial class KoLMailbox
     internal static KoLMailboxSnapshot ParseFolder(string html, KoLMailFolder folder)
     {
         ArgumentNullException.ThrowIfNull(html);
-        if (html.Contains("There are no messages in this mailbox.", StringComparison.OrdinalIgnoreCase))
-            return new(true, Array.Empty<KoLMailEntry>());
 
         var rows = new List<KoLMailEntry>();
         foreach (Match match in MessageCell().Matches(html))
@@ -60,20 +69,29 @@ public static partial class KoLMailbox
             var body = mail.Groups["text"].Value;
             var outgoing = folder == KoLMailFolder.Outbox;
             long attachedMeat = 0;
+            IReadOnlyList<KoLMailParsedItem> attachedItems = Array.Empty<KoLMailParsedItem>();
             if (!outgoing)
             {
                 var attachment = MeatAttachment().Match(body);
                 if (attachment.Success && long.TryParse(attachment.Groups["amount"].Value,
                     NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out attachedMeat) && attachedMeat > 0)
                     body = body.Remove(attachment.Index, attachment.Length);
+
+                var parsedItems = ExtractItemAttachments(ref body);
+                if (parsedItems.Count > 0)
+                    attachedItems = parsedItems;
             }
             rows.Add(new KoLMailEntry(header.Groups["id"].Value, outgoing ? "" : correspondent,
                 Clean(mail.Groups["date"].Value), Clean(body))
             {
                 Recipient = outgoing ? correspondent : null,
-                AttachedMeat = attachedMeat
+                AttachedMeat = attachedMeat,
+                AttachedItems = attachedItems
             });
         }
+        if (rows.Count == 0 && html.Contains("There are no messages in this mailbox.", StringComparison.OrdinalIgnoreCase))
+            return new(true, Array.Empty<KoLMailEntry>());
+
         var heading = FolderHeading().Matches(html).FirstOrDefault(match =>
             match.Groups["folder"].Value.Equals(folder.ToString(), StringComparison.OrdinalIgnoreCase));
         if (heading is null && folder != KoLMailFolder.Inbox)
@@ -203,8 +221,205 @@ public static partial class KoLMailbox
         }
     }
 
-    [GeneratedRegex("""<img\s+src=["'](?:https?://[^/"']+\.cloudfront\.net|https?://images\.kingdomofloathing\.com|/images)/itemimages/meat\.gif["']\s+height=30\s+width=30\s+alt="Meat"\s*>\s*You gain (?<amount>[0-9,]+) Meat\b""", RegexOptions.IgnoreCase)]
+    private static List<KoLMailParsedItem> ExtractItemAttachments(ref string body)
+    {
+        var items = new List<KoLMailParsedItem>();
+
+        body = ExtractItemTableAttachments(body, items);
+
+        body = InlineItemAttachment().Replace(body, match =>
+        {
+            var descId = match.Groups["desc"].Value;
+            var imgName = ExtractImgName(match.Groups["attrs"].Value);
+            var cleaned = CleanAcquireText(match.Groups["acq"].Value);
+            if (!TryParseAcquireText(cleaned, out var acqName, out var acqQty))
+                return match.Value;
+
+            var quantity = acqQty is > 0 ? acqQty.Value : 1;
+            var name = !string.IsNullOrWhiteSpace(imgName) ? imgName : (acqName ?? string.Empty);
+            items.Add(new KoLMailParsedItem(null, descId, name, quantity));
+            return string.Empty;
+        });
+
+        return items;
+    }
+
+    /// <summary>Single-pass linear scan for KoL &lt;table class="item"&gt; blocks to avoid regex backtracking on malformed HTML.</summary>
+    private static string ExtractItemTableAttachments(string body, List<KoLMailParsedItem> items)
+    {
+        if (body.IndexOf("<table", StringComparison.OrdinalIgnoreCase) < 0)
+            return body;
+
+        var sb = new System.Text.StringBuilder(body.Length);
+        var pos = 0;
+        while (pos < body.Length)
+        {
+            var tableStart = body.IndexOf("<table", pos, StringComparison.OrdinalIgnoreCase);
+            if (tableStart < 0)
+            {
+                sb.Append(body, pos, body.Length - pos);
+                break;
+            }
+
+            sb.Append(body, pos, tableStart - pos);
+            var openEnd = body.IndexOf('>', tableStart);
+            if (openEnd < 0)
+            {
+                sb.Append(body, tableStart, body.Length - tableStart);
+                break;
+            }
+
+            var attrs = body.Substring(tableStart + 6, openEnd - (tableStart + 6));
+            if (!ItemTableClassAttribute().IsMatch(attrs))
+            {
+                sb.Append(body, tableStart, openEnd - tableStart + 1);
+                pos = openEnd + 1;
+                continue;
+            }
+
+            var closeStart = body.IndexOf("</table>", openEnd + 1, StringComparison.OrdinalIgnoreCase);
+            if (closeStart < 0)
+            {
+                sb.Append(body, tableStart, body.Length - tableStart);
+                break;
+            }
+
+            var nextTable = body.IndexOf("<table", openEnd + 1, StringComparison.OrdinalIgnoreCase);
+            if (nextTable >= 0 && nextTable < closeStart)
+            {
+                // Unclosed outer item table before another <table: advance past this opening tag without rescanning.
+                sb.Append(body, tableStart, openEnd - tableStart + 1);
+                pos = openEnd + 1;
+                continue;
+            }
+
+            var inner = body.Substring(openEnd + 1, closeStart - (openEnd + 1));
+            var tableEnd = closeStart + "</table>".Length;
+
+            int? itemId = null;
+            int? relQty = null;
+            var relMatch = RelAttribute().Match(attrs);
+            if (relMatch.Success)
+            {
+                var rel = WebUtility.HtmlDecode(relMatch.Groups["rel"].Value);
+                var idMatch = RelId().Match(rel);
+                if (idMatch.Success && int.TryParse(idMatch.Groups["id"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedId) && parsedId > 0)
+                    itemId = parsedId;
+                var qtyMatch = RelQuantity().Match(rel);
+                if (qtyMatch.Success && int.TryParse(qtyMatch.Groups["qty"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedQty) && parsedQty > 0)
+                    relQty = parsedQty;
+            }
+
+            string? descId = null;
+            string? imgName = null;
+            var imgMatch = DescItemImg().Match(inner);
+            if (imgMatch.Success)
+            {
+                descId = imgMatch.Groups["desc"].Value;
+                imgName = ExtractImgName(imgMatch.Groups["attrs"].Value);
+            }
+
+            var cleaned = CleanAcquireText(inner);
+            var acqMatched = TryParseAcquireText(cleaned, out var acqName, out var acqQty);
+
+            if ((itemId is not null || descId is not null) && acqMatched)
+            {
+                var quantity = relQty is > 0 ? relQty.Value : acqQty is > 0 ? acqQty.Value : 1;
+                var name = !string.IsNullOrWhiteSpace(imgName) ? imgName : (acqName ?? string.Empty);
+                items.Add(new KoLMailParsedItem(itemId, descId, name, quantity));
+                pos = tableEnd;
+                continue;
+            }
+
+            sb.Append(body, tableStart, tableEnd - tableStart);
+            pos = tableEnd;
+        }
+
+        return sb.ToString();
+    }
+
+    private static string CleanAcquireText(string html)
+        => Clean(AdjacentBoldTags().Replace(html, " "));
+
+    private static string? ExtractImgName(string attrs)
+    {
+        var alt = ImgAltAttribute().Match(attrs);
+        if (alt.Success)
+        {
+            var decoded = WebUtility.HtmlDecode(alt.Groups["val"].Value).Trim();
+            if (decoded.Length > 0) return decoded;
+        }
+        var title = ImgTitleAttribute().Match(attrs);
+        if (title.Success)
+        {
+            var decoded = WebUtility.HtmlDecode(title.Groups["val"].Value).Trim();
+            if (decoded.Length > 0) return decoded;
+        }
+        return null;
+    }
+
+    private static bool TryParseAcquireText(string text, out string? name, out int? quantity)
+    {
+        name = null;
+        quantity = null;
+        if (string.IsNullOrWhiteSpace(text)) return false;
+
+        var single = AcquireSingle().Match(text);
+        if (single.Success)
+        {
+            name = single.Groups["name"].Value.Trim();
+            quantity = 1;
+            return name.Length > 0;
+        }
+
+        var multi = AcquireMultiple().Match(text);
+        if (multi.Success
+            && int.TryParse(multi.Groups["qty"].Value, NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var parsedQty)
+            && parsedQty > 0)
+        {
+            name = multi.Groups["name"].Value.Trim();
+            quantity = parsedQty;
+            return name.Length > 0;
+        }
+
+        return false;
+    }
+
+    [GeneratedRegex("""<img\s+[^>]*src=["'](?:https?://[^/"']+\.cloudfront\.net|https?://(?:s3\.amazonaws\.com/)?images\.kingdomofloathing\.com|/images)/itemimages/meat\.gif["'][^>]*>(?:\s*</td>\s*<td[^>]*>)?\s*You gain (?<amount>[0-9,]+) Meat\b\.?""", RegexOptions.IgnoreCase, 1000)]
     private static partial Regex MeatAttachment();
+
+    [GeneratedRegex("""\bclass\s*=\s*(?:["'][^"']*\bitem\b[^"']*["']|item\b)""", RegexOptions.IgnoreCase, 1000)]
+    private static partial Regex ItemTableClassAttribute();
+
+    [GeneratedRegex("""\brel\s*=\s*["'](?<rel>[^"']+)["']""", RegexOptions.IgnoreCase, 1000)]
+    private static partial Regex RelAttribute();
+
+    [GeneratedRegex("""(?:^|&)id=(?<id>\d+)(?:&|$)""", RegexOptions.IgnoreCase, 1000)]
+    private static partial Regex RelId();
+
+    [GeneratedRegex("""(?:^|&)n=(?<qty>\d+)(?:&|$)""", RegexOptions.IgnoreCase, 1000)]
+    private static partial Regex RelQuantity();
+
+    [GeneratedRegex("""<img\b(?<attrs>[^>]*\bdescitem\(\s*['"]?(?<desc>\d+)['"]?\s*\)[^>]*)>""", RegexOptions.IgnoreCase, 1000)]
+    private static partial Regex DescItemImg();
+
+    [GeneratedRegex("""<img\b(?<attrs>[^>]*\bdescitem\(\s*['"]?(?<desc>\d+)['"]?\s*\)[^>]*)>(?:\s*</td>\s*<td[^>]*>)?\s*(?<acq>You acquire\s+(?:an item:\s*<b>[^<]+</b>|<b>[0-9,]+\s+[^<]+</b>|<b>[0-9,]+</b>\s*<b>[^<]+</b>|an item:\s*[^<\r\n]+|[0-9,]+\s+[^<\r\n]+))""", RegexOptions.IgnoreCase | RegexOptions.Singleline, 1000)]
+    private static partial Regex InlineItemAttachment();
+
+    [GeneratedRegex("""</b>\s*<b>""", RegexOptions.IgnoreCase, 1000)]
+    private static partial Regex AdjacentBoldTags();
+
+    [GeneratedRegex("""\balt\s*=\s*(?:"(?<val>[^"]+)"|'(?<val>[^']+)')""", RegexOptions.IgnoreCase, 1000)]
+    private static partial Regex ImgAltAttribute();
+
+    [GeneratedRegex("""\btitle\s*=\s*(?:"(?<val>[^"]+)"|'(?<val>[^']+)')""", RegexOptions.IgnoreCase, 1000)]
+    private static partial Regex ImgTitleAttribute();
+
+    [GeneratedRegex("""You acquire an item:\s*(?<name>.+?)\s*$""", RegexOptions.IgnoreCase, 1000)]
+    private static partial Regex AcquireSingle();
+
+    [GeneratedRegex("""You acquire\s+(?<qty>[0-9,]+)\s+(?<name>.+?)\s*$""", RegexOptions.IgnoreCase, 1000)]
+    private static partial Regex AcquireMultiple();
 
     [GeneratedRegex(@"<center>\s*Message\s+(?:successfully\s+)?sent\b", RegexOptions.IgnoreCase)]
     private static partial Regex SentConfirmation();
@@ -215,8 +430,8 @@ public static partial class KoLMailbox
     private static string Clean(string html)
         => WebUtility.HtmlDecode(Tags().Replace(LineBreak().Replace(html, "\n"), "")).Trim();
 
-    [GeneratedRegex("""<td\s+valign\s*=\s*["']?top["']?[^>]*>(?<body>.*?)(?=<td\s+valign\s*=\s*["']?top\b|<b>X</b>|$)""",
-        RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    [GeneratedRegex("""<td\s+valign\s*=\s*["']?top["']?[^>]*>(?<body>.*?)(?=<td\s+valign\s*=\s*["']?top\b|(?:<td[^>]*>|</td>)\s*<b>X</b>|$)""",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline, 1000)]
     private static partial Regex MessageCell();
 
     [GeneratedRegex("""<input\b[^>]*\bname\s*=\s*["'](?<id>\d+)["'][^>]*>""", RegexOptions.IgnoreCase)]
