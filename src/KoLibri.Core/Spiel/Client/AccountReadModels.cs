@@ -618,14 +618,16 @@ public sealed class KoLAccountReadClient : IAccountReadClient
         if (!Enum.IsDefined(folder)) throw new ArgumentOutOfRangeException(nameof(folder));
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionHash);
-        if (id.Any(character => character is < '0' or > '9'))
+        // KoL's messageform posts the checkbox as sel<id>=on; accept the bare ID or the field name.
+        var digits = id.StartsWith("sel", StringComparison.OrdinalIgnoreCase) ? id[3..] : id;
+        if (digits.Length == 0 || digits.Any(character => character is < '0' or > '9'))
             throw new ArgumentException("Message ID must contain only digits.", nameof(id));
 
         var uri = new Uri(_baseUri, "messages.php");
         _security.EnsureAllowed(uri, "KoLmail");
         using var form = new FormUrlEncodedContent(new Dictionary<string, string>
         {
-            ["box"] = folder.ToString(), ["the_action"] = action, [id] = "on", ["pwd"] = sessionHash
+            ["box"] = folder.ToString(), ["the_action"] = action, ["sel" + digits] = "on", ["pwd"] = sessionHash
         });
         using var response = await _http.PostAsync(uri, form, cancellationToken).ConfigureAwait(false);
         _security.EnsureResponseUri(uri, response.RequestMessage?.RequestUri);

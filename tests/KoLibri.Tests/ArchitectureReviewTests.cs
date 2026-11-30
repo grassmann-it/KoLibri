@@ -501,6 +501,7 @@ public sealed class ArchitectureReviewTests : IDisposable
         await session.Mail.SaveAsync("123");
         await session.Mail.DeleteAsync(MailFolder.Saved, "123");
         Assert.Equal(2, kol.Count("POST", "messages.php"));
+        Assert.All(kol.Requests.Where(r => r.Method == "POST"), r => Assert.Contains("sel123=on", r.Form));
     }
 
     [Fact]

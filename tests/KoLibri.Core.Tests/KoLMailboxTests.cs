@@ -74,6 +74,135 @@ public sealed class KoLMailboxTests
         Assert.False(KoLMailbox.ParseInbox("<p>Unexpected page</p>").Recognized);
     }
 
+    // Anonymized capture of live messages.php?box=Inbox (2026-11-30).
+    internal const string LiveInbox = """
+        <b style="color: white">Messages: Inbox, page 1 (2 messages)</b>
+        <form name=messageform method=post action=messages.php>
+          <input type=hidden name=the_action value="">
+          <input type=hidden name=pwd value="REDACTED">
+          <input type=hidden name=box value="Inbox">
+          <tr><td align=center valign=bottom><a href="javascript:toggleall();"><b>X</b></a></td><td><table width=100%><tr><td class=small>&nbsp;</td><td align=right class=small>With checked: <a href='javascript:with(document.messageform) { the_action.value="save"; submit(); }'>[save]</a> <a href='javascript:with(document.messageform) { the_action.value="delete"; submit(); }'>[delete]</a></td></tr></table></td></tr>
+          <tr><td valign=top><input type=checkbox name="sel207128307"></td><td class=small><b>From</b> <a href="showplayer.php?who=100001">Sender Alpha</a> (#100001)&nbsp;[<a href="sendmessage.php?toid=100001&replyid=207128307">reply</a>]&nbsp;[<a href="sendmessage.php?toid=100001&quoteid=207128307&box=Inbox">quoted</a>]<br><b>Date:</b> Monday, November 30, 2026, 01:59AM</b><!--11/30/26 01:59:22--><br><blockquote>Hello with Meat<center><table><tr><td><img src="https://images.kingdomofloathing.com/itemimages/meat.gif" height=30 width=30 alt="Meat"></td><td valign=center>You gain 3,000,000 Meat.</td></tr></table></center></blockquote></td></tr>
+          <tr><td valign=top><input type=checkbox name="sel206901109"></td><td class=small><b>From</b> <a href="showplayer.php?who=100001">Sender Alpha</a> (#100001)&nbsp;[<a href="sendmessage.php?toid=100001&replyid=206901109">reply</a>]&nbsp;[<a href="sendmessage.php?toid=100001&quoteid=206901109&box=Inbox">quoted</a>]<br><b>Date:</b> Saturday, November 21, 2026, 06:35PM</b><!--11/21/26 18:35:59--><br><blockquote>Sent with KoLibri.<center><table class="item" style="float: none" rel="id=8763&s=0&q=0&d=0&g=0&t=1&n=1&m=0&p=0&u=u&ou=SPEND"><tr><td><img src="https://images.kingdomofloathing.com/itemimages/jarl_bacon.gif" alt="BACON" title="BACON" class=hand onClick='descitem(570568990)' ></td><td valign=center class=effect>You acquire an item: <b>BACON</b></td></tr></table></center></blockquote></td></tr>
+          <tr><td align=center valign=bottom><a href="javascript:toggleall();"><b>X</b></a></td><td><table width=100%><tr><td class=small>&nbsp;</td><td align=right class=small>With checked: <a href='javascript:with(document.messageform) { the_action.value="save"; submit(); }'>[save]</a> <a href='javascript:with(document.messageform) { the_action.value="delete"; submit(); }'>[delete]</a></td></tr></table></td></tr>
+        </form>
+        """;
+
+    [Fact]
+    public void Live_inbox_reads_sel_checkboxes_reply_and_quoted_links_and_the_meat_table()
+    {
+        var inbox = KoLMailbox.ParseInbox(LiveInbox);
+
+        Assert.True(inbox.Recognized);
+        Assert.Equal(1, inbox.Page);
+        Assert.False(inbox.HasNextPage);
+        Assert.Collection(inbox.Entries,
+            meat =>
+            {
+                Assert.Equal("207128307", meat.Id);
+                Assert.Equal("Sender Alpha (#100001)", meat.Sender);
+                Assert.Null(meat.Recipient);
+                Assert.Equal("Monday, November 30, 2026, 01:59AM", meat.Date);
+                Assert.Equal("Hello with Meat", meat.Text);
+                Assert.Equal(3_000_000L, meat.AttachedMeat);
+            },
+            item =>
+            {
+                Assert.Equal("206901109", item.Id);
+                Assert.Equal("Sender Alpha (#100001)", item.Sender);
+                Assert.Equal("Saturday, November 21, 2026, 06:35PM", item.Date);
+                Assert.Equal("Sent with KoLibri.\nYou acquire an item: BACON", item.Text);
+                Assert.Equal(0L, item.AttachedMeat);
+            });
+    }
+
+    [Fact]
+    public void Live_outbox_reads_the_recipient()
+    {
+        var outbox = KoLMailbox.ParseFolder("""
+            <b style="color: white">Messages: Outbox, page 1 (2 messages)</b>
+            <tr><td valign=top><input type=checkbox name="sel78734260"></td><td class=small><b>To</b> <a href="showplayer.php?who=100002">Recipient Beta</a> (#100002)&nbsp;[<a href="sendmessage.php?toid=100002&replyid=78734260">reply</a>]&nbsp;<br><b>Date:</b> Sunday, November 29, 2026, 07:59PM</b><!--11/29/26 19:59:22--><br><blockquote>Hello with Meat<center><table><tr><td><img src="https://images.kingdomofloathing.com/itemimages/meat.gif" height=30 width=30 alt="Meat"></td><td valign=center>You gain 3,000,000 Meat.</td></tr></table></center></blockquote></td></tr>
+            <tr><td align=center valign=bottom><a href="javascript:toggleall();"><b>X</b></a></td></tr>
+            """, KoLMailFolder.Outbox);
+
+        Assert.True(outbox.Recognized);
+        var sent = Assert.Single(outbox.Entries);
+        Assert.Equal("78734260", sent.Id);
+        Assert.Equal("", sent.Sender);
+        Assert.Equal("Recipient Beta (#100002)", sent.Recipient);
+        Assert.Equal("To Recipient Beta (#100002)", sent.Correspondent);
+        Assert.Equal("Sunday, November 29, 2026, 07:59PM", sent.Date);
+    }
+
+    [Fact]
+    public void Message_quoting_the_empty_notice_or_a_bold_x_keeps_the_inbox()
+    {
+        var inbox = KoLMailbox.ParseInbox("""
+            <b>Messages: Inbox, page 1 (2 messages)</b>
+            <tr><td valign=top><input type=checkbox name=sel11></td><td class=small><b>From</b> Player<br><b>Date:</b> Monday<br><blockquote>KoL said: There are no messages in this mailbox.</blockquote></td></tr>
+            <tr><td valign=top><input type=checkbox name="sel12"></td><td class=small><b>From</b> Player<br><b>Date:</b> Monday<br><blockquote>Mark it with <b>X</b> please</blockquote></td></tr>
+            <tr><td align=center valign=bottom><a href="javascript:toggleall();"><b>X</b></a></td></tr>
+            """);
+
+        Assert.True(inbox.Recognized);
+        Assert.Collection(inbox.Entries,
+            first => Assert.Equal(("11", "KoL said: There are no messages in this mailbox."), (first.Id, first.Text)),
+            second => Assert.Equal(("12", "Mark it with X please"), (second.Id, second.Text)));
+    }
+
+    [Theory]
+    [InlineData("207128307")]
+    [InlineData("sel207128307")]
+    [InlineData("SEL207128307")]
+    public async Task Save_and_delete_post_the_sel_checkbox_field(string id)
+    {
+        var handler = new RecordingHandler();
+        using var http = new HttpClient(handler);
+        var reader = new KoLAccountReadClient(http);
+
+        await reader.SaveInboxMessageAsync(id, "hash");
+        await reader.DeleteMailboxMessageAsync(KoLMailFolder.Saved, id, "hash");
+
+        Assert.Equal(
+            ["box=Inbox&the_action=save&sel207128307=on&pwd=hash", "box=Saved&the_action=delete&sel207128307=on&pwd=hash"],
+            handler.Forms);
+    }
+
+    [Theory]
+    [InlineData("sel")]
+    [InlineData("selx12")]
+    [InlineData("12a")]
+    [InlineData("sel12 ")]
+    [InlineData("box")]
+    public async Task Save_and_delete_reject_invalid_message_ids(string id)
+    {
+        var handler = new RecordingHandler();
+        using var http = new HttpClient(handler);
+        var reader = new KoLAccountReadClient(http);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => reader.SaveInboxMessageAsync(id, "hash"));
+        await Assert.ThrowsAsync<ArgumentException>(() => reader.DeleteMailboxMessageAsync(KoLMailFolder.Inbox, id, "hash"));
+        Assert.Empty(handler.Forms);
+    }
+
+    private sealed class RecordingHandler : HttpMessageHandler
+    {
+        public List<string> Forms { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("/messages.php", request.RequestUri!.AbsolutePath);
+            Forms.Add(await request.Content!.ReadAsStringAsync(cancellationToken));
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("<b>Messages: Inbox, page 1 (0 messages)</b>"),
+                RequestMessage = request
+            };
+        }
+    }
+
     [Fact]
     public async Task Inbox_reader_fetches_the_selected_page_by_get()
     {
