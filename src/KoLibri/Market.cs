@@ -619,11 +619,14 @@ namespace KoLibri
         private static readonly string[] MailDateFormats =
             ["dddd, MMMM d, yyyy, h:mmtt", "dddd, MMMM d, yyyy, h:mm tt", "MMMM d, yyyy, h:mmtt", "MMMM d, yyyy, h:mm tt"];
 
-        private static DateTimeOffset? ParseMailDate(string text)
-            => DateTimeOffset.TryParseExact(text.Trim(), MailDateFormats, CultureInfo.InvariantCulture,
+        private static DateTimeOffset? ParseMailDate(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            return DateTimeOffset.TryParseExact(text.Trim(), MailDateFormats, CultureInfo.InvariantCulture,
                     DateTimeStyles.AssumeUniversal | DateTimeStyles.AllowWhiteSpaces, out var exact) ? exact
                 : DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? at
                 : null;
+        }
 
         public Task<MailSendResult> SendAsync(MailMessage message, CancellationToken cancellationToken = default)
         {
