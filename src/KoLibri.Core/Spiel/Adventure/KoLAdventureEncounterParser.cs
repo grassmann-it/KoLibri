@@ -49,6 +49,15 @@ public sealed class KoLAdventureEncounterParser : IAdventureEncounterParser
                 advisories, null, responseHash, retryCount, extraFields);
         }
 
+        if (IsNotInAFightPage(html))
+        {
+            // KoL's fight.php answers 200 with this page when no fight is open (usually right after one
+            // ended). Nothing is open, so the adventure is over; the run never treats it as a fight.
+            advisories.Add("KoL answered 'Not in a Fight': no fight is open; the adventure is over.");
+            return Build(adventureId, AdventureEncounterKind.Complete, path, null, [], false,
+                advisories, null, responseHash, retryCount, extraFields);
+        }
+
         var choiceId = ExtractInputValue(html, "whichchoice");
         var choices = ExtractChoices(html).ToList();
         var labels = ExtractChoiceLabels(html, choiceId, choices);
@@ -70,7 +79,7 @@ public sealed class KoLAdventureEncounterParser : IAdventureEncounterParser
                 advisories.Add("Choice page has no recognised options; manual review required.");
             return Build(adventureId, AdventureEncounterKind.Choice, path, choiceId, choices,
                 choiceId is not null && choices.Count > 0, advisories, null, responseHash, retryCount,
-                extraFields) with { ChoiceLabels = labels };
+                extraFields) with { ChoiceLabels = labels, ChoiceTitle = ExtractChoiceTitle(html) };
         }
 
         var round = ExtractFightRound(html);
@@ -99,6 +108,12 @@ public sealed class KoLAdventureEncounterParser : IAdventureEncounterParser
         return Build(adventureId, AdventureEncounterKind.Unknown, path, null, [], false,
             advisories, null, responseHash, retryCount, extraFields);
     }
+
+    /// <summary>KoL's "Not in a Fight" page (fight.php, HTTP 200, no fight open).</summary>
+    public static bool IsNotInAFightPage(string? html)
+        => !string.IsNullOrEmpty(html)
+            && (html.Contains("You're not currently in a fight", StringComparison.OrdinalIgnoreCase)
+                || html.Contains(">Not in a Fight<", StringComparison.OrdinalIgnoreCase));
 
     private static AdventureEncounterState Build(
         string adventureId,
@@ -218,6 +233,22 @@ public sealed class KoLAdventureEncounterParser : IAdventureEncounterParser
         }
 
         return labels;
+    }
+
+    /// <summary>Heading of a choice page: the first bold text in the blue title bar, else the first bold text.</summary>
+    public static string? ExtractChoiceTitle(string html)
+    {
+        if (string.IsNullOrEmpty(html)) return null;
+        const RegexOptions o = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline;
+        // Script/style/comment bodies are not page content (KoL puts <script> blocks before the title).
+        html = Regex.Replace(html, @"<script\b.*?</script\s*>|<style\b.*?</style\s*>|<!--.*?-->", " ", o);
+        // Old layout: <td ... bgcolor=blue><b>Title</b>; current KoL: <td style="background-color: blue"><b style="color: white">Title</b>.
+        var m = Regex.Match(html,
+            @"<td\b[^>]*(?:bgcolor\s*=\s*['""]?blue\b|background(?:-color)?\s*:\s*blue\b)[^>]*>\s*(?:<[^b/][^>]*>\s*)*<b\b[^>]*>(.*?)</b>", o);
+        if (!m.Success) m = Regex.Match(html, @"<b\b[^>]*>(.*?)</b>", o);
+        if (!m.Success) return null;
+        var text = WebUtility.HtmlDecode(Regex.Replace(m.Groups[1].Value, "<[^>]*>", "")).Trim();
+        return text.Length == 0 ? null : text;
     }
 
     private static IReadOnlyDictionary<string, string> ExtractExtraFields(string html)

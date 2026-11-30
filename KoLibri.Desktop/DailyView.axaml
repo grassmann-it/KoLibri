@@ -4,25 +4,55 @@
              x:Class="KoLibri.Desktop.DailyView">
   <StackPanel Spacing="16">
 
-    <Border Classes="card">
+    <Border x:Name="DailyStaleBanner" Classes="card" IsVisible="False" BorderBrush="#C0392B" BorderThickness="1">
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+        <TextBlock x:Name="DailyStaleBannerText" VerticalAlignment="Center" TextWrapping="Wrap" />
+        <Button Grid.Column="1" x:Name="DailyLogInButton" Content="Log in" Classes="primary" Click="DailyLogInClick"
+                AutomationProperties.Name="Log in again" />
+      </Grid>
+    </Border>
+
+    <Border x:Name="DailyStepCard" Classes="card" Padding="0" IsVisible="False">
+      <Grid RowDefinitions="Auto,Auto,*">
+        <TextBlock Grid.Row="0" Text="Today's steps" Classes="h2" Margin="14,12,14,2" />
+        <TextBlock Grid.Row="1" Text="Right-click a step for actions. You'll be asked to confirm before anything is sent."
+                   Classes="muted" FontSize="12" Margin="14,0,14,8" TextWrapping="Wrap" />
+        <ListBox x:Name="DailyStepList" Grid.Row="2" AutomationProperties.Name="Daily steps">
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="local:DailyStepRow">
+              <Grid ColumnDefinitions="190,*,90,90" ColumnSpacing="10" Margin="0,3">
+                <TextBlock Grid.Column="0" Text="{Binding Title}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1" Text="{Binding Detail}" Classes="muted" VerticalAlignment="Center" TextWrapping="Wrap" />
+                <TextBlock Grid.Column="2" Text="{Binding Status}" Classes="muted" VerticalAlignment="Center" />
+                <Button Grid.Column="3" Content="{Binding ActionLabel}" IsEnabled="{Binding CanRun}"
+                        AutomationProperties.Name="{Binding AccessibleActionName}"
+                        AutomationProperties.HelpText="{Binding DisabledReason}" ToolTip.ShowOnDisabled="True"
+                        ToolTip.Tip="{Binding DisabledReason}" Click="DailyStepRunClick" />
+              </Grid>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+      </Grid>
+    </Border>
+
+    <Border x:Name="DailyBriefingCard" Classes="card">
       <StackPanel Spacing="8">
         <TextBlock Text="Daily briefing" Classes="h2" />
         <TextBlock x:Name="DailySnapshotText"
-                   Text="—"
                    Classes="muted"
+                   TextWrapping="Wrap"
                    FontSize="13" />
         <TextBlock x:Name="DailySummaryText"
-                   Text="—"
                    Classes="muted"
                    FontSize="12" />
       </StackPanel>
     </Border>
 
-    <Border Classes="card" Padding="0">
+    <Border x:Name="DailyBriefingTable" Classes="card" Padding="0" IsVisible="False">
       <Grid RowDefinitions="Auto,*">
         <Grid Grid.Row="0"
-              ColumnDefinitions="140,2*,3*,110"
-              ColumnSpacing="12" Margin="14,12,14,8">
+              ColumnDefinitions="112,2*,3*,84"
+              ColumnSpacing="10" Margin="12,12,12,8">
           <TextBlock Grid.Column="0" Text="Area" Classes="muted" FontSize="11" />
           <TextBlock Grid.Column="1" Text="Action" Classes="muted" FontSize="11" />
           <TextBlock Grid.Column="2" Text="Details" Classes="muted" FontSize="11" />
@@ -31,14 +61,15 @@
         <ListBox x:Name="DailyRows"
                  Grid.Row="1"
                  SelectionChanged="DailySelectionChanged"
-                 AutomationProperties.Name="Farm plan">
+                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                 AutomationProperties.Name="Daily briefing">
           <ListBox.ItemTemplate>
             <DataTemplate x:DataType="local:DailyBriefingRow">
-              <Grid ColumnDefinitions="140,2*,3*,110" ColumnSpacing="10" Margin="0,3">
-                <TextBlock Grid.Column="0" Text="{Binding Surface}" FontWeight="SemiBold" />
-                <TextBlock Grid.Column="1" Text="{Binding Description}" />
-                <TextBlock Grid.Column="2" Text="{Binding Detail}" Classes="muted" />
-                <TextBlock Grid.Column="3" Text="{Binding State}" Classes="muted" />
+              <Grid ColumnDefinitions="112,2*,3*,84" ColumnSpacing="10" Margin="0,3">
+                <TextBlock Grid.Column="0" Text="{Binding Surface}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                <TextBlock Grid.Column="1" Text="{Binding Description}" TextWrapping="Wrap" />
+                <TextBlock Grid.Column="2" Text="{Binding Detail}" Classes="muted" TextWrapping="Wrap" />
+                <TextBlock Grid.Column="3" Text="{Binding State}" Classes="muted" TextWrapping="Wrap" />
               </Grid>
             </DataTemplate>
           </ListBox.ItemTemplate>
@@ -49,7 +80,7 @@
     <Border Classes="card">
       <StackPanel Spacing="8">
         <StackPanel Orientation="Horizontal" Spacing="8">
-          <Button x:Name="DailyRunButton"
+          <Button x:Name="DailyRunButton" IsEnabled="False" ToolTip.ShowOnDisabled="True"
                   Classes="primary"
                   Content="▶  Run the daily routine"
                   Click="DailyRunClick"
@@ -64,6 +95,23 @@
           <NumericUpDown x:Name="DailyBaconMaxPrice" Value="1500" Minimum="1" Maximum="100000"
                          Width="110" AutomationProperties.Name="Maximum meat per BACON" />
         </WrapPanel>
+        <WrapPanel>
+          <TextBlock Text="Cargo Cultist Shorts pocket" VerticalAlignment="Center" Margin="0,0,8,0" />
+          <ComboBox x:Name="DailyCargoMode" SelectionChanged="DailyItemControlsChanged" Width="130" SelectedIndex="0" AutomationProperties.Name="Cargo pocket mode">
+            <ComboBoxItem Content="By value" Tag="auto" />
+            <ComboBoxItem Content="List" Tag="list" />
+            <ComboBoxItem Content="Off" Tag="off" />
+          </ComboBox>
+          <TextBox x:Name="DailyCargoPockets" TextChanged="DailyItemControlsChanged" IsEnabled="False" Width="160" Watermark="e.g. 621,484,54" Margin="8,0,0,0"
+                   AutomationProperties.Name="Cargo Cultist Shorts pockets"
+                   AutomationProperties.HelpText="Select List to enter pocket numbers."
+                   ToolTip.ShowOnDisabled="True" ToolTip.Tip="Select List to enter pocket numbers." />
+          <CheckBox x:Name="DailyPlayChess" IsCheckedChanged="DailyItemControlsChanged" Content="Play the fancy chess set (a lost game costs 10 adventures)"
+                    IsChecked="False" Margin="16,0,8,0" />
+        </WrapPanel>
+        <TextBlock x:Name="DailyItemError" Classes="error" FontSize="12" TextWrapping="Wrap" IsVisible="False" />
+        <TextBlock x:Name="DailyCargoHint" Classes="muted" FontSize="12" TextWrapping="Wrap"
+                   Text="By value picks the most valuable full pocket without a fight. List picks the first full pocket in your list. Each pocket can be emptied once per ascension." />
         <TextBlock x:Name="DailyStatusText"
                    Text="Nothing executed yet."
                    Classes="muted"

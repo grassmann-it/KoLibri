@@ -1,6 +1,5 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
-using KoLibri.Core.Markt;
 
 namespace KoLibri.Desktop;
 
@@ -10,8 +9,11 @@ public sealed record PricegunInfo(long? Median, DateTimeOffset FetchedAt, bool I
 /// <summary>Everything the search view model needs from the outside world.</summary>
 public interface IMallSearchBackend
 {
-    Task<MallSearchPage> SearchAsync(string term, bool forceRefresh, CancellationToken cancellationToken);
+    Task<global::KoLibri.MallSearchResult> SearchAsync(string term, bool forceRefresh, CancellationToken cancellationToken);
     Task<PricegunInfo> LoadPricegunAsync(string itemId, CancellationToken cancellationToken);
+    /// <summary>Pricegun median; <paramref name="forceRefresh"/> skips the cache (explicit refresh).</summary>
+    Task<PricegunInfo> LoadPricegunAsync(string itemId, bool forceRefresh, CancellationToken cancellationToken)
+        => LoadPricegunAsync(itemId, cancellationToken);
 }
 
 /// <summary>
@@ -39,6 +41,13 @@ public sealed record MallOfferRow
     public int? DailyLimit { get; init; }
     public long? PricegunMedian { get; init; }
     public bool CanBuy { get; init; }
+    public string? SellerName { get; init; }
+    /// <summary>The page this offer came from was served from a stale cache: it is never bought from.</summary>
+    public bool IsStale { get; init; }
+    /// <summary>At or under the active price threshold (the 11-leaf clover quick action).</summary>
+    public bool UnderThreshold { get; init; }
+
+    public string ShopLink => $"https://www.kingdomofloathing.com/mallstore.php?whichstore={ShopId}";
 
     public string RankText => Rank.ToString(CultureInfo.InvariantCulture);
     public string PriceText => $"{UnitPrice:N0}";
@@ -49,8 +58,16 @@ public sealed record MallOfferRow
         MallLimitKind.Unlimited => "unlimited",
         _ => "?"
     };
+    public string AccessibleBuyName => $"Buy {ItemName} from {ShopName}";
+    public string BuyHelp => CanBuy ? "Opens a purchase confirmation."
+        : IsStale ? "Search again to get a fresh offer."
+        : Stock is <= 0 ? "This offer is out of stock."
+        : "This offer is unavailable for purchase.";
     public string PricegunText => PricegunMedian is { } m ? $"{m:N0}" : "—";
 }
+
+/// <summary>Columns of the offer list that can be sorted.</summary>
+public enum MallOfferSort { Rank, Shop, Price, Stock, Limit, Median }
 
 /// <summary>An item a partial search matched, offered in the "pick item" list.</summary>
 public sealed record MallItemChoice(string ItemId, string Name, int OfferCount, long? CheapestPrice)
@@ -68,7 +85,7 @@ public sealed class MallSearchViewModel : DesktopViewModel
     private readonly Dictionary<string, Task<PricegunInfo?>> _pricegun = new();
     private CancellationTokenSource? _cancellation;
     private long _generation;
-    private MallSearchPage? _page;
+    private global::KoLibri.MallSearchResult? _page;
     private string _lastTerm = string.Empty;
     private string _searchText = string.Empty;
     private string _status = "Enter an item name or ID.";
@@ -77,6 +94,21 @@ public sealed class MallSearchViewModel : DesktopViewModel
     private string? _notice;
     private bool _isSearching;
     private string? _selectedItemId;
+    private string? _preferredItemId;
+    private long? _threshold;
+
+    public const string CloverName = "11-leaf clover";
+
+    /// <summary>Reads the configured clover price limit (Meat) when the quick action runs.</summary>
+    public Func<long>? CloverThreshold { get; set; }
+
+    /// <summary>Offers at or under this price are highlighted; null switches the highlight off.</summary>
+    public long? HighlightThreshold
+    {
+        get => _threshold;
+        private set { if (SetProperty(ref _threshold, value)) OnPropertyChanged(nameof(HasThreshold)); }
+    }
+    public bool HasThreshold => _threshold is not null;
 
     public MallSearchViewModel(
         IMallSearchBackend backend,
@@ -87,10 +119,151 @@ public sealed class MallSearchViewModel : DesktopViewModel
     }
 
     public ObservableCollection<MallOfferRow> Offers { get; } = new();
+
+    // All offers of the current search in price order; Offers shows them sorted and filtered.
+    private readonly List<MallOfferRow> _allOffers = new();
+    private MallOfferSort _sort = MallOfferSort.Rank;
+    private bool _sortDescending;
+    private bool _onlyBuyable;
+
+    /// <summary>Column the list is sorted by; defaults to the unit price rank KoL's own order gives.</summary>
+    public MallOfferSort Sort => _sort;
+    public bool SortDescending => _sortDescending;
+
+    /// <summary>Hide offers that cannot be bought (stale page, own shop, limit used up, no purchase flow).</summary>
+    public bool OnlyBuyable
+    {
+        get => _onlyBuyable;
+        set { if (SetProperty(ref _onlyBuyable, value)) ApplyOfferView(); }
+    }
+
+    /// <summary>Header text of a sortable column, with an arrow on the active one.</summary>
+    public string SortHeader(MallOfferSort column, string label)
+        => column == _sort ? label + (_sortDescending ? " ▼" : " ▲") : label;
+
+    public string RankHeader => SortHeader(MallOfferSort.Rank, "Rank");
+    public string ShopHeader => SortHeader(MallOfferSort.Shop, "Shop");
+    public string PriceHeader => SortHeader(MallOfferSort.Price, "Meat / unit");
+    public string StockHeader => SortHeader(MallOfferSort.Stock, "Stock");
+    public string LimitHeader => SortHeader(MallOfferSort.Limit, "Limit");
+    public string MedianHeader => SortHeader(MallOfferSort.Median, "Median");
+
+    /// <summary>Sorts by a column; the same column again flips the direction.</summary>
+    public void SortBy(MallOfferSort column)
+    {
+        if (column == _sort) _sortDescending = !_sortDescending;
+        else { _sort = column; _sortDescending = false; }
+        ApplyOfferView();
+    }
+
+    private void ApplyOfferView()
+    {
+        IEnumerable<MallOfferRow> rows = _allOffers;
+        if (_onlyBuyable) rows = rows.Where(r => r.CanBuy);
+        Func<MallOfferRow, IComparable> key = _sort switch
+        {
+            MallOfferSort.Shop => r => r.ShopName.ToLowerInvariant(),
+            MallOfferSort.Price => r => r.UnitPrice,
+            MallOfferSort.Stock => r => r.Stock ?? -1,
+            MallOfferSort.Limit => r => r.LimitKind == MallLimitKind.Limited ? r.DailyLimit ?? 0 : int.MaxValue,
+            MallOfferSort.Median => r => r.PricegunMedian ?? -1L,
+            _ => r => r.Rank
+        };
+        var ordered = _sortDescending ? rows.OrderByDescending(key) : rows.OrderBy(key);
+        // Ties keep the price order, so equal stocks do not shuffle.
+        var list = ordered.ThenBy(r => r.Rank).ToList();
+        Offers.Clear();
+        foreach (var r in list) Offers.Add(r);
+        foreach (var n in new[] { nameof(RankHeader), nameof(ShopHeader), nameof(PriceHeader), nameof(StockHeader), nameof(LimitHeader), nameof(MedianHeader), nameof(HasOffers), nameof(Sort), nameof(SortDescending), nameof(HiddenOfferCount), nameof(HasHiddenOffers) })
+            OnPropertyChanged(n);
+    }
+
+    public int HiddenOfferCount => _allOffers.Count - Offers.Count;
+    public bool HasHiddenOffers => HiddenOfferCount > 0;
     public ObservableCollection<MallItemChoice> Choices { get; } = new();
 
     /// <summary>Set by the host once the purchase flow exists.</summary>
     public IMallPurchaseRequest? PurchaseRequest { get; set; }
+
+    /// <summary>Resolves unclear purchase meat by explicit user action (see <see cref="MallPurchaseCoordinator.ReconcileUnclearAsync"/>).</summary>
+    public MallPurchaseCoordinator? Reconciler => PurchaseRequest as MallPurchaseCoordinator;
+
+    private long _unclearAmount;
+    public long UnclearAmount { get => _unclearAmount; private set { if (SetProperty(ref _unclearAmount, value)) { OnPropertyChanged(nameof(HasUnclear)); OnPropertyChanged(nameof(UnclearText)); } } }
+    public bool HasUnclear => _unclearAmount > 0;
+    public string UnclearText => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        $"{_unclearAmount:N0} Meat of today's purchases are counted as unclear against the daily budget.");
+
+    private MallBuyQueue? _subscribedQueue;
+    private bool _detachedFromQueue;
+    private MallBuyQueue? _otherQueue;
+    public string? OtherPurchasesTitle { get; private set; }
+    public IReadOnlyList<MallBuyTicket> OtherActivePurchases =>
+        _otherQueue?.Tickets.Where(ticket => !ticket.IsFinal).ToArray() ?? [];
+    public bool HasOtherActivePurchases => OtherActivePurchases.Count > 0;
+
+    internal void WatchOtherQueue(AccountRole role, MallBuyQueue queue)
+    {
+        _otherQueue = queue;
+        OtherPurchasesTitle = $"Purchases in progress · {role}";
+        queue.Changed += OnOtherQueueChanged;
+        OnPropertyChanged(nameof(OtherPurchasesTitle));
+        OnOtherQueueChanged();
+    }
+
+    private void OnOtherQueueChanged()
+    {
+        OnPropertyChanged(nameof(OtherActivePurchases));
+        OnPropertyChanged(nameof(HasOtherActivePurchases));
+    }
+
+    /// <summary>The buys queued in the background (empty until the first Buy).</summary>
+    public System.Collections.ObjectModel.ObservableCollection<MallBuyTicket>? Purchases => Reconciler?.Queue.Tickets;
+    public bool HasPurchases => Purchases is { Count: > 0 };
+    public string PurchasesTotal => Reconciler?.Queue.TotalText ?? string.Empty;
+
+    public void RefreshUnclear()
+    {
+        UnclearAmount = Reconciler?.UnclearAmount ?? 0;
+        if (_detachedFromQueue || Reconciler?.Queue is not { } queue || ReferenceEquals(queue, _subscribedQueue)) return;
+        _subscribedQueue = queue;
+        queue.Tickets.CollectionChanged += OnTicketsChanged;
+        queue.Changed += OnQueueChanged;
+        OnPropertyChanged(nameof(Purchases));
+        OnTicketsChanged(null, null);
+    }
+
+    internal void DetachQueue()
+    {
+        _detachedFromQueue = true;
+        if (_otherQueue is not null)
+        {
+            _otherQueue.Changed -= OnOtherQueueChanged;
+            _otherQueue = null;
+        }
+        if (_subscribedQueue is not { } queue) return;
+        queue.Tickets.CollectionChanged -= OnTicketsChanged;
+        queue.Changed -= OnQueueChanged;
+        _subscribedQueue = null;
+    }
+
+    private void OnTicketsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs? e)
+    {
+        OnPropertyChanged(nameof(HasPurchases));
+        OnPropertyChanged(nameof(PurchasesTotal));
+    }
+
+    private void OnQueueChanged()
+    {
+        OnPropertyChanged(nameof(PurchasesTotal));
+        UnclearAmount = Reconciler?.UnclearAmount ?? 0;
+    }
+
+    public async Task ReconcileUnclearAsync()
+    {
+        if (Reconciler is { } r) await r.ReconcileUnclearAsync(CancellationToken.None).ConfigureAwait(true);
+        RefreshUnclear();
+    }
 
     public string SearchText { get => _searchText; set => SetProperty(ref _searchText, value); }
     public string StatusText { get => _status; private set => SetProperty(ref _status, value); }
@@ -120,11 +293,35 @@ public sealed class MallSearchViewModel : DesktopViewModel
     }
     public bool CanCancel => IsSearching;
     public bool NeedsPick => Choices.Count > 1 && _selectedItemId is null;
-    public bool HasOffers => Offers.Count > 0;
+    public bool HasOffers => _allOffers.Count > 0;
     public bool HasSearched => _page is not null;
 
     /// <summary>Starts a search for <see cref="SearchText"/>. A search that is still running is replaced, never ignored.</summary>
-    public Task SearchAsync() => RunAsync(SearchText, forceRefresh: false);
+    public Task SearchAsync()
+    {
+        _preferredItemId = null;
+        HighlightThreshold = null;
+        return RunAsync(SearchText, forceRefresh: false);
+    }
+
+    /// <summary>Searches an item the caller already identified (for example from Inventory): the id is kept,
+    /// so a name that matches several items still lands on this one.</summary>
+    public Task SearchItemAsync(string itemId, string name)
+    {
+        SearchText = name;
+        HighlightThreshold = null;
+        _preferredItemId = itemId;
+        return RunAsync(name, forceRefresh: false);
+    }
+
+    /// <summary>Quick action: searches the 11-leaf clover and highlights offers at or under the threshold.</summary>
+    public Task SearchCloverAsync()
+    {
+        SearchText = CloverName;
+        _preferredItemId = null;
+        HighlightThreshold = CloverThreshold?.Invoke() ?? 27_000;
+        return RunAsync(CloverName, forceRefresh: false);
+    }
 
     /// <summary>F5: runs the active search again, bypassing the cache. False when there is nothing to refresh.</summary>
     public bool CanRefresh => _lastTerm.Length > 0;
@@ -145,6 +342,7 @@ public sealed class MallSearchViewModel : DesktopViewModel
         var hook = PurchaseRequest;
         if (hook is null || !hook.CanRequest(row)) return;
         await hook.RequestAsync(row, CancellationToken.None).ConfigureAwait(true);
+        RefreshUnclear();
     }
 
     /// <summary>Resolves what the user typed: an item id or an exact name becomes an exact (quoted) search.</summary>
@@ -187,33 +385,37 @@ public sealed class MallSearchViewModel : DesktopViewModel
         {
             var page = await _backend.SearchAsync(term, forceRefresh, cancellation.Token).ConfigureAwait(true);
             if (generation != _generation) return;
+            var preferred = _preferredItemId is { } p && page.Items.Any(i => IdOf(i) == p) ? p : null;
             _page = page;
             _lastTerm = typed.Trim();
             Choices.Clear();
             foreach (var group in page.Items)
-                Choices.Add(new MallItemChoice(group.ItemId, group.ItemName ?? $"Item #{group.ItemId}",
-                    group.TotalOffers, group.Listings.Count > 0 ? group.Listings[0].Price : null));
+                Choices.Add(new MallItemChoice(IdOf(group), NameOf(group), group.Listings.Count,
+                    group.Listings.Count > 0 ? group.Listings.Min(l => l.UnitPrice) : null));
             OnPropertyChanged(nameof(HasSearched));
             OnPropertyChanged(nameof(CanRefresh));
 
             _selectedItemId = null;
+            _allOffers.Clear();
             Offers.Clear();
             if (page.Items.Count == 0)
             {
-                Notice = page.IsStale ? "Showing cached data (stale)." : null;
+                Notice = null;
                 StatusText = $"No offers for {typed.Trim()}.";
                 PricegunNote = null;
             }
+            else if (preferred is not null)
+                await ShowItemAsync(page, preferred, cancellation.Token, forceRefresh).ConfigureAwait(true);
             else if (page.Items.Count == 1)
             {
-                await ShowItemAsync(page, page.Items[0].ItemId, cancellation.Token).ConfigureAwait(true);
+                await ShowItemAsync(page, IdOf(page.Items[0]), cancellation.Token, forceRefresh).ConfigureAwait(true);
             }
             else
             {
                 var bare = term.Trim('"');
-                var exact = page.Items.Where(i => string.Equals(i.ItemName, bare, StringComparison.OrdinalIgnoreCase)).ToArray();
+                var exact = page.Items.Where(i => string.Equals(i.Name, bare, StringComparison.OrdinalIgnoreCase)).ToArray();
                 if (exact.Length == 1)
-                    await ShowItemAsync(page, exact[0].ItemId, cancellation.Token).ConfigureAwait(true);
+                    await ShowItemAsync(page, IdOf(exact[0]), cancellation.Token, forceRefresh).ConfigureAwait(true);
                 else
                 {
                     Notice = $"“{typed.Trim()}” matches {page.Items.Count} items. Pick one.";
@@ -231,7 +433,7 @@ public sealed class MallSearchViewModel : DesktopViewModel
         catch (Exception exception)
         {
             if (generation != _generation) return;
-            SearchError = $"Mall search failed: {exception.Message}";
+            SearchError = MallSearchErrors.Describe(exception);
             StatusText = "Search failed.";
         }
         finally
@@ -240,33 +442,40 @@ public sealed class MallSearchViewModel : DesktopViewModel
         }
     }
 
-    private async Task ShowItemAsync(MallSearchPage page, string itemId, CancellationToken cancellationToken)
+    private static string IdOf(MallOffers group) => group.Item.Id.ToString(CultureInfo.InvariantCulture);
+
+    private static string NameOf(MallOffers group) => string.IsNullOrWhiteSpace(group.Name) ? $"Item #{IdOf(group)}" : group.Name;
+
+    private async Task ShowItemAsync(global::KoLibri.MallSearchResult page, string itemId, CancellationToken cancellationToken, bool forceRefresh = false)
     {
-        var group = page.Items.First(i => i.ItemId == itemId);
+        var group = page.Items.First(i => IdOf(i) == itemId);
         _selectedItemId = itemId;
-        var name = group.ItemName ?? $"Item #{itemId}";
-        FillOffers(group, name, median: null);
+        var name = NameOf(group);
+        // The library never serves an old copy: it throws instead, so a shown page is always fresh.
+        const bool stale = false;
+        FillOffers(group, name, median: null, stale);
         var notes = new List<string>();
         if (page.Items.Count > 1) notes.Add($"One of {page.Items.Count} matching items.");
-        if (group.IsTruncated) notes.Add($"Showing the cheapest {group.Listings.Count:N0} of {group.TotalOffers:N0} offers.");
-        if (page.IsStale) notes.Add("Cached data (stale).");
         Notice = notes.Count == 0 ? null : string.Join(" ", notes);
         StatusText = group.Listings.Count == 0
             ? $"No offers for {name}."
-            : $"{name} · {group.TotalOffers:N0} offers · {page.FetchedAt.ToLocalTime():HH:mm}";
+            : $"{name} · {group.Listings.Count:N0} offers · {page.FetchedAt.ToLocalTime():HH:mm}";
         OnPropertyChanged(nameof(NeedsPick));
         OnPropertyChanged(nameof(HasOffers));
 
-        // Pricegun is loaded once per item; a failure only adds a note.
+        // Only a request that is still running is shared; a finished one is dropped, so each search (and an
+        // explicit refresh) asks again and the Pricegun client's own cache decides what is still fresh.
         PricegunNote = null;
         if (group.Listings.Count == 0) return;
+        if (forceRefresh) _pricegun.Remove(itemId);
         if (!_pricegun.TryGetValue(itemId, out var task))
-            _pricegun[itemId] = task = LoadPricegunQuietAsync(itemId, cancellationToken);
+            _pricegun[itemId] = task = LoadPricegunQuietAsync(itemId, forceRefresh, cancellationToken);
         var info = await task.ConfigureAwait(true);
+        if (_pricegun.TryGetValue(itemId, out var current) && ReferenceEquals(current, task)) _pricegun.Remove(itemId);
         if (_selectedItemId != itemId) return;
         if (info is not null)
         {
-            FillOffers(group, name, info.Median);
+            FillOffers(group, name, info.Median, stale);
             var age = DateTimeOffset.UtcNow - info.FetchedAt;
             PricegunNote = info.Median is null
                 ? "Pricegun has no sales for this item."
@@ -274,9 +483,9 @@ public sealed class MallSearchViewModel : DesktopViewModel
         }
     }
 
-    private async Task<PricegunInfo?> LoadPricegunQuietAsync(string itemId, CancellationToken cancellationToken)
+    private async Task<PricegunInfo?> LoadPricegunQuietAsync(string itemId, bool forceRefresh, CancellationToken cancellationToken)
     {
-        try { return await _backend.LoadPricegunAsync(itemId, cancellationToken).ConfigureAwait(true); }
+        try { return await _backend.LoadPricegunAsync(itemId, forceRefresh, cancellationToken).ConfigureAwait(true); }
         catch (Exception exception)
         {
             PricegunNote = cancellationToken.IsCancellationRequested ? null : $"Pricegun unavailable: {exception.Message}";
@@ -285,28 +494,31 @@ public sealed class MallSearchViewModel : DesktopViewModel
         }
     }
 
-    private void FillOffers(MallItemOffers group, string name, long? median)
+    private void FillOffers(MallOffers group, string name, long? median, bool stale)
     {
-        Offers.Clear();
+        _allOffers.Clear();
         var rank = 0;
-        foreach (var l in group.Listings.OrderBy(l => l.Price))
+        foreach (var l in group.Listings.OrderBy(l => l.UnitPrice))
         {
+            var shopId = l.StoreId.ToString(CultureInfo.InvariantCulture);
             var row = new MallOfferRow
             {
                 Rank = ++rank,
-                ItemId = l.ItemId,
+                ItemId = l.Item.Id.ToString(CultureInfo.InvariantCulture),
                 ItemName = name,
-                ShopId = l.StoreId,
-                ShopName = l.StoreName ?? $"Store #{l.StoreId}",
-                UnitPrice = l.Price,
+                ShopId = shopId,
+                ShopName = string.IsNullOrWhiteSpace(l.StoreName) ? $"Store #{shopId}" : l.StoreName,
+                UnitPrice = l.UnitPrice,
                 Stock = l.QuantityKnown ? l.Quantity : null,
-                LimitKind = l.LimitKind,
-                DailyLimit = l.PurchaseLimit,
-                PricegunMedian = median
+                LimitKind = l.LimitPerDay.HasValue ? MallLimitKind.Limited : l.LimitKnown ? MallLimitKind.Unlimited : MallLimitKind.Unknown,
+                DailyLimit = l.LimitPerDay,
+                PricegunMedian = median,
+                IsStale = stale,
+                UnderThreshold = _threshold is { } limit && l.UnitPrice <= limit
             };
-            Offers.Add(row with { CanBuy = PurchaseRequest?.CanRequest(row) ?? false });
+            _allOffers.Add(row with { CanBuy = !stale && (PurchaseRequest?.CanRequest(row) ?? false) });
         }
-        OnPropertyChanged(nameof(HasOffers));
+        ApplyOfferView();
     }
 
     private static string FormatAge(TimeSpan age) =>
@@ -316,12 +528,28 @@ public sealed class MallSearchViewModel : DesktopViewModel
         : $"{(int)age.TotalDays} d";
 }
 
-/// <summary>Adapter from the live data provider to the search view model.</summary>
-public sealed class LiveMallSearchBackend(DesktopLiveDataProvider provider, KoLibri.Core.Basis.AccountRole role) : IMallSearchBackend
+/// <summary>Readable text for a failed mall search.</summary>
+public static class MallSearchErrors
 {
-    public Task<MallSearchPage> SearchAsync(string term, bool forceRefresh, CancellationToken cancellationToken)
+    public static string Describe(Exception exception) => exception switch
+    {
+        UnexpectedPageException e => $"Mall search failed: {e.Message}",
+        SessionExpiredException => "Mall search failed: the session expired. Sign in again under Accounts.",
+        InvalidOperationException e when e.Message.StartsWith("Sign in", StringComparison.Ordinal) => e.Message,
+        HttpRequestException => "Mall search failed: KoL could not be reached. Check your connection and that you are logged in.",
+        _ => $"Mall search failed: {exception.Message}"
+    };
+}
+
+/// <summary>Adapter from the live data provider to the search view model.</summary>
+public sealed class LiveMallSearchBackend(DesktopLiveDataProvider provider, AccountRole role) : IMallSearchBackend
+{
+    public Task<global::KoLibri.MallSearchResult> SearchAsync(string term, bool forceRefresh, CancellationToken cancellationToken)
         => provider.SearchMallItemsAsync(role, term, forceRefresh, cancellationToken);
 
     public Task<PricegunInfo> LoadPricegunAsync(string itemId, CancellationToken cancellationToken)
         => provider.LoadPricegunAsync(itemId, cancellationToken);
+
+    public Task<PricegunInfo> LoadPricegunAsync(string itemId, bool forceRefresh, CancellationToken cancellationToken)
+        => provider.LoadPricegunAsync(itemId, forceRefresh, cancellationToken);
 }

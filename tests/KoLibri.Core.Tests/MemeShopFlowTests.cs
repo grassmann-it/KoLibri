@@ -57,7 +57,7 @@ public sealed class MemeShopFlowTests
     private static (FreePullDispatcher dispatcher, FakeKoL kol) Create()
     {
         var kol = new FakeKoL();
-        return (new FreePullDispatcher(new HttpClient(kol), new Uri("https://kol.test/")), kol);
+        return (new FreePullDispatcher(kol, new Uri("https://kol.test/")), kol);
     }
 
     private static DailyDoneStore TempStore(out string path)
@@ -106,11 +106,16 @@ public sealed class MemeShopFlowTests
         finally { if (File.Exists(path)) File.Delete(path); }
     }
 
-    [Fact]
-    public async Task An_item_missing_from_the_shop_counts_as_bought_today_and_sends_no_buy()
+    [Theory]
+    [InlineData("", true, true)]
+    [InlineData("", false, false)]
+    [InlineData("<tr><td>viral video</td></tr>", true, false)]
+    public async Task Only_a_readable_shop_table_can_confirm_a_missing_item(string extraRow, bool includeTable, bool expectedDone)
     {
         var (dispatcher, kol) = Create();
-        kol.ShopHtml = ShopPage(455, ("plus one", 824));
+        kol.ShopHtml = includeTable
+            ? ShopPage(455, ("plus one", 824)).Replace("</table>", extraRow + "</table>")
+            : $"<a href='other.php?pwd={Hash}'>Navigation</a>";
         var store = TempStore(out var path);
         try
         {
@@ -120,7 +125,7 @@ public sealed class MemeShopFlowTests
 
             Assert.False(result.Accepted);
             Assert.DoesNotContain(kol.Requests, r => r.Contains("action=buyitem"));
-            Assert.True(store.IsDone("Main", DailyDoneStore.MemeBuy("viral video")));
+            Assert.Equal(expectedDone, store.IsDone("Main", DailyDoneStore.MemeBuy("viral video")));
         }
         finally { if (File.Exists(path)) File.Delete(path); }
     }

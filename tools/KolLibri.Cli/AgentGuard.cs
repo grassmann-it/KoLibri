@@ -9,7 +9,7 @@ using System.Text.Json;
 /// </summary>
 internal static class AgentGuard
 {
-    private static readonly string[] WriteFlags = ["--execute", "--commit", "--sell"];
+    private static readonly string[] WriteFlags = ["--execute", "--commit", "--sell", "--settle", "--release"];
 
     /// <summary>Commands that change the game even without a write flag.</summary>
     private static readonly string[] AlwaysWriteCommands = ["relay"];
@@ -24,6 +24,11 @@ internal static class AgentGuard
     public static string ConfigPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoLibri", "agent-mode.json");
 
+    /// <summary>Tests only: a temporary folder instead of the user's approval-token file.</summary>
+    internal static string? TokenRootOverride { get; set; }
+
+    internal static string TokenRoot => TokenRootOverride ?? KolibriCli.ConfiguredStateDirectory ?? ApprovalTokenStore.DefaultRoot();
+
     public static bool IsWrite(string[] args)
         => args.Any(a => WriteFlags.Contains(a, StringComparer.OrdinalIgnoreCase))
            || (args.Length > 0 && AlwaysWriteCommands.Contains(args[0], StringComparer.OrdinalIgnoreCase));
@@ -32,11 +37,11 @@ internal static class AgentGuard
     /// True only when <paramref name="supplied"/> equals the token stored in the user's approval-token file.
     /// Nothing is sent over HTTP before this passes.
     /// </summary>
-    public static async Task<bool> ApprovalTokenValidAsync(string? supplied, KoLibri.Core.Basis.ApprovalTokenStore? store = null)
+    public static async Task<bool> ApprovalTokenValidAsync(string? supplied, ApprovalTokenStore? store = null)
     {
         if (string.IsNullOrWhiteSpace(supplied)) return false;
         using var own = store is null
-            ? new KoLibri.Core.Basis.ApprovalTokenStore(KoLibri.Core.Basis.ApprovalTokenStore.DefaultRoot())
+            ? new ApprovalTokenStore(TokenRoot)
             : null;
         var stored = await (store ?? own!).LoadAsync().ConfigureAwait(false);
         if (stored is null || string.IsNullOrWhiteSpace(stored.Token)) return false;
@@ -125,12 +130,12 @@ internal static class AgentGuard
     }
 
     /// <summary><c>kolibri agent-mode status|allow|guard</c>; changing it always needs the real terminal.</summary>
-    public static int Command(string[] args)
+    public static int Command(string[] args, string path)
     {
         var verb = args.FirstOrDefault()?.ToLowerInvariant() ?? "status";
         if (verb == "status")
         {
-            Console.WriteLine(UnattendedAllowed()
+            Console.WriteLine(UnattendedAllowed(path)
                 ? "Agent mode off: scripts may write (agent-mode guard turns it back on)."
                 : "Agent mode on: write actions by AI/scripts require confirmation at the terminal.");
             return 0;
@@ -140,8 +145,8 @@ internal static class AgentGuard
             ? "Scripts and agents may write without asking. This removes the safeguard. Are you sure? (yes/no): "
             : "Turn agent mode back on? (yes/no): ");
         if (ok is not true) { Console.Error.WriteLine(ok is null ? "No terminal reachable." : "Cancelled."); return 3; }
-        Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new { allowUnattended = verb == "allow" }));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, JsonSerializer.Serialize(new { allowUnattended = verb == "allow" }));
         Console.WriteLine("ok");
         return 0;
     }

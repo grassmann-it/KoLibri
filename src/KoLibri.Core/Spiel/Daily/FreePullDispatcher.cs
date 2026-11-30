@@ -30,10 +30,32 @@ public sealed class FreePullDispatcher
     private readonly HttpClient _http;
     private readonly Uri _baseUri;
 
+    /// <summary>
+    /// Requires a client created by <c>KoLLoginClient.CreateAuthenticatedClient</c> (allowlist handler,
+    /// no auto-redirect). An arbitrary client could follow a redirect with the cookie before any check here
+    /// runs, so it is refused; use the handler constructor to supply a custom transport.
+    /// </summary>
     public FreePullDispatcher(HttpClient http, Uri baseUri)
     {
         _http = http ?? throw new ArgumentNullException(nameof(http));
         _baseUri = baseUri ?? throw new ArgumentNullException(nameof(baseUri));
+        if (!KoLAllowlistHandler.IsTrusted(http))
+            throw new KoLSecurityException("FreePullDispatcher needs a KoL-authenticated client; use the handler constructor for a custom transport.");
+    }
+
+    /// <summary>Builds its own client around <paramref name="inner"/>: allowlist for the base host in front, auto-redirect handlers rejected.</summary>
+    public FreePullDispatcher(HttpMessageHandler inner, Uri baseUri)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        _baseUri = baseUri ?? throw new ArgumentNullException(nameof(baseUri));
+        KoLAllowlistHandler.EnsureNoAutoRedirect(inner);
+        var policy = new KoLSecurityPolicy
+        {
+            AllowedHosts = [baseUri.Host],
+            RequireHttps = string.Equals(baseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+        };
+        _http = new HttpClient(new KoLAllowlistHandler(inner, policy));
+        KoLAllowlistHandler.MarkTrusted(_http);
     }
 
     /// <summary>Single choke point for every request that carries the cookie:
@@ -214,8 +236,17 @@ public sealed class FreePullDispatcher
         ArgumentNullException.ThrowIfNull(credentials);
         if (string.IsNullOrWhiteSpace(credentials.CookieHeader))
             throw new InvalidOperationException("This action needs a logged-in account with a cookie header.");
-        // KoL embeds the hash in links ("pwd=<hash>") and in the charpane script
-        // ("pwdhash = \"<hash>\""). Try the inventory page first, then the charpane.
+        // Same order as KoLPwdHashResolver: api.php status ("pwd" field) first, then page markup
+        // (links "pwd=<hash>", charpane script "pwdhash = \"<hash>\"").
+        using (var api = new HttpRequestMessage(HttpMethod.Get, new Uri(_baseUri, "api.php?what=status&for=KoLibri")))
+        {
+            api.Headers.Add("Cookie", credentials.CookieHeader);
+            using var apiResponse = await SendGuardedAsync(api, cancellationToken).ConfigureAwait(false);
+            if (apiResponse.IsSuccessStatusCode
+                && KoLPwdHashResolver.ParseStatusJson(
+                    await apiResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)) is { } fromApi)
+                return fromApi;
+        }
         foreach (var page in new[] { "inventory.php?which=3", "charpane.php" })
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(_baseUri, page));
@@ -240,6 +271,7 @@ public sealed class FreePullDispatcher
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.Add("Cookie", credentials.CookieHeader);
         using var response = await SendGuardedAsync(request, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
         return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
     }
 

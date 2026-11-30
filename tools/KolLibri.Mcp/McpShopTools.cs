@@ -1,9 +1,8 @@
 using System.Globalization;
 using System.Text.Json;
-using KoLibri.Core.Basis;
-using KoLibri.Core.Markt;
-using LibKolibri;
-using LibKolibri.Access;
+using KoLibri;
+using KoLibri.Extras;
+using KoLibri.Safety.Access;
 
 namespace KolLibri.Mcp;
 
@@ -19,32 +18,15 @@ public sealed record ShopSalesReport(
     DateTimeOffset FetchedAt, bool IsStale, int SaleCount, long TotalMeat, int NewSalesInCrm,
     IReadOnlyList<ShopItemSales> Items, IReadOnlyList<BuyerSummary> TopBuyers);
 
-/// <summary>A suggested new price for one own listing, with the evidence behind it.</summary>
+/// <summary>
+/// A suggested new price for one own listing, with the evidence behind it (from <see cref="ShopRepricer"/>).
+/// <c>MarketLowest</c> stays for 0.4 clients and equals <c>CompetitorFloor</c>: the cheapest store that is not ours.
+/// <c>Direction</c> is Up, Down, Keep or NoData; nothing is written, apply with kol_reprice_shop.
+/// </summary>
 public sealed record PriceSuggestion(
     string ItemId, string? ItemName, long CurrentPrice, int Quantity, long? MarketLowest,
-    long? SuggestedPrice, string Advice, int RecentSoldQuantity, bool MarketStale);
-
-public static class ShopAdvice
-{
-    /// <summary>Same rule as the CLI: never undercut ourselves, go just below the floor otherwise.</summary>
-    public static long? Suggest(long current, long? marketLowest)
-    {
-        if (marketLowest is null) return null;
-        if (current <= marketLowest.Value) return current;
-        var below = Math.Min(marketLowest.Value - 1, (long)Math.Floor(marketLowest.Value * 0.995m));
-        return Math.Max(100, below);
-    }
-
-    public static string Describe(long current, long? lowest, long? suggested, int recentSold)
-    {
-        if (lowest is null) return "No market data; keep the price.";
-        if (suggested is null || suggested == current)
-            return recentSold == 0 && current * 10 < lowest.Value * 9 ? "Cheaper than the market and nothing sold recently; consider raising."
-                : current < lowest.Value ? "Already the cheapest; consider a small raise if it sells quickly." : "Matches the market floor; keep.";
-        return recentSold > 0 ? "Above the market floor but still selling; lower slightly to stay ahead."
-            : "Above the market floor and nothing sold recently; lower.";
-    }
-}
+    long? SuggestedPrice, string Advice, int RecentSoldQuantity, bool MarketStale,
+    long? CompetitorFloor = null, int OwnListingsExcluded = 0, string Direction = nameof(RepriceDirection.NoData), long? PricegunMedian = null);
 
 public sealed partial class KolibriClientActions
 {
@@ -55,23 +37,32 @@ public sealed partial class KolibriClientActions
 
     public async Task<ShopSalesReport> ShopSalesAsync(AccountRole role, bool refresh, int topBuyers, CancellationToken ct)
     {
-        using var client = await KolibriClient.OpenAsync(role, cancellationToken: ct).ConfigureAwait(false);
-        var snapshot = await client.GetShopSalesAsync(_crm, refresh, ct).ConfigureAwait(false);
+        await using var session = await _accounts.OpenAsync(role, ct).ConfigureAwait(false);
+        var sales = await SalesAsync(session, refresh, ct).ConfigureAwait(false);
         var database = await _crm.LoadAsync(ct).ConfigureAwait(false);
-        var sync = BuyerCrmService.ApplySales(database, snapshot.Sales);
+        var sync = BuyerCrmService.ApplySales(database, sales);
         if (sync.NewSales > 0) await _crm.SaveAsync(sync.Database, ct).ConfigureAwait(false);
-        return BuildSalesReport(snapshot, sync, topBuyers);
+        return BuildSalesReport(DateTimeOffset.UtcNow, false, sales, sync, topBuyers);
     }
 
-    internal static ShopSalesReport BuildSalesReport(ShopSalesSnapshot snapshot, BuyerCrmSyncResult sync, int topBuyers)
+    /// <summary>The store's sales log as CRM records; buyer names become the CRM's stable keys (same keys as 0.4).</summary>
+    private async Task<IReadOnlyList<SaleRecord>> SalesAsync(KolibriSession session, bool refresh, CancellationToken ct)
     {
-        var items = snapshot.Sales.GroupBy(s => s.ItemName, StringComparer.OrdinalIgnoreCase)
+        var hasher = _crm.CreateHasher();
+        var now = DateTimeOffset.UtcNow;
+        return (await session.Shop.GetSalesAsync(refresh, ct).ConfigureAwait(false))
+            .Select(s => new SaleRecord(hasher.Hash(s.Buyer), s.ItemName, s.Quantity, s.Meat, s.Quantity > 0 ? s.Meat / s.Quantity : s.Meat, s.At, now, s.Buyer))
+            .ToArray();
+    }
+
+    internal static ShopSalesReport BuildSalesReport(DateTimeOffset fetchedAt, bool isStale, IReadOnlyList<SaleRecord> sales, BuyerCrmSyncResult sync, int topBuyers)
+    {
+        var items = sales.GroupBy(s => s.ItemName, StringComparer.OrdinalIgnoreCase)
             .Select(g => new ShopItemSales(g.Key, g.Count(), g.Sum(s => s.Quantity), g.Sum(s => s.TotalPrice),
                 g.Sum(s => s.Quantity) == 0 ? 0 : g.Sum(s => s.TotalPrice) / g.Sum(s => (long)s.Quantity), g.Max(s => s.SoldAt)))
             .OrderByDescending(i => i.TotalMeat).Take(50).ToArray();
         var top = sync.Database.Buyers.OrderByDescending(b => b.TotalMeat).Take(Math.Clamp(topBuyers, 0, 50)).Select(Summarize).ToArray();
-        return new ShopSalesReport(snapshot.FetchedAt, snapshot.IsStale, snapshot.Sales.Count, snapshot.Sales.Sum(s => s.TotalPrice),
-            sync.NewSales, items, top);
+        return new ShopSalesReport(fetchedAt, isStale, sales.Count, sales.Sum(s => s.TotalPrice), sync.NewSales, items, top);
     }
 
     public async Task<IReadOnlyList<BuyerSummary>> BuyersAsync(int minPoints, int limit, CancellationToken ct)
@@ -90,27 +81,36 @@ public sealed partial class KolibriClientActions
 
     public async Task<IReadOnlyList<PriceSuggestion>> PriceSuggestionsAsync(AccountRole role, int maxItems, CancellationToken ct)
     {
-        using var client = await KolibriClient.OpenAsync(role, cancellationToken: ct).ConfigureAwait(false);
-        var shop = await client.GetOwnShopAsync(true, ct).ConfigureAwait(false);
+        await using var session = await _accounts.OpenAsync(role, ct).ConfigureAwait(false);
+        var shop = await session.Shop.GetListingsAsync(refresh: true, ct).ConfigureAwait(false);
         var sold = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            var sales = await client.GetShopSalesAsync(_crm, false, ct).ConfigureAwait(false);
-            foreach (var g in sales.Sales.GroupBy(s => s.ItemName, StringComparer.OrdinalIgnoreCase)) sold[g.Key] = g.Sum(s => s.Quantity);
+            foreach (var g in (await SalesAsync(session, false, ct).ConfigureAwait(false)).GroupBy(s => s.ItemName, StringComparer.OrdinalIgnoreCase))
+                sold[g.Key] = g.Sum(s => s.Quantity);
         }
         catch (Exception e) when (e is not OperationCanceledException) { /* sales are optional evidence */ }
+        // Own stores = every stored account (main and mallbot), never hard-coded; the name is the fallback.
+        var accounts = await _accounts.Client.Accounts.ListAsync(ct).ConfigureAwait(false);
+        var ownIds = new HashSet<int>(accounts.Where(a => a.PlayerId is not null).Select(a => a.PlayerId!.Value));
+        if (session.Account.PlayerId is { } current) ownIds.Add(current);
+        var ownNames = new HashSet<string>(accounts.Select(a => a.PlayerName).Append(session.Account.PlayerName)
+            .Where(n => !string.IsNullOrWhiteSpace(n)), StringComparer.OrdinalIgnoreCase);
+        var options = new ShopRepricerOptions { OwnStoreNames = ownNames };
 
         var result = new List<PriceSuggestion>();
         foreach (var listing in shop.OrderByDescending(l => l.Price * l.Quantity).Take(Math.Clamp(maxItems, 1, 40)))
         {
             ct.ThrowIfCancellationRequested();
-            var name = listing.DisplayName ?? listing.ItemId;
-            var market = await client.SearchMallAsync(name, ct).ConfigureAwait(false);
-            long? lowest = market.Listings.Count == 0 ? null : market.Listings.Min(l => l.Price);
-            var suggested = ShopAdvice.Suggest(listing.Price, lowest);
-            var recent = sold.GetValueOrDefault(name);
-            result.Add(new PriceSuggestion(listing.ItemId, listing.DisplayName, listing.Price, listing.Quantity, lowest, suggested,
-                ShopAdvice.Describe(listing.Price, lowest, suggested, recent), recent, market.IsStale));
+            var market = await session.Mall.GetOffersAsync(listing.Item, refresh: true, ct).ConfigureAwait(false);
+            PriceHistory? history = null;
+            try { history = await _accounts.Client.GetPriceHistoryAsync(listing.Item, ct).ConfigureAwait(false); }
+            catch (Exception e) when (e is not OperationCanceledException) { /* Pricegun is optional evidence */ }
+            var s = ShopRepricer.Suggest(listing, market, ownIds, history, options);
+            var recent = sold.GetValueOrDefault(listing.Name);
+            result.Add(new PriceSuggestion(listing.Item.Id.ToString(CultureInfo.InvariantCulture), s.Name, s.CurrentPrice, s.Quantity,
+                s.CompetitorFloor, s.SuggestedPrice, s.Advice, recent, false,
+                s.CompetitorFloor, s.OwnListingsExcluded, s.Direction.ToString(), s.PricegunMedian));
         }
         return result;
     }
@@ -125,11 +125,15 @@ public sealed partial class KolibriClientActions
         if (profile.LoyaltyPoints < pointsCost) return (false, $"The buyer has {profile.LoyaltyPoints} points, {pointsCost} needed.");
         if (string.IsNullOrWhiteSpace(profile.CharacterName) || profile.CharacterName == profile.BuyerKey)
             return (false, "The character name for this buyer is not known locally.");
-        using var client = await KolibriClient.OpenAsync(role, cancellationToken: ct).ConfigureAwait(false);
-        IReadOnlyList<KoLibri.Core.Spiel.KoLMailAttachment> items = itemId is { } id
-            ? [new KoLibri.Core.Spiel.KoLMailAttachment(id, quantity)] : [];
-        var sent = await client.SendKMailAsync(profile.CharacterName, text, items, 0, ct).ConfigureAwait(false);
-        if (!sent) return (false, "KoL did not confirm the message.");
+        await using var session = await _accounts.OpenForActionAsync(role, ct).ConfigureAwait(false);
+        var items = itemId is { } id
+            ? new[] { new InventoryItem(id, _accounts.Client.Data.Item(id)?.Name ?? id.ToString(CultureInfo.InvariantCulture), quantity) }
+            : Array.Empty<InventoryItem>();
+        var sent = await session.Mail.SendAsync(new MailMessage(profile.CharacterName, text) { Items = items }, ct).ConfigureAwait(false);
+        // The mail may have arrived although the reply is lost: keep the budget held as unresolved, spend no points.
+        if (sent.Status == MailSendStatus.Unclear)
+            throw new UnreconciledPurchaseException("The reward KMail was sent but KoL's answer is missing; it may have arrived. Check the outbox.");
+        if (sent.Status != MailSendStatus.Sent) return (false, "KoL did not confirm the message.");
         if (pointsCost > 0)
             await _crm.SaveAsync(BuyerCrmService.SpendPoints(database, buyerKey, pointsCost), ct).ConfigureAwait(false);
         return (true, null);
@@ -161,7 +165,7 @@ public partial class KolibriMcpServer
             });
 
         Register("kol_shop_price_suggestions",
-            "Read-only: own listings against the current mall floor and recent sales, with a suggested price and advice. Apply with kol_reprice_shop. Needs right 'shop.read'.",
+            "Read-only: own listings against the cheapest competitor (stores of the own accounts never count) and recent sales, with a suggested price, direction (Up/Down/Keep) and advice. Prices may go up. Writes nothing; apply with kol_reprice_shop. Needs right 'shop.read'.",
             Sch("""{"type":"object","additionalProperties":false,"properties":{@ROLE@,"maxItems":{"type":"integer","minimum":1,"maximum":40}}}"""),
             async (a, ct) =>
             {

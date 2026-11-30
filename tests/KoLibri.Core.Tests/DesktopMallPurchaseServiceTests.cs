@@ -1,12 +1,15 @@
+extern alias Facade;
+
 using System.Net;
 using System.Text;
 using KoLibri.Core.Basis;
 using KoLibri.Core.Markt;
-using KoLibri.Desktop;
 using Xunit;
+using Library = Facade::KoLibri;
 
 namespace KoLibri.Core.Tests;
 
+/// <summary>Core's price-bound purchase form. The desktop purchase service tests live in KoLibri.Tests/Desktop.</summary>
 public sealed class DesktopMallPurchaseServiceTests
 {
     private static readonly DateTimeOffset Now = new(2026, 11, 22, 12, 0, 0, TimeSpan.Zero);
@@ -14,10 +17,10 @@ public sealed class DesktopMallPurchaseServiceTests
     [Fact]
     public async Task BuyClientAndTransportSendTheSamePriceBoundForm()
     {
-        var expected = "whichitem=789000000100";
-        Assert.Equal("789000000100", MallBuyClient.FormatWhichItem(789, 100));
+        var expected = "whichitem=789.100";
+        Assert.Equal("789.100", MallBuyClient.FormatWhichItem(789, 100));
 
-        var clientHandler = new Handler(_ => Ok("You acquire an item"));
+        var clientHandler = new Handler(_ => Ok("You acquire an item (2). You spent 200 Meat."));
         using var http = new HttpClient(clientHandler);
         var client = new MallBuyClient(http, new Uri("https://www.kingdomofloathing.com/"));
         var result = await client.BuyAsync(new AccountCredentials { CookieHeader = "c=1" }, 123, 789, 100, 2, "HASH");
@@ -46,108 +49,73 @@ public sealed class DesktopMallPurchaseServiceTests
         }
     }
 
-    [Fact]
-    public async Task BudgetOverrunSendsNothing()
+    [Theory]
+    [InlineData(1, 5)]
+    [InlineData(1, 1)]
+    [InlineData(0, 5)]
+    [InlineData(0, 0)]
+    public async Task Mall_reread_refuses_the_approved_purchase_when_the_shop_limit_dropped(int newLimit, int stock)
     {
-        var fixture = Fixture(100, 10_000_000, 5);
-        var svc = Service(fixture, new DesktopMallPurchaseOptions { MaxMeatPerPurchase = 150 });
-        var preview = await svc.PreviewAsync("mallbot", "item-1", "42", 100, 2);
-
-        Assert.False(preview.CanConfirm);
-        Assert.Contains(MallPurchaseAbortReason.PerPurchaseLimitExceeded, preview.Problems);
-        var result = await svc.ConfirmAsync(preview);
-        Assert.Equal(DesktopMallPurchaseStatus.NotSent, result.Status);
-        Assert.Equal(0, fixture.CommitCount);
-
-        // Daily budget: already spent almost everything.
-        var fixture2 = Fixture(100, 10_000_000, 5, dailySpent: 499_900);
-        var svc2 = Service(fixture2);
-        var p2 = await svc2.PreviewAsync("mallbot", "item-1", "42", 100, 2);
-        Assert.Equal(100, p2.RemainingDailyBudget);
-        Assert.Equal(DesktopMallPurchaseStatus.NotSent, (await svc2.ConfirmAsync(p2)).Status);
-        Assert.Equal(0, fixture2.CommitCount);
-    }
-
-    [Fact]
-    public async Task PreviewReportsTotalsAndBudgets()
-    {
-        var svc = Service(Fixture(100, 10_000, 5));
-        var p = await svc.PreviewAsync("mallbot", "item-1", "42", 100, 3);
-        Assert.True(p.CanConfirm);
-        Assert.Equal(300, p.TotalPrice);
-        Assert.Equal(500_000, p.RemainingDailyBudget);
-        Assert.Equal(250_000 - 300, p.RemainingPurchaseBudget);
-    }
-
-    [Fact]
-    public async Task PriceChangeSendsNothingAndAsksForReconfirmation()
-    {
-        var fixture = Fixture(100, 10_000, 5);
-        var svc = Service(fixture);
-        var preview = await svc.PreviewAsync("mallbot", "item-1", "42", 100, 2);
-        fixture.SetState(State("42", "item-1", 150, 10_000, 5, 0, 0, 1_000_000));
-
-        var result = await svc.ConfirmAsync(preview);
-        Assert.Equal(DesktopMallPurchaseStatus.PriceChanged, result.Status);
-        Assert.Equal(0, fixture.CommitCount);
-        Assert.NotNull(result.NewPreview);
-        Assert.Equal(150, result.NewPreview!.UnitPrice);
-        Assert.False(result.NewPreview.PriceChanged);
-    }
-
-    [Fact]
-    public async Task TimeoutSendsAtMostOnePostAndIsUnclear()
-    {
-        var before = State(100, 10_000, 5, 0);
-        var handler = new Handler(_ => throw new TaskCanceledException("timeout"));
-        using var http = new HttpClient(handler);
-        using var transport = new HttpMallPurchaseTransport(http, new HttpMallPurchaseTransportOptions(),
-            (_, _) => Task.FromResult(before), (_, _) => Task.FromResult(before));
-        var svc = Service(transport);
-        var preview = await svc.PreviewAsync("mallbot", "789", "123", 100, 2);
-
-        var result = await svc.ConfirmAsync(preview);
-        Assert.Equal(DesktopMallPurchaseStatus.Unclear, result.Status);
-        Assert.Equal(1, handler.Bodies.Count);
-
-        // The spent preview cannot be confirmed again.
-        var again = await svc.ConfirmAsync(preview);
-        Assert.Equal(DesktopMallPurchaseStatus.NotSent, again.Status);
-        Assert.Equal(1, handler.Bodies.Count);
-    }
-
-    [Fact]
-    public async Task SuccessRequiresMatchingMeatAndInventory()
-    {
-        var before = State(100, 10_000, 5, 0);
-        var good = State(100, 9_800, 3, 2, spent: 200);
-        Assert.Equal(DesktopMallPurchaseStatus.Purchased, await Run(before, good));
-
-        // KoL says "You bought" but meat did not move.
-        Assert.Equal(DesktopMallPurchaseStatus.Unclear, await Run(before, State(100, 10_000, 3, 2, spent: 200)));
-        // Meat moved but the item never arrived.
-        Assert.Equal(DesktopMallPurchaseStatus.Unclear, await Run(before, State(100, 9_800, 3, 0, spent: 200)));
-
-        static async Task<DesktopMallPurchaseStatus> Run(MallPurchaseObservation b, MallPurchaseObservation a)
+        var searches = 0;
+        var posts = 0;
+        using var handler = new Handler(request => request.RequestUri!.AbsolutePath switch
         {
-            var handler = new Handler(_ => Ok("You bought 2 items."));
-            using var http = new HttpClient(handler);
-            using var transport = new HttpMallPurchaseTransport(http, new HttpMallPurchaseTransportOptions(),
-                (_, _) => Task.FromResult(b), (_, _) => Task.FromResult(a));
-            var svc = Service(transport);
-            var preview = await svc.PreviewAsync("mallbot", "789", "123", 100, 2);
-            var result = await svc.ConfirmAsync(preview);
-            Assert.Equal(1, handler.Bodies.Count);
-            return result.Status;
+            "/mall.php" => ++searches == 1 ? Ok(Listing(4, 5)) : Ok(Listing(newLimit, stock)),
+            "/api.php" when request.RequestUri.Query.Contains("what=inventory") => Ok("{}"),
+            "/api.php" => Ok("""{"name":"Tester","playerid":"1001","meat":10000,"pwd":"0123456789abcdef"}"""),
+            "/mallstore.php" => throw new InvalidOperationException($"Unexpected purchase POST #{++posts}."),
+            _ => Ok("<html></html>")
+        });
+        var state = Directory.CreateTempSubdirectory("kolibri-mall-reread-");
+        try
+        {
+            await using var client = Library.KolibriClient.Create(new Library.KolibriOptions
+            {
+                HttpHandler = handler,
+                StateDirectory = state.FullName,
+                DataDirectory = Path.Combine(AppContext.BaseDirectory, "external", "kolmafia-data"),
+                AccountStore = new AccountStore(),
+                Limiter = new Library.LimiterOptions
+                {
+                    ActionInterval = TimeSpan.FromSeconds(1),
+                    ReadInterval = TimeSpan.FromMilliseconds(200),
+                    MaxPerSecond = 0
+                }
+            });
+            await using var session = await client.OpenAsync("main");
+            var quote = await session.Mall.QuoteAsync(new Library.PurchaseOrder(789, 3, 100));
+            Assert.Equal(3, quote.PlannedQuantity);
+
+            var result = await session.Mall.BuyAsync(quote);
+
+            Assert.Equal(2, searches);
+            Assert.Equal(0, posts);
+            Assert.Equal(Library.PurchaseStatus.Refused, result.Status);
+            Assert.Contains("Limit geändert", Assert.Single(result.Lines).Message);
         }
+        finally { state.Delete(recursive: true); }
+
+        static string Listing(int limit, int quantity) => $"""
+            <center><b>Search Results:</b></center><div id="searchresults">
+            <a name="results_789"></a><table>
+            <tr id="item_789"><td><b>Item</b></td></tr>
+            <tr class="graybelow" id="stock_123_789"><td class="small store"><a href="mallstore.php?whichstore=123"><b>Shop</b></a></td>
+            <td class="small stock">{quantity}</td><td class="small">{limit}/day</td>
+            <td class="small price"><a href="mallstore.php?whichstore=123">100 Meat</a></td></tr>
+            </table></div>
+            """;
     }
 
-    private static DesktopMallPurchaseService Service(
-        IMallPurchaseTransport transport, DesktopMallPurchaseOptions? options = null)
-        => new(transport, options, null, new FixedTime());
+    private sealed class AccountStore : Library.IAccountStore
+    {
+        public Task<IReadOnlyList<Library.AccountRecord>> LoadAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<Library.AccountRecord>>(
+                [new(new Library.Account(new Library.AccountId("main"), "Tester", 1001, null, []), "PHPSESSID=offline", null, null)]);
 
-    private static FixtureMallPurchaseTransport Fixture(long price, long meat, int qty, long dailySpent = 0)
-        => new(State("42", "item-1", price, meat, qty, 0, dailySpent, 1_000_000));
+        public Task SaveAsync(Library.AccountRecord record, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task DeleteAsync(Library.AccountId id, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
 
     private static MallPurchaseObservation State(long price, long meat, int qty, int inv, long spent = 0)
         => State("123", "789", price, meat, qty, inv, spent);

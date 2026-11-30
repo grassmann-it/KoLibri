@@ -1,34 +1,24 @@
 using System.Globalization;
 using System.Text.Json;
-using KoLibri.Core.Spiel;
+using System.Text.RegularExpressions;
+using KoLibri;
 
-// These commands intentionally stop at the read/preview boundary.  Keeping
-// them in a separate partial keeps the existing pricing CLI stable while the
-// adventure executor is still being integrated behind an approved transport.
+// `kolibri adventure run`: the live adventure loop, on KoLibri's Adventurer (RunAsync / FightToEndAsync / ChooseAsync).
+// The other adventure subcommands of 0.4 were previews on the core kernel; they come back in a follow-up PR.
 internal static partial class KolibriCli
 {
-    private sealed record CliAdventureLocation(
-        string Id,
-        string Name,
-        string? Description,
-        bool Enabled,
-        bool PreviewOnly);
+    internal static Task<int> AdventureCommandAsync(string[] args) => AdventureCommandAsync(args, Environment.GetEnvironmentVariable);
 
-    private static readonly IReadOnlyList<CliAdventureLocation> AdventureLocations =
-    [
-        new("skeleton-of-crimbos-past", "Skeleton of Crimbos Past",
-            "Daily skeleton adventure used by the adventure planner.", true, true),
-        new("knucklebones", "Knucklebones target",
-            "Generic allowlisted location for a bounded knucklebones preview.", false, true),
-        new("lucky-surprise-egg", "Lucky Surprise Egg",
-            "Egg consumption is planned separately and never sent by this CLI.", false, true),
-        new("elf-guard", "Elf Guard",
-            "Read-only placeholder for an explicitly configured Elf Guard run.", false, true),
-        new("crimbuccaneer", "Crimbuccaneer",
-            "Read-only placeholder for an explicitly configured Crimbuccaneer run.", false, true)
-    ];
+    private static string AdventureRunMode(string command) => command.ToLowerInvariant() switch
+    {
+        "run" or "execute" or "start" or "begin" => "run",
+        "bounded-preview" or "run-preview" => "preview",
+        _ => ""
+    };
 
-    private static async Task<int> AdventureCommandAsync(string[] args)
+    private static bool IsAdventureRun(string command) => AdventureRunMode(command).Length > 0;
+
+    private static async Task<int> AdventureCommandAsync(string[] args, Func<string, string?> env, Func<int?>? checkAgent = null)
     {
         if (args.Length == 0 || HasFlag(args, "--help") || IsHelp(args[0]))
         {
@@ -36,352 +26,332 @@ internal static partial class KolibriCli
             return 0;
         }
 
+        var mode = AdventureRunMode(args[0]);
+        if (mode.Length > 0)
+            return await AdventureRunAsync(args[1..], env, mode == "preview", checkAgent);
+
         return args[0].ToLowerInvariant() switch
         {
             "locations" or "location" or "list" => await AdventureLocationsAsync(args[1..]),
-            "start" or "begin" => await AdventureStartAsync(args[1..]),
             "inspect" or "status" or "resume" => await AdventureInspectAsync(args[1..]),
             "step" or "advance" => await AdventureStepAsync(args[1..]),
-            "bounded-preview" or "run-preview" => await AdventureBoundedPreviewAsync(args[1..]),
-            "choice-chain" or "choicechain" => await AdventureChoiceChainAsync(args[1..]),
-            "run" or "execute" => await AdventureRunAsync(args[1..]),
-            "stop" or "abort" => await AdventureStopAsync(args[1..]),
+            "fight" => await AdventureFightAsync(args[1..]),
+            "stop" or "abort" or "choice-chain" or "choicechain" => AdventureRetiredCommand(args[0]),
             _ => Fail($"Unknown adventure command: {args[0]}")
         };
     }
 
-    private static Task<int> AdventureLocationsAsync(string[] args)
-    {
-        var catalogPath = GetOption(args, "--catalog");
-        IReadOnlyList<object> catalogLocations = Array.Empty<object>();
-        if (catalogPath is not null)
-        {
-            var catalog = AdventureLocationCatalog.LoadJson(catalogPath, JsonOptions);
-            catalogLocations = catalog.Locations.Cast<object>().ToArray();
-        }
-        var requested = GetOption(args, "--location")
-            ?? GetOption(args, "--adventure");
-        var locations = string.IsNullOrWhiteSpace(requested)
-            ? AdventureLocations
-            : AdventureLocations.Where(x => string.Equals(x.Id, requested.Trim(), StringComparison.OrdinalIgnoreCase)
-                || string.Equals(x.Name, requested.Trim(), StringComparison.OrdinalIgnoreCase)).ToArray();
-        var locationDocuments = catalogLocations.Count == 0
-            ? locations.Cast<object>().ToArray()
-            : catalogLocations;
+    internal const string DefaultFightAction = "attack";
+    internal const int DefaultMaxFightRounds = 30;
+    internal const int DefaultMinHpPercent = 20;
 
-        WriteJson(new
-        {
-            command = "adventure locations",
-            readOnly = true,
-            mutating = false,
-            post = false,
-            previewOnly = true,
-            count = locationDocuments.Count,
-            locations = locationDocuments,
-            catalogPath,
-            catalog = catalogLocations
-        });
-        return Task.FromResult(0);
+    private static readonly Regex SnarfblatInId = new(@"(?:^|[=:])(\d+)(?:[:]|$)", RegexOptions.Compiled);
+
+    /// <summary>"adventure=543:Name" → 543, "113" → 113 (as AdventureLocationIds in 0.4).</summary>
+    internal static bool TryGetSnarfblat(string? locationId, out int snarfblat)
+    {
+        snarfblat = 0;
+        if (string.IsNullOrWhiteSpace(locationId)) return false;
+        var match = SnarfblatInId.Match(locationId.Trim());
+        return match.Success && int.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out snarfblat) && snarfblat > 0;
     }
 
-    private static Task<int> AdventureStartAsync(string[] args)
+    /// <summary>--fight-action → combat action: attack, run, skill:ID, item:ID.</summary>
+    internal static CombatAction ParseFightAction(string text)
     {
-        var location = ReadAdventureId(args);
-        var runId = GetOption(args, "--run-id")
-            ?? GetOption(args, "--id")
-            ?? $"preview-{Guid.NewGuid():N}";
-        var role = ParseRole(GetOption(args, "--role") ?? "main");
-        var maxTurns = ReadInt(args, "--max-turns", ReadInt(args, "--turns", int.MaxValue));
-        var turnsUsed = ReadInt(args, "--turns-used", 0);
-        var maxRuns = ReadInt(args, "--max-runs", int.MaxValue);
-        var runsUsed = ReadInt(args, "--runs-used", 0);
-        var limit = new AdventureDailyLimitContract
-        {
-            Day = DateOnly.FromDateTime(DateTime.UtcNow),
-            MaxTurns = Math.Max(0, maxTurns),
-            TurnsUsed = Math.Max(0, turnsUsed),
-            MaxRuns = Math.Max(0, maxRuns),
-            RunsUsed = Math.Max(0, runsUsed)
-        };
-        var request = new AdventureRunRequest
-        {
-            RunId = runId,
-            AdventureId = location,
-            Role = role,
-            DailyLimit = limit
-        };
-        var allowlist = new AdventureActionAllowlist().AddAdventure(location);
-        var decision = new AdventureRunKernel().Begin(request, allowlist);
-        var checkpointPath = CheckpointPath(args);
-        if (checkpointPath is not null)
-            SaveCheckpoint(checkpointPath, decision.Checkpoint);
-
-        WriteJson(new
-        {
-            command = "adventure start",
-            readOnly = true,
-            previewOnly = true,
-            mutating = false,
-            post = false,
-            executed = false,
-            approvalRequired = true,
-            runId,
-            role = role.ToString(),
-            location,
-            decision = DecisionDocument(decision),
-            checkpoint = decision.Checkpoint,
-            checkpointPath
-        });
-        return Task.FromResult(decision.IsAborted ? 3 : 0);
+        var value = text.Trim().ToLowerInvariant();
+        if (value is "attack") return CombatAction.Attack;
+        if (value is "run" or "runaway") return CombatAction.RunAway;
+        if (value.StartsWith("skill:", StringComparison.Ordinal) && int.TryParse(value[6..], out var skill) && skill > 0) return CombatAction.Skill(skill);
+        if (value.StartsWith("item:", StringComparison.Ordinal) && int.TryParse(value[5..], out var item) && item > 0) return CombatAction.Item(item);
+        throw new ArgumentException($"--fight-action '{text}' is not one of attack, run, skill:ID, item:ID. Nothing was sent.");
     }
 
-    private static Task<int> AdventureInspectAsync(string[] args)
+    /// <summary>The fight rule of 0.4: the first configured action every round, and the fight is handed back below the HP floor.</summary>
+    internal sealed class CliCombatStrategy(CombatAction? action, int minHpPercent, ICombatStrategy? rules = null,
+        bool stopOnTurtle = false) : ICombatStrategy
     {
-        var checkpointPath = CheckpointPath(args);
-        var checkpoint = checkpointPath is null ? null : ReadCheckpoint(checkpointPath);
-        var location = checkpoint?.AdventureId ?? ReadOptionalAdventureId(args);
-        AdventureEncounterState? encounter = null;
-        var fixturePath = GetOption(args, "--fixture");
-        if (fixturePath is not null)
-        {
-            if (location is null)
-                throw new ArgumentException("--location is required when --fixture is used.");
-            var html = File.ReadAllText(fixturePath);
-            encounter = new KoLAdventureEncounterParser().Parse(
-                location,
-                Uri.TryCreate(GetOption(args, "--uri"), UriKind.Absolute, out var uri) ? uri : null,
-                html,
-                ReadInt(args, "--retry", 0));
-        }
+        public string? StopReason { get; private set; }
 
-        WriteJson(new
+        public CombatAction Next(CombatContext context)
         {
-            command = "adventure inspect",
-            readOnly = true,
-            previewOnly = true,
-            mutating = false,
-            post = false,
-            executed = false,
-            requiresRefresh = checkpoint is not null && checkpoint.InFlightRequestId is not null,
-            runId = checkpoint?.RunId ?? GetOption(args, "--run-id"),
-            location,
-            checkpoint,
-            encounter = encounter is null ? null : EncounterDocument(encounter)
-        });
-        return Task.FromResult(0);
-    }
-
-    private static Task<int> AdventureStepAsync(string[] args)
-    {
-        var checkpointPath = CheckpointPath(args);
-        var checkpoint = checkpointPath is null ? null : ReadCheckpoint(checkpointPath);
-        var location = checkpoint?.AdventureId ?? ReadAdventureId(args);
-        var runId = checkpoint?.RunId
-            ?? GetOption(args, "--run-id")
-            ?? $"preview-{Guid.NewGuid():N}";
-        var role = checkpoint?.Role ?? ParseRole(GetOption(args, "--role") ?? "main");
-        var actionId = GetOption(args, "--action-id")
-            ?? GetOption(args, "--action")
-            ?? "attack";
-        var encounterId = GetOption(args, "--encounter");
-        var monster = GetOption(args, "--monster");
-        var round = ReadInt(args, "--round", checkpoint?.FightRound is { } previous ? previous + 1 : 1);
-        var choiceId = GetOption(args, "--choice-id") ?? GetOption(args, "--choice");
-        var optionId = GetOption(args, "--option");
-        var available = ParseCsv(GetOption(args, "--available"));
-        var fixturePath = GetOption(args, "--fixture");
-        AdventureEncounterState? fixture = null;
-        if (fixturePath is not null)
-        {
-            var html = File.ReadAllText(fixturePath);
-            fixture = new KoLAdventureEncounterParser().Parse(
-                location,
-                Uri.TryCreate(GetOption(args, "--uri"), UriKind.Absolute, out var uri) ? uri : null,
-                html);
-            encounterId ??= fixture.Location;
-            round = fixture.FightRound ?? round;
-            choiceId ??= fixture.ChoiceId;
-            available = fixture.AvailableChoices.Count == 0 ? available : fixture.AvailableChoices;
-        }
-
-        var observedResponseHash = fixture?.ResponseHash ?? PreviewHash(args);
-        var allowlist = new AdventureActionAllowlist().AddAdventure(location);
-        AdventureKernelObservation observation;
-        if (!string.IsNullOrWhiteSpace(choiceId))
-        {
-            optionId ??= available.FirstOrDefault();
-            if (string.IsNullOrWhiteSpace(optionId))
-                throw new ArgumentException("A choice step needs --option or --available.");
-            allowlist.AddChoiceOption(location, choiceId, optionId, encounterId);
-            observation = new AdventureKernelObservation
+            StopReason = null;
+            if (stopOnTurtle && context.IsTurtleMonster)
             {
-                AdventureId = location,
-                Kind = AdventureEncounterKind.Choice,
-                EncounterId = encounterId,
-                ChoiceId = choiceId,
-                AvailableChoices = available.Count == 0 ? new[] { optionId } : available,
-                ResponseHash = observedResponseHash
-            };
-        }
-        else
-        {
-            allowlist.AddFightAction(location, actionId, encounterId, round, monster);
-            observation = new AdventureKernelObservation
+                StopReason = "TurtleEncounter";
+                return CombatAction.Stop;
+            }
+            if (minHpPercent > 0 && (context.MaxHp <= 0 || 100L * context.Hp < (long)minHpPercent * context.MaxHp))
             {
-                AdventureId = location,
-                Kind = AdventureEncounterKind.Fight,
-                EncounterId = encounterId,
-                MonsterId = monster,
-                FightRound = round,
-                ResponseHash = observedResponseHash
-            };
-        }
-
-        AdventureKernelDecision decision;
-        if (checkpoint is null)
-        {
-            var started = new AdventureRunKernel().Begin(
-                new AdventureRunRequest
-                {
-                    RunId = runId,
-                    AdventureId = location,
-                    Role = role,
-                    DailyLimit = new AdventureDailyLimitContract
-                    {
-                        Day = DateOnly.FromDateTime(DateTime.UtcNow),
-                        MaxTurns = ReadInt(args, "--max-turns", int.MaxValue),
-                        MaxRuns = ReadInt(args, "--max-runs", int.MaxValue)
-                    }
-                },
-                allowlist);
-            decision = started.IsAborted
-                ? started
-                : new AdventureRunKernel().Observe(started.State, observation, allowlist);
-        }
-        else
-        {
-            var state = checkpoint.ToState();
-            decision = state.IsTerminal
-                ? new AdventureKernelDecision
-                {
-                    State = state,
-                    Checkpoint = checkpoint,
-                    AbortReason = state is AdventureAbortedRunState aborted ? aborted.Reason : AdventureAbortReason.TerminalState
-                }
-                : new AdventureRunKernel().Observe(state, observation, allowlist);
-        }
-
-        if (checkpointPath is not null && !decision.IsAborted)
-            SaveCheckpoint(checkpointPath, decision.Checkpoint);
-
-        WriteJson(new
-        {
-            command = "adventure step",
-            readOnly = true,
-            previewOnly = true,
-            mutating = false,
-            post = false,
-            executed = false,
-            approvalRequired = true,
-            wouldPost = decision.NextAction is not null,
-            runId,
-            location,
-            fixture = fixture is not null,
-            observation,
-            decision = DecisionDocument(decision),
-            checkpoint = decision.Checkpoint,
-            checkpointPath
-        });
-        return Task.FromResult(decision.IsAborted ? 3 : 0);
-    }
-
-    private static Task<int> AdventureStopAsync(string[] args)
-    {
-        var checkpointPath = CheckpointPath(args);
-        var checkpoint = checkpointPath is null ? null : ReadCheckpoint(checkpointPath);
-        var runId = checkpoint?.RunId ?? GetOption(args, "--run-id") ?? ReadOptionalAdventureId(args);
-        if (string.IsNullOrWhiteSpace(runId))
-            throw new ArgumentException("--run-id or --checkpoint is required.");
-        var reason = GetOption(args, "--reason") ?? "Stopped by operator preview.";
-        WriteJson(new
-        {
-            command = "adventure stop",
-            readOnly = true,
-            previewOnly = true,
-            mutating = false,
-            post = false,
-            executed = false,
-            stopped = true,
-            aborted = true,
-            runId,
-            location = checkpoint?.AdventureId,
-            reason,
-            checkpoint,
-            checkpointPath,
-            note = "The local preview was stopped; no KoL request was sent."
-        });
-        return Task.FromResult(0);
-    }
-
-    private static Task<int> AdventureBoundedPreviewAsync(string[] args)
-    {
-        var location = ReadAdventureId(args);
-        var runId = GetOption(args, "--run-id") ?? $"preview-{Guid.NewGuid():N}";
-        var conditionsPath = GetOption(args, "--conditions-file");
-        var snapshotPath = GetOption(args, "--snapshot-file");
-        var conditions = conditionsPath is null
-            ? Array.Empty<AdventureCondition>()
-            : ReadJsonArray<AdventureCondition>(conditionsPath, "conditions");
-        AdventureConditionSnapshot? snapshot = snapshotPath is null
-            ? null
-            : ReadJsonObject<AdventureConditionSnapshot>(snapshotPath, "snapshot");
-        var results = snapshot is null
-            ? conditions.Select(condition => new AdventureConditionResult
+                StopReason = "HpBelowMinimum";
+                return CombatAction.Stop;
+            }
+            if (rules is not null)
             {
-                Condition = condition.Normalize(),
-                IsSatisfied = false,
-                Reason = "A fresh condition snapshot is required before an adventure run can start."
-            }).ToArray()
-            : AdventureConditionEvaluator.EvaluateAll(conditions, snapshot);
-        var stopReason = conditions.Length == 0
-            ? "No conditions supplied; preview is ready for an explicit bounded run."
-            : snapshot is null
-                ? "ConditionsBlocked"
-                : results.All(result => result.IsSatisfied) ? "ConditionsSatisfied" : "ReadyToRun";
-
-        WriteJson(new
-        {
-            command = "adventure bounded-preview",
-            readOnly = true,
-            previewOnly = true,
-            mutating = false,
-            post = false,
-            executed = false,
-            approvalRequired = true,
-            runId,
-            location,
-            maxGatewaySteps = Math.Clamp(ReadInt(args, "--max-steps", 20), 1, 10_000),
-            maxDurationSeconds = Math.Max(1, ReadInt(args, "--max-duration-seconds", 300)),
-            stopReason,
-            conditions = results,
-            conditionSource = conditionsPath,
-            snapshotSource = snapshotPath,
-            note = "Preview only; no adventure.php, fight.php or choice.php request was sent."
-        });
-        return Task.FromResult(stopReason == "ConditionsBlocked" ? 3 : 0);
+                var next = rules.Next(context);
+                if (next.Kind == CombatActionKind.Stop) StopReason = "UnknownFight";
+                return next;
+            }
+            if (action is null)
+            {
+                StopReason = "UnknownFight";
+                return CombatAction.Stop;
+            }
+            return action;
+        }
     }
 
-    private static async Task<int> AdventureRunAsync(string[] args)
+    // ---- farm flags (P2-W5): pure parsers, all refusals happen before a session is opened ----
+
+    private static int ParseItemRef(string text, GameData data, string flag)
     {
-        var location = ReadAdventureId(args);
-        var runId = GetOption(args, "--run-id") ?? $"cli-{Guid.NewGuid():N}";
-        var role = ParseRole(GetOption(args, "--role") ?? "main");
-        var snarfblat = ReadNullableInt(args, "--snarfblat");
-        var conditionsPath = GetOption(args, "--conditions-file");
-        var conditions = conditionsPath is null
-            ? Array.Empty<AdventureCondition>()
-            : ReadJsonArray<AdventureCondition>(conditionsPath, "conditions");
-        if (!HasFlag(args, "--execute"))
+        text = text.Trim();
+        if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0) return id;
+        return data.FindItem(text)?.Item.Id
+            ?? throw new ArgumentException($"{flag}: unknown item '{text}' (use an item id or the exact item name). Nothing was sent.");
+    }
+
+    private static int ParseSkillRef(string text, GameData data, string flag)
+    {
+        text = text.Trim();
+        if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0) return id;
+        return data.FindSkill(text)?.Skill.Id
+            ?? throw new ArgumentException($"{flag}: unknown skill '{text}' (use a skill id or the exact skill name). Nothing was sent.");
+    }
+
+    /// <summary>One STEP: rest | item:ID|NAME | skill:ID|NAME.</summary>
+    internal static RecoveryStep ParseRecoveryStep(string text, GameData data, string flag)
+    {
+        text = text.Trim();
+        if (text.Equals("rest", StringComparison.OrdinalIgnoreCase)) return RecoveryStep.Rest;
+        if (text.StartsWith("item:", StringComparison.OrdinalIgnoreCase)) return RecoveryStep.UseItem(new ItemRef(ParseItemRef(text[5..], data, flag)));
+        if (text.StartsWith("skill:", StringComparison.OrdinalIgnoreCase)) return RecoveryStep.Cast(new SkillRef(ParseSkillRef(text[6..], data, flag)));
+        throw new ArgumentException($"{flag}: step '{text}' is not one of rest, item:ID|NAME, skill:ID|NAME. Nothing was sent.");
+    }
+
+    /// <summary>PCT:STEP[,STEP...] (--recover-hp / --recover-mp).</summary>
+    internal static (int Percent, IReadOnlyList<RecoveryStep> Steps) ParseRecoverSpec(string text, GameData data, string flag)
+    {
+        var separator = text.IndexOf(':');
+        if (separator <= 0 || separator == text.Length - 1
+            || !int.TryParse(text[..separator], NumberStyles.None, CultureInfo.InvariantCulture, out var percent) || percent is < 1 or > 100)
+            throw new ArgumentException($"{flag} expects PCT:STEP[,STEP...] with PCT 1-100 (STEP = rest | item:ID|NAME | skill:ID|NAME). Nothing was sent.");
+        var steps = text[(separator + 1)..].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(step => ParseRecoveryStep(step, data, flag)).ToList();
+        if (steps.Count == 0) throw new ArgumentException($"{flag} needs at least one step. Nothing was sent.");
+        return (percent, steps);
+    }
+
+    /// <summary>EFFECT:MINTURNS:STEP (--upkeep). The effect is an id: the library has no public effect-name lookup yet.</summary>
+    internal static IRecoveryPolicy ParseUpkeep(string text, GameData data)
+    {
+        var parts = text.Split(':', 3);
+        if (parts.Length != 3 || !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var effect) || effect <= 0
+            || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var minTurns) || minTurns < 1)
+            throw new ArgumentException("--upkeep expects EFFECT_ID:MINTURNS:STEP (STEP = rest | item:ID|NAME | skill:ID|NAME). Nothing was sent.");
+        var step = ParseRecoveryStep(parts[2], data, "--upkeep");
+        if (step.Kind is not (RecoveryStepKind.Rest or RecoveryStepKind.UseItem or RecoveryStepKind.Cast))
+            throw new ArgumentException("--upkeep: the step must be rest, item or skill. Nothing was sent.");
+        return RecoveryPolicies.Upkeep(effect, minTurns, step);
+    }
+
+    /// <summary>The combined recovery policy of --recover-hp, --recover-mp and every --upkeep (none if no flag is given).</summary>
+    internal static IRecoveryPolicy BuildRecovery(string[] args, GameData data)
+    {
+        var policies = new List<IRecoveryPolicy>();
+        var hp = StrictOptions.Value(args, "--recover-hp") is { } hpText ? ParseRecoverSpec(hpText, data, "--recover-hp") : (0, (IReadOnlyList<RecoveryStep>)Array.Empty<RecoveryStep>());
+        var mp = StrictOptions.Value(args, "--recover-mp") is { } mpText ? ParseRecoverSpec(mpText, data, "--recover-mp") : (0, (IReadOnlyList<RecoveryStep>)Array.Empty<RecoveryStep>());
+        foreach (var upkeep in GetOptions(args, "--upkeep")) policies.Add(ParseUpkeep(upkeep, data));
+        if (hp.Item1 > 0 || mp.Item1 > 0) policies.Insert(0, RecoveryPolicies.Simple(hp.Item1, mp.Item1, hp.Item2, mp.Item2));
+        return policies.Count == 0 ? RecoveryPolicies.None : policies.Count == 1 ? policies[0] : RecoveryPolicies.Combine(policies.ToArray());
+    }
+
+    /// <summary>--stop-item ID|NAME:N, --stop-monster NAME, --stop-title REGEX, --stop-on-turtle.</summary>
+    internal static IReadOnlyList<StopCondition> BuildFarmStops(string[] args, GameData data)
+    {
+        var result = new List<StopCondition>();
+        foreach (var text in GetOptions(args, "--stop-item"))
+        {
+            var separator = text.LastIndexOf(':');
+            if (separator <= 0 || !int.TryParse(text[(separator + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var count) || count < 1)
+                throw new ArgumentException("--stop-item expects ID|NAME:COUNT (for example knucklebone:200). Nothing was sent.");
+            result.Add(StopCondition.ItemCountAtLeast(new ItemRef(ParseItemRef(text[..separator], data, "--stop-item")), count));
+        }
+        foreach (var name in GetOptions(args, "--stop-monster"))
+        {
+            if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("--stop-monster needs a monster name. Nothing was sent.");
+            result.Add(StopCondition.MonsterSeen(name));
+        }
+        foreach (var regex in GetOptions(args, "--stop-title"))
+        {
+            try { result.Add(StopCondition.EncounterTitle(regex)); }
+            catch (ArgumentException exception) { throw new ArgumentException($"--stop-title '{regex}' is not a valid pattern: {exception.Message} Nothing was sent."); }
+        }
+        if (HasFlag(args, "--stop-on-turtle")) result.Add(StopCondition.TurtleEncounter());
+        return result;
+    }
+
+    /// <summary>--combat-rules TEXT or --combat-rules-file PATH (exclusive with --fight-action); null if neither is given.</summary>
+    internal static ICombatStrategy? BuildRulesStrategy(string[] args, GameData data)
+    {
+        var text = StrictOptions.Value(args, "--combat-rules");
+        var path = StrictOptions.Value(args, "--combat-rules-file");
+        if (text is null && path is null) return null;
+        if (text is not null && path is not null) throw new ArgumentException("Pass either --combat-rules or --combat-rules-file, not both. Nothing was sent.");
+        if (StrictOptions.Value(args, "--fight-action") is not null || HasFlag(args, "--no-auto-fight"))
+            throw new ArgumentException("--combat-rules / --combat-rules-file exclude --fight-action and --no-auto-fight. Nothing was sent.");
+        if (path is not null)
+        {
+            if (!File.Exists(path)) throw new ArgumentException($"Combat rules file '{path}' was not found. Nothing was sent.");
+            text = File.ReadAllText(path);
+        }
+        try { return CombatStrategies.FromRules(text!, data); }
+        catch (ArgumentException exception)
+        {
+            var flag = path is null ? "--combat-rules" : "--combat-rules-file";
+            throw new ArgumentException($"{flag}: {exception.Message} Nothing was sent.", exception);
+        }
+    }
+
+    /// <summary>The stop conditions the run used (--conditions-file, --stop-item, --stop-monster, --stop-title, --stop-on-turtle).</summary>
+    internal static object[] ConditionsDocument(IEnumerable<StopCondition> conditions, GameData data)
+        => conditions.Select(c => c.Kind switch
+        {
+            StopConditionKind.ItemCountAtLeast => (object)new { kind = c.Kind.ToString(), itemId = c.Id, item = c.Id is { } id ? data.Item(new ItemRef(id))?.Name : null, count = c.Value },
+            StopConditionKind.MonsterSeen => new { kind = c.Kind.ToString(), monster = c.Pattern },
+            StopConditionKind.EncounterTitle => new { kind = c.Kind.ToString(), pattern = c.Pattern },
+            StopConditionKind.EffectMissing => new { kind = c.Kind.ToString(), effectId = c.Id },
+            StopConditionKind.HpBelowPercent or StopConditionKind.MpBelowPercent => new { kind = c.Kind.ToString(), percent = c.Value },
+            StopConditionKind.TurtleEncounter => new { kind = c.Kind.ToString() },
+            _ => new { kind = c.Kind.ToString(), value = c.Value }
+        }).ToArray();
+
+    /// <summary>The recovery policy of the run (--recover-hp, --recover-mp, --upkeep); null when none is set.</summary>
+    internal static object? RecoveryPolicyDocument(string[] args, GameData data)
+    {
+        var hp = GetOption(args, "--recover-hp");
+        var mp = GetOption(args, "--recover-mp");
+        var upkeep = GetOptions(args, "--upkeep").ToArray();
+        if (hp is null && mp is null && upkeep.Length == 0) return null;
+        object? Spec(string? text, string flag)
+        {
+            if (text is null) return null;
+            var (percent, steps) = ParseRecoverSpec(text, data, flag);
+            return new { belowPercent = percent, steps = RecoveryDocument(steps) };
+        }
+        return new { hp = Spec(hp, "--recover-hp"), mp = Spec(mp, "--recover-mp"), upkeep };
+    }
+
+    private static object[] RecoveryDocument(IReadOnlyList<RecoveryStep> steps)
+        => steps.Select(step => (object)new { kind = step.Kind.ToString(), id = step.Id > 0 ? step.Id : (int?)null, times = step.Times > 1 ? step.Times : (int?)null, reason = step.Reason }).ToArray();
+
+    /// <summary>Asks the first resolver; if it has no option, the second one decides (policy file first, built-in table second).</summary>
+    internal sealed class FirstAnswerResolver(IChoiceResolver first, IChoiceResolver second, IReadOnlyDictionary<int, int> configured) : IChoiceResolver
+    {
+        public ChoiceDecision Resolve(ChoiceContext context)
+        {
+            var decision = first.Resolve(context);
+            return decision.Option is not null || configured.ContainsKey(context.ChoiceId) ? decision : second.Resolve(context);
+        }
+    }
+
+    /// <summary>Records every automatic choice, like the 0.4 resolver log (autoChoices).</summary>
+    internal sealed class LoggingChoiceResolver(IChoiceResolver inner, string location) : IChoiceResolver
+    {
+        public List<object> Log { get; } = new();
+
+        public ChoiceDecision Resolve(ChoiceContext context)
+        {
+            var decision = inner.Resolve(context);
+            if (decision.Option is { } option)
+                Log.Add(new { adventureId = location, choiceId = context.ChoiceId.ToString(CultureInfo.InvariantCulture), title = context.Title, option,
+                    source = decision.Source.ToString(), reason = decision.Reason });
+            return decision;
+        }
+    }
+
+    /// <summary>The 0.4 condition file (AdventureCondition JSON) as stop conditions; unsupported kinds stop before anything is sent.</summary>
+    internal static IReadOnlyList<StopCondition> ReadStopConditions(JsonElement[] conditions)
+    {
+        var result = new List<StopCondition>();
+        foreach (var c in conditions)
+        {
+            string Text(string name)
+            {
+                if (c.ValueKind != JsonValueKind.Object) return "";
+                foreach (var p in c.EnumerateObject())
+                    if (string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase))
+                        return p.Value.ValueKind == JsonValueKind.Number ? p.Value.GetRawText() : p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() ?? "" : "";
+                return "";
+            }
+            var kind = Text("kind").ToLowerInvariant();
+            var op = Text("operator").ToLowerInvariant();
+            if (!int.TryParse(Text("target"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var target) || target < 0)
+                throw new ArgumentException($"--conditions-file needs a non-negative whole-number target: {c.GetRawText()}.");
+            var key = Text("key");
+            if (kind is "itemcount" && op is "" or "atleast" && int.TryParse(key, out var item) && item > 0)
+                result.Add(StopCondition.ItemCountAtLeast(item, target));
+            else if (kind is "adventuresremaining" or "turnsremaining" && op is "atmost")
+                result.Add(StopCondition.AdventuresAtMost(target));
+            else
+                throw new ArgumentException($"Condition {c.GetRawText()} is not supported in KoLibri 0.5 (supported: ItemCount AtLeast with an item id, AdventuresRemaining AtMost). Nothing was sent.");
+        }
+        return result;
+    }
+
+    private static async Task<int> AdventureRunAsync(string[] args, Func<string, string?> env, bool previewAlias, Func<int?>? checkAgent)
+    {
+        var execute = HasFlag(args, "--execute");
+        if (previewAlias && execute)
+            throw new ArgumentException("Adventure preview aliases do not accept --execute. Use 'adventure run' to execute.");
+        var positional = StrictOptions.Only(args,
+            [.. ContinueValueOptions, "--location", "--adventure", "--snarfblat", "--role", "--run-id",
+                "--approval-token", "--fight-action", "--choice-action", "--upkeep", "--stop-item", "--stop-monster", "--stop-title"],
+            ["--execute", "--no-auto-fight", "--stop-on-turtle", "--no-choice-defaults"], allowPositional: true);
+        var locationArg = StrictOptions.Value(args, "--location");
+        var adventureArg = StrictOptions.Value(args, "--adventure");
+        if (new[] { locationArg, adventureArg, positional }.Count(value => value is not null) > 1)
+            throw new ArgumentException("Specify the adventure location once.");
+        var location = locationArg ?? adventureArg ?? positional ?? throw new ArgumentException("--location LOCATION is required.");
+        var runId = StrictOptions.Value(args, "--run-id") ?? $"cli-{Guid.NewGuid():N}";
+        var role = StrictOptions.Role(args);
+        // An explicit --snarfblat wins; otherwise a catalog id ("adventure=543:Name") supplies it.
+        var snarfblat = StrictOptions.Int(args, "--snarfblat", TryGetSnarfblat(location, out var catalogSnarfblat) ? catalogSnarfblat : 0, 1, int.MaxValue);
+        if (snarfblat == 0)
+            throw new ArgumentException($"No location number (snarfblat) for '{location}'. Pass --snarfblat N. Nothing was sent.");
+
+        var turnsWanted = StrictOptions.Int(args, "--max-turns", StrictOptions.Int(args, "--turns", 1, 1, int.MaxValue), 1, int.MaxValue);
+        if (HasFlag(args, "--max-turns") && HasFlag(args, "--turns"))
+            throw new ArgumentException("Pass either --max-turns or --turns, not both.");
+        var loopDeadline = TimeSpan.FromSeconds(StrictOptions.Int(args, "--max-duration-seconds", 300 * Math.Min(turnsWanted, 100), 1, int.MaxValue));
+        var minHpPercent = StrictOptions.Int(args, "--min-hp-percent", DefaultMinHpPercent, 0, 100);
+        var maxFightRounds = StrictOptions.Int(args, "--max-fight-rounds", DefaultMaxFightRounds, 1, int.MaxValue);
+        var maxRecoveryAdventures = StrictOptions.Int(args, "--max-recovery-adventures", 0, 0, int.MaxValue);
+        var approvalToken = StrictOptions.Value(args, "--approval-token");
+        var fightActionText = StrictOptions.Value(args, "--fight-action");
+        var conditionsPath = StrictOptions.Value(args, "--conditions-file");
+        var conditions = conditionsPath is null ? Array.Empty<JsonElement>() : ReadJsonArray<JsonElement>(conditionsPath, "conditions");
+
+        await using var client = CreateClient(env);
+        var data = client.Data;
+        var stopWhen = ReadStopConditions(conditions).Concat(BuildFarmStops(args, data)).ToArray();
+        var recovery = BuildRecovery(args, data);
+        var rules = BuildRulesStrategy(args, data);
+        var stopOnTurtle = HasFlag(args, "--stop-on-turtle");
+        var useChoiceDefaults = !HasFlag(args, "--no-choice-defaults");
+        var fightAction = fightActionText is not null ? ParseFightAction(fightActionText)
+            : rules is null && !HasFlag(args, "--no-auto-fight") ? CombatAction.Attack : null;
+        var choiceTable = new Dictionary<int, int>();
+        foreach (var choice in GetOptions(args, "--choice-action"))
+        {
+            var separator = choice.IndexOf(':');
+            if (separator <= 0 || !int.TryParse(choice[..separator], out var choiceId) || choiceId <= 0
+                || !int.TryParse(choice[(separator + 1)..], out var optionId) || optionId <= 0)
+                throw new ArgumentException("--choice-action expects CHOICE_ID:OPTION_ID (positive integers).");
+            choiceTable[choiceId] = optionId;
+        }
+
+        if (!execute)
         {
             WriteJson(new
             {
@@ -400,61 +370,113 @@ internal static partial class KolibriCli
             return 0;
         }
 
-        var approvalToken = GetOption(args, "--approval-token");
-        if (string.IsNullOrWhiteSpace(approvalToken))
+        if (approvalToken is null)
             throw new ArgumentException("Live adventure execution requires --approval-token.");
-
+        if (checkAgent?.Invoke() is { } blocked) return blocked;
         if (!await AgentGuard.ApprovalTokenValidAsync(approvalToken).ConfigureAwait(false))
             throw new ArgumentException("The supplied approval token does not match the stored approval token. Nothing was sent.");
-        var approval = new DelegateAdventureApprovalHook((context, _) =>
-            ValueTask.FromResult(AdventureApprovalDecision.Allow(approvalToken)));
-        var verification = new DelegateAdventureVerificationHook((context, _) =>
-            ValueTask.FromResult(context.Response.Accepted == true && context.Observation.Kind != AdventureEncounterKind.Unknown
-                ? AdventureVerificationResult.Success()
-                : AdventureVerificationResult.Failed("The live response was not a known, accepted adventure encounter.")));
 
-        await using var session = await KoLAdventureSessionFactory.CreateAsync(
-            role,
-            approval,
-            verification,
-            cancellationToken: CancellationToken.None).ConfigureAwait(false);
-        var allowlist = new AdventureActionAllowlist().AddAdventure(location);
-        foreach (var actionId in GetOptions(args, "--fight-action"))
-            allowlist.AddFightAction(location, actionId);
-        foreach (var choice in GetOptions(args, "--choice-action"))
+        var loopStarted = DateTimeOffset.UtcNow;
+        var recoveryAdventures = 0;
+        StopCondition[] runStops = minHpPercent > 0 ? [.. stopWhen, StopCondition.HpBelowPercent(minHpPercent)] : stopWhen;
+        // The 0.4 policy file keeps its per-choice defaults; the built-in table (ChoiceDefaults) is the fallback for choices it does not know.
+        var config = ChoicePolicyStore(env, client.Options.StateDirectory).Load();
+        var configured = MergeChoiceOptions(config, choiceTable);
+        var policyResolver = config.Mode == ChoiceResolutionMode.AutoSafe ? ChoiceResolvers.Safe(configured) : ChoiceResolvers.FromTable(configured);
+        var resolver = new LoggingChoiceResolver(useChoiceDefaults
+            ? new FirstAnswerResolver(policyResolver, ChoiceDefaults.Resolver(stopOnTurtle: stopOnTurtle), configured)
+            : policyResolver, location);
+
+        KolibriSession session;
+        try { session = await client.OpenAsync(AccountIdOf(role)); }
+        catch (KolibriException exception) when (exception is not SessionExpiredException && exception.Message.StartsWith("No stored account", StringComparison.Ordinal))
         {
-            var separator = choice.IndexOf(':');
-            if (separator <= 0 || separator == choice.Length - 1)
-                throw new ArgumentException("--choice-action expects CHOICE_ID:OPTION_ID.");
-            allowlist.AddChoiceOption(location, choice[..separator], choice[(separator + 1)..]);
+            throw new InvalidOperationException($"{role} is not logged in. Run 'login --role {role.ToString().ToLowerInvariant()}'.");
+        }
+        await using var __ = session;
+        // Request trail and the pages seen, for the unknown-page archive (0.4 #72/#73).
+        var trail = new List<string>();
+        session.Events.Request += (_, e) =>
+        {
+            trail.Add($"{e.Method.ToString().ToUpperInvariant()} {e.Path} -> {e.StatusCode} {e.Kind}");
+            if (trail.Count > 20) trail.RemoveAt(0);
+        };
+        var pages = new List<Page>();
+        session.Events.Encounter += (_, e) => { pages.Add(e.Encounter.Page); if (pages.Count > 10) pages.RemoveAt(0); };
+        string? unknownPagePath = null;
+        var steps = new List<object>();
+        var turns = new List<object>();
+        var recoverySteps = new List<RecoveryStep>();
+        string stopReason = "Complete";
+        RunResult? result = null;
+        string? loopStop = null;
+        string? fightStop = null;
+        var currentRunId = runId;
+        var before = await session.Character.GetStatusAsync(refresh: true);
+        for (var turn = 1; turn <= turnsWanted; turn++)
+        {
+            if (turn > 1) currentRunId = $"{runId}-{turn}";
+            var strategy = new CliCombatStrategy(fightAction, minHpPercent, rules, stopOnTurtle);
+            result = await session.Adventure.RunAsync(new RunRequest(snarfblat, 1)
+            {
+                Combat = strategy,
+                Choices = resolver,
+                // Before the first turn the CLI uses the HP floor for combat only. Between turns it stops after recovery.
+                StopWhen = turn == 1 ? stopWhen : runStops,
+                MaxRoundsPerFight = maxFightRounds,
+                Recovery = recovery,
+                MaxRecoveryAdventures = Math.Max(0, maxRecoveryAdventures - recoveryAdventures)
+            });
+            recoverySteps.AddRange(result.RecoverySteps);
+            recoveryAdventures += result.RecoveryAdventuresSpent;
+            stopReason = StopReasonName(result, strategy);
+            if (result.StopReason == RunStopReason.NeedsCombat) fightStop = stopReason;
+            foreach (var encounter in result.Encounters)
+            {
+                string? archived = null;
+                if (encounter is BlockedEncounter { Reason: BlockReason.UnknownPage } unknown)
+                {
+                    var index = pages.FindLastIndex(p => !ReferenceEquals(p, unknown.Page));
+                    archived = UnknownPageArchive.TrySave(unknown.Title == "Unreadable fight page" ? "UnknownFight" : "UnknownEncounter",
+                        unknown.Page.Html, DateTimeOffset.UtcNow, trail.ToArray(), index >= 0 ? pages[index].Html : null,
+                        client.Options.StateDirectory);
+                    unknownPagePath = archived ?? unknownPagePath;
+                }
+                steps.Add(StepDocument(encounter, archived));
+            }
+            var after = await session.Character.GetStatusAsync(refresh: true);
+            turns.Add(new
+            {
+                turn,
+                runId = currentRunId,
+                stopReason,
+                monster = result.Encounters.Select(MonsterOf).LastOrDefault(m => m is not null),
+                recovery = RecoveryDocument(result.RecoverySteps),
+                recoveryAdventuresSpent = result.RecoveryAdventuresSpent,
+                adventuresBefore = before.Adventures,
+                adventuresAfter = after.Adventures,
+                hp = after.MaxHp > 0 ? $"{after.Hp}/{after.MaxHp}" : null
+            });
+            if (result.StopReason != RunStopReason.TurnsDone) break;
+            if (turn == turnsWanted) break;
+            if (after.Adventures == before.Adventures)
+            { loopStop = "The adventure counter did not change after a completed adventure; stopping instead of guessing."; break; }
+            if (after.Adventures <= 0) { loopStop = "No adventures left."; break; }
+            if (DateTimeOffset.UtcNow - loopStarted >= loopDeadline) { loopStop = "The run's time limit was reached."; break; }
+            before = after;
         }
 
-        var request = new AdventureRunRequest
+        var needs = result?.StopReason == RunStopReason.NeedsChoice && result.Open is ChoiceEncounter open ? open : null;
+        object? leftover = null;
+        var leftoverFight = false;
+        if (needs is null && result?.StopReason is not (RunStopReason.TurnsDone or RunStopReason.NeedsCombat))
         {
-            RunId = runId,
-            AdventureId = location,
-            Snarfblat = snarfblat,
-            Role = role,
-            DailyLimit = new AdventureDailyLimitContract
-            {
-                Day = DateOnly.FromDateTime(DateTime.UtcNow),
-                MaxTurns = Math.Max(0, ReadInt(args, "--max-turns", int.MaxValue)),
-                MaxRuns = Math.Max(0, ReadInt(args, "--max-runs", int.MaxValue))
-            }
-        };
-        var provider = new AccountAdventureConditionSnapshotProvider(session.AccountReader, conditions, forceRefresh: true);
-        var runner = new BoundedAdventureRunner(session.Gateway);
-        var result = await runner.RunAsync(
-            request,
-            allowlist,
-            conditions,
-            provider,
-            new BoundedAdventureRunnerOptions
-            {
-                MaxGatewaySteps = ReadInt(args, "--max-steps", 20),
-                MaxDuration = TimeSpan.FromSeconds(Math.Max(1, ReadInt(args, "--max-duration-seconds", 300)))
-            }).ConfigureAwait(false);
-
+            var state = await DetectOpenAsync(session);
+            leftoverFight = state.Kind == "Fight";
+            leftover = state.IsUnavailable ? new { open = (bool?)null, message = state.Message } : state.IsOpen ? OpenChoiceDocument(state, role) : null;
+        }
+        var continueCommand = BuildContinueCommand(args, location, role, snarfblat);
+        var fightOpen = needs is null ? FightStopDocument(fightStop ?? stopReason, fightStop is not null || leftoverFight, args, location, role, snarfblat) : null;
         WriteJson(new
         {
             command = "adventure run",
@@ -465,513 +487,190 @@ internal static partial class KolibriCli
             runId,
             location,
             role = role.ToString(),
-            stopReason = result.StopReason.ToString(),
-            conditions = result.Conditions,
-            steps = result.Steps.Select(step => new
-            {
-                status = step.Status.ToString(),
-                requestId = step.RequestId,
-                responseHash = step.Response?.ResponseHash,
-                abortReason = step.AbortReason?.ToString(),
-                messages = step.Messages,
-                requiresRefresh = step.RequiresRefresh,
-                complete = step.IsComplete
-            }).ToArray(),
-            auditPath = KoLAdventureSessionFactory.DefaultAuditPath
+            turnsRequested = turnsWanted,
+            turnsDone = turns.Count,
+            recoverySteps = RecoveryDocument(recoverySteps),
+            recoveryAdventuresSpent = recoveryAdventures,
+            maxRecoveryAdventures,
+            loopStop,
+            stopReason,
+            needsDecision = needs is null ? null : NeedsDecisionDocument(needs, runId, location, role, result!.Detail, continueCommand),
+            openChoice = leftover,
+            openFight = fightOpen,
+            autoChoices = resolver.Log,
+            conditions = ConditionsDocument(stopWhen, data),
+            recoveryPolicy = RecoveryPolicyDocument(args, data),
+            turns,
+            steps = steps.ToArray(),
+            detail = result?.Detail,
+            unknownPagePath,
+            auditPath = (string?)null
         });
-        return result.StopReason == BoundedAdventureRunStopReason.GatewayStopped ? 3 : 0;
+        if (needs is not null || leftover is not null || fightOpen is not null) return 4; // a choice or fight is open: needs the user, not an error
+        if (loopStop is not null && loopStop.StartsWith("The adventure counter", StringComparison.Ordinal)) return 3;
+        return stopReason is "GatewayStopped" ? 3 : 0;
     }
 
-    private static async Task<int> AdventureChoiceChainAsync(string[] args)
+    /// <summary>The 0.4 stop reason names (BoundedAdventureRunStopReason) for a 0.5 run result.</summary>
+    private static string StopReasonName(RunResult result, CliCombatStrategy strategy) => result.StopReason switch
     {
-        var location = ReadAdventureId(args);
-        var runId = GetOption(args, "--run-id");
-        if (string.IsNullOrWhiteSpace(runId))
-            throw new ArgumentException("choice-chain requires --run-id for an existing checkpoint.");
-        var role = ParseRole(GetOption(args, "--role") ?? "main");
-        var maxChoices = Math.Clamp(ReadInt(args, "--max-choices", 10), 1, 1_000);
-        var maxDuration = Math.Max(1, ReadInt(args, "--max-duration-seconds", 120));
-        var choiceActions = GetOptions(args, "--choice-action");
+        RunStopReason.TurnsDone => "Complete",
+        RunStopReason.Condition => ConditionName(result.Detail),
+        RunStopReason.Recovery => "Recovery",
+        RunStopReason.NeedsChoice => "NeedsDecision",
+        RunStopReason.NeedsCombat => strategy.StopReason ?? "FightRoundLimitReached",
+        RunStopReason.Cancelled => "DeadlineReached",
+        _ => "GatewayStopped"
+    };
 
-        if (!HasFlag(args, "--execute"))
+    /// <summary>The stop condition that ended the run, from the library's detail text.</summary>
+    private static string ConditionName(string? detail) => detail switch
+    {
+        _ when detail?.StartsWith("Monster seen", StringComparison.Ordinal) == true => "MonsterSeen",
+        _ when detail?.StartsWith("Turtle Tamer", StringComparison.Ordinal) == true => "TurtleEncounter",
+        _ when detail?.StartsWith("Encounter '", StringComparison.Ordinal) == true => "EncounterTitle",
+        _ => "ConditionsSatisfied"
+    };
+
+    private static object StepDocument(Encounter encounter, string? unknownPagePath)
+    {
+        var monster = MonsterOf(encounter);
+        var kind = encounter switch
         {
-            WriteJson(new
-            {
-                command = "adventure choice-chain",
-                readOnly = true,
-                previewOnly = true,
-                executed = false,
-                approvalRequired = true,
-                runId,
-                role = role.ToString(),
-                location,
-                maxChoices,
-                maxDurationSeconds = maxDuration,
-                choiceActions,
-                note = "Preview only. Add --execute and --approval-token to submit allowlisted choice requests."
-            });
-            return 0;
-        }
-
-        var approvalToken = GetOption(args, "--approval-token");
-        if (string.IsNullOrWhiteSpace(approvalToken))
-            throw new ArgumentException("Live choice-chain execution requires --approval-token.");
-        if (!await AgentGuard.ApprovalTokenValidAsync(approvalToken).ConfigureAwait(false))
-            throw new ArgumentException("The supplied approval token does not match the stored approval token. Nothing was sent.");
-        var approval = new DelegateAdventureApprovalHook((_, _) =>
-            ValueTask.FromResult(AdventureApprovalDecision.Allow(approvalToken)));
-        var verification = new DelegateAdventureVerificationHook((context, _) =>
-            ValueTask.FromResult(context.Response.Accepted == true && context.Observation.Kind != AdventureEncounterKind.Unknown
-                ? AdventureVerificationResult.Success()
-                : AdventureVerificationResult.Failed("The live response was not a known, accepted choice encounter.")));
-
-        await using var session = await KoLAdventureSessionFactory.CreateAsync(
-            role, approval, verification, cancellationToken: CancellationToken.None).ConfigureAwait(false);
-        var allowlist = new AdventureActionAllowlist().AddAdventure(location);
-        foreach (var choice in choiceActions)
+            FightEncounter or FinishedFightEncounter => "Fight",
+            ChoiceEncounter => "Choice",
+            NonCombatEncounter => "NonCombat",
+            BlockedEncounter b => "Blocked:" + b.Reason,
+            _ => encounter.GetType().Name
+        };
+        return new
         {
-            var separator = choice.IndexOf(':');
-            if (separator <= 0 || separator == choice.Length - 1)
-                throw new ArgumentException("--choice-action expects CHOICE_ID:OPTION_ID.");
-            allowlist.AddChoiceOption(location, choice[..separator], choice[(separator + 1)..]);
-        }
+            status = kind,
+            requestId = (string?)null,
+            responseHash = (string?)null,
+            abortReason = encounter is BlockedEncounter blocked ? blocked.Reason.ToString() : null,
+            messages = encounter.Title is { } title ? new[] { title } : Array.Empty<string>(),
+            requiresRefresh = false,
+            complete = encounter is NonCombatEncounter or FinishedFightEncounter,
+            monster,
+            turtleMonster = IsTurtleMonster(monster) ? true : (bool?)null,
+            unknownPagePath
+        };
+    }
 
-        var result = await new BoundedChoiceChainRunner(session.Gateway).RunAsync(
-            runId,
-            allowlist,
-            new BoundedChoiceChainOptions
-            {
-                MaxChoices = maxChoices,
-                MaxDuration = TimeSpan.FromSeconds(maxDuration)
-            }).ConfigureAwait(false);
-        WriteJson(new
+    /// <summary>Monster of an open fight or of one KoL ended on the same page (auto-attack).</summary>
+    internal static string? MonsterOf(Encounter encounter) => encounter switch
+    {
+        FightEncounter f => f.MonsterName,
+        FinishedFightEncounter d => d.MonsterName,
+        _ => null
+    };
+
+    private static readonly Regex TurtleMonster = new(@"\b(turtles?|tortoises?|terrapins?)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>A fight against a turtle monster (only a marker; taming is never automated).</summary>
+    internal static bool IsTurtleMonster(string? monsterName) => !string.IsNullOrWhiteSpace(monsterName) && TurtleMonster.IsMatch(monsterName);
+
+    internal static object NeedsDecisionDocument(ChoiceEncounter choice, string runId, string location, AccountRole role, string? reason, string? continueCommand = null)
+        => new
         {
-            command = "adventure choice-chain",
-            readOnly = false,
-            previewOnly = false,
-            executed = true,
-            approvalRequired = true,
+            status = "NeedsDecision",
             runId,
             role = role.ToString(),
-            location,
-            stopReason = result.StopReason.ToString(),
-            steps = result.Steps.Select(step => new
-            {
-                status = step.Status.ToString(),
-                requestId = step.RequestId,
-                responseHash = step.Response?.ResponseHash,
-                abortReason = step.AbortReason?.ToString(),
-                nextAction = step.NextAction is null ? null : KernelActionDocument(step.NextAction)
-            }).ToArray()
-        });
-        return result.StopReason == BoundedChoiceChainStopReason.Aborted ? 3 : 0;
-    }
+            adventureId = location,
+            choiceId = choice.ChoiceId.ToString(CultureInfo.InvariantCulture),
+            title = choice.Title,
+            options = choice.Options.Select(o => new { number = o.Option, text = o.Text }).ToArray(),
+            reason,
+            instruction = "A choice adventure is open and needs the user's decision. Show the options to the user and ask which one to take; do not guess.",
+            resumeCommand = $"kolibri choice submit --role {role.ToString().ToLowerInvariant()} --choice {choice.ChoiceId} --option <N> --execute --approval-token <token>",
+            thenContinue = continueCommand
+        };
 
-    private static async Task<int> CombatCommandAsync(string[] args)
+    /// <summary>
+    /// When a run stops while a fight is still open (no usable fight action, round limit, HP floor), say so
+    /// and name the exact command that finishes it. Never a silent stop mid-fight.
+    /// </summary>
+    internal static object? FightStopDocument(string stopReason, bool leftoverFight, string[] args, string location, AccountRole role, int? snarfblat)
     {
-        if (args.Length == 0 || HasFlag(args, "--help") || IsHelp(args[0]))
-        {
-            PrintCombatHelp();
-            return 0;
-        }
-
-        return args[0].ToLowerInvariant() switch
-        {
-            "preview" or "inspect" => await CombatPreviewAsync(args[1..], manual: false),
-            "manual" or "step" => await CombatPreviewAsync(args[1..], manual: true),
-            "auto" or "autocombat" => await AutoCombatCommandAsync(args[1..]),
-            _ => Fail($"Unknown combat command: {args[0]}")
-        };
-    }
-
-    private static Task<int> CombatPreviewAsync(string[] args, bool manual)
-    {
-        var location = ReadOptionalAdventureId(args) ?? "preview";
-        var fixturePath = GetOption(args, "--fixture");
-        var fixture = fixturePath is null
-            ? null
-            : new KoLCombatObservationParser().Parse(
-                File.ReadAllText(fixturePath),
-                Uri.TryCreate(GetOption(args, "--uri"), UriKind.Absolute, out var fixtureUri) ? fixtureUri : null);
-        var round = Math.Max(1, ReadInt(args, "--round", fixture?.Round is > 0 ? fixture.Round : 1));
-        var actionId = GetOption(args, "--action-id")
-            ?? GetOption(args, "--action")
-            ?? "attack";
-        var kindOption = GetOption(args, "--kind");
-        var selectedId = GetOption(args, "--skill") ?? GetOption(args, "--item");
-        if (!string.IsNullOrWhiteSpace(selectedId)
-            && !actionId.Contains(':', StringComparison.Ordinal))
-            actionId = $"{kindOption ?? (GetOption(args, "--skill") is not null ? "skill" : "item")}:{selectedId}";
-        var encounter = GetOption(args, "--encounter");
-        var monster = GetOption(args, "--monster") ?? fixture?.MonsterName;
-        var allowlist = new AdventureActionAllowlist()
-            .AddAdventure(location)
-            .AddFightAction(location, actionId, encounter, round, monster);
-        var allowed = allowlist.TryGetFightAction(location, encounter, monster, round, out var action);
-        var fields = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["action"] = actionId,
-            ["round"] = round.ToString(CultureInfo.InvariantCulture)
-        };
-        if (!string.IsNullOrWhiteSpace(encounter)) fields["encounter"] = encounter;
-        if (!string.IsNullOrWhiteSpace(monster)) fields["monster"] = monster;
-
-        var combatId = GetOption(args, "--combat-id")
-            ?? GetOption(args, "--id")
-            ?? "preview";
-        var expectedHash = fixture?.ResponseHash ?? PreviewHash(args);
-        var selected = ParseManualCombatAction(actionId, kindOption, GetOption(args, "--quantity"));
-        if (fixture is not null && fixture.AvailableActions.Count > 0)
-            allowed &= fixture.AvailableActions.Any(candidate =>
-                candidate.Kind switch
-                {
-                    CombatActionKind.Attack => selected.Kind == ManualCombatActionKind.Attack,
-                    CombatActionKind.Skill => selected.Kind == ManualCombatActionKind.Skill
-                        && (string.IsNullOrWhiteSpace(candidate.Id)
-                            || string.Equals(candidate.Id, selected.Id, StringComparison.OrdinalIgnoreCase)),
-                    CombatActionKind.Item => selected.Kind == ManualCombatActionKind.Item
-                        && (string.IsNullOrWhiteSpace(candidate.Id)
-                            || string.Equals(candidate.Id, selected.Id, StringComparison.OrdinalIgnoreCase)),
-                    CombatActionKind.Run => selected.Kind == ManualCombatActionKind.Run,
-                    _ => false
-                });
-        var previewAbortReasons = new List<ManualCombatAbortReason>();
-        if (!allowed) previewAbortReasons.Add(ManualCombatAbortReason.ActionNotLegal);
-        if (fixture is not null && fixture.IsTerminal)
-            previewAbortReasons.Add(ManualCombatAbortReason.TerminalCombat);
-        var observation = new ManualCombatObservation
-        {
-            CombatId = combatId,
-            AdventureId = location,
-            MonsterName = monster,
-            MonsterId = fixture?.MonsterId,
-            Round = round,
-            PlayerHp = fixture?.PlayerHp ?? ReadInt(args, "--hp", 0),
-            PlayerMaxHp = fixture?.PlayerMaxHp ?? ReadInt(args, "--max-hp", 0),
-            PlayerMp = fixture?.PlayerMp ?? ReadInt(args, "--mp", 0),
-            PlayerMaxMp = fixture?.PlayerMaxMp ?? ReadInt(args, "--max-mp", 0),
-            EnemyHp = fixture?.EnemyHp ?? 0,
-            EnemyMaxHp = fixture?.EnemyMaxHp ?? 0,
-            EnemyMp = fixture?.EnemyMp ?? 0,
-            EnemyMaxMp = fixture?.EnemyMaxMp ?? 0,
-            ResponseHash = expectedHash,
-            Outcome = fixture is null ? ManualCombatOutcome.Active : MapOutcome(fixture.Outcome),
-            Message = fixture is null ? "Synthetic read-only combat observation." : null
-        }.Normalize();
-        var request = new ManualCombatRequest
-        {
-            CombatId = combatId,
-            AdventureId = location,
-            Action = selected,
-            ExpectedRound = round,
-            ExpectedResponseHash = expectedHash,
-            AccountId = GetOption(args, "--account") ?? "default"
-        }.Normalize();
-        request.Validate();
-        var preview = new ManualCombatPreview
-        {
-            OperationId = GetOption(args, "--operation-id") ?? $"preview-{Guid.NewGuid():N}",
-            Request = request,
-            Observation = observation,
-            CreatedAt = DateTimeOffset.UtcNow,
-            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5),
-            RequiresApproval = manual,
-            AbortReasons = previewAbortReasons,
-            Messages = new[] { "Preview only; no transport was invoked." }
-        };
-
-        WriteJson(new
-        {
-            command = manual ? "combat manual" : "combat preview",
-            mode = manual ? "manual" : "preview",
-            readOnly = true,
-            previewOnly = true,
-            mutating = false,
-            post = false,
-            executed = false,
-            approvalRequired = manual,
-            wouldPost = allowed && previewAbortReasons.Count == 0,
-            action = allowed && previewAbortReasons.Count == 0 ? CombatActionDocument(action) : null,
-            manualAction = ManualCombatActionDocument(selected),
-            preview = ManualPreviewDocument(preview),
-            observation = ManualObservationDocument(observation),
-            requestFields = fields,
-            allowlisted = allowed,
-            location,
-            encounter,
-            monster,
-            round,
-            safety = "No fight.php request is sent by this command."
-        });
-        return Task.FromResult(previewAbortReasons.Count == 0 ? 0 : 3);
-    }
-
-    private static ManualCombatAction ParseManualCombatAction(
-        string actionText,
-        string? kindText,
-        string? quantityText)
-    {
-        var quantity = int.TryParse(quantityText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
-            ? Math.Max(1, parsed)
-            : 1;
-        var value = actionText.Trim();
-        var separator = value.IndexOf(':');
-        var inferredKind = separator > 0 ? value[..separator] : value;
-        var id = separator > 0
-            ? value[(separator + 1)..]
-            : kindText is "skill" or "cast" or "item" or "use" or "useitem"
-                ? value
-                : null;
-        var kind = (kindText ?? inferredKind).Trim().ToLowerInvariant();
-        return kind switch
-        {
-            "attack" or "hit" => ManualCombatAction.Attack(),
-            "skill" or "cast" => ManualCombatAction.Skill(
-                string.IsNullOrWhiteSpace(id) ? throw new ArgumentException("Skill action needs an id (use --skill ID).") : id),
-            "item" or "use" or "useitem" => ManualCombatAction.Item(
-                string.IsNullOrWhiteSpace(id) ? throw new ArgumentException("Item action needs an id (use --item ID).") : id, quantity),
-            "run" or "flee" or "runaway" => ManualCombatAction.Run(),
-            _ => ManualCombatAction.Attack()
-        };
-    }
-
-    private static ManualCombatOutcome MapOutcome(CombatOutcome outcome)
-        => outcome switch
-        {
-            CombatOutcome.Victory => ManualCombatOutcome.Won,
-            CombatOutcome.Defeat => ManualCombatOutcome.Lost,
-            CombatOutcome.Fled => ManualCombatOutcome.Fled,
-            CombatOutcome.Ongoing => ManualCombatOutcome.Active,
-            _ => ManualCombatOutcome.Unknown
-        };
-
-    private static async Task<int> AutoCombatCommandAsync(string[] args)
-    {
-        if (args.Length > 0 && (IsHelp(args[0]) || HasFlag(args, "--help")))
-        {
-            PrintCombatHelp();
-            return 0;
-        }
-
-        if (args.Length > 0
-            && args[0] is "preview" or "run" or "inspect" or "step")
-            args = args[1..];
-
-        var policy = BuildAutoCombatPolicy(args);
-        var maxRounds = Math.Clamp(ReadInt(args, "--max-rounds", policy.Budget.MaxRounds), 1, 100);
-        var context = new AutoCombatContext
-        {
-            Round = 1,
-            Hp = Math.Max(0, ReadInt(args, "--hp", 100)),
-            MaxHp = Math.Max(0, ReadInt(args, "--max-hp", 100)),
-            Mp = Math.Max(0, ReadInt(args, "--mp", 0)),
-            MaxMp = Math.Max(0, ReadInt(args, "--max-mp", 0)),
-            Monster = GetOption(args, "--monster"),
-            Effects = ParseCsv(GetOption(args, "--effects")),
-            ActionsTaken = 0
-        };
-        var usage = new AutoCombatUsage();
-        var recoveryPlan = ReadRecoveryPlan(args);
-        var decisions = new List<object>();
-        for (var round = 1; round <= maxRounds; round++)
-        {
-            if (recoveryPlan is not null && !recoveryPlan.CanEnterCombat)
-            {
-                decisions.Add(new
-                {
-                    round,
-                    decision = (object?)null,
-                    wouldPost = false,
-                    stopReason = "RecoveryBlocked",
-                    recovery = recoveryPlan
-                });
-                break;
-            }
-            var snapshot = context with
-            {
-                Round = round,
-                ActionsTaken = usage.ActionsTaken,
-                SkillUses = usage.SkillUses,
-                ItemUses = usage.ItemUses,
-                RunAttempts = usage.RunAttempts,
-                ManualDecisions = usage.ManualDecisions,
-                RuleUses = usage.RuleUses
-            };
-            var decision = policy.Evaluate(snapshot, usage);
-            decisions.Add(new
-            {
-                round,
-                decision,
-                wouldPost = decision.IsAction && decision.Action.Kind is not AutoCombatActionKind.Manual and not AutoCombatActionKind.Abort
-            });
-            if (!decision.IsAction || decision.Action.Kind is AutoCombatActionKind.Run or AutoCombatActionKind.Abort)
-                break;
-            usage = usage with
-            {
-                ActionsTaken = usage.ActionsTaken + 1,
-                SkillUses = usage.SkillUses + (decision.Action.Kind == AutoCombatActionKind.Skill ? 1 : 0),
-                ItemUses = usage.ItemUses + (decision.Action.Kind == AutoCombatActionKind.Item ? 1 : 0),
-                RunAttempts = usage.RunAttempts + (decision.Action.Kind == AutoCombatActionKind.Run ? 1 : 0),
-                ManualDecisions = usage.ManualDecisions + (decision.Action.Kind == AutoCombatActionKind.Manual ? 1 : 0)
-            };
-        }
-
-        WriteJson(new
-        {
-            command = "autocombat",
-            mode = "dry-run",
-            readOnly = true,
-            previewOnly = true,
-            mutating = false,
-            post = false,
-            executed = false,
-            approvalRequired = true,
-            location = ReadOptionalAdventureId(args),
-            monster = context.Monster,
-            maxRounds,
-            policy,
-            context,
-            recovery = recoveryPlan,
-            decisions,
-            stopReason = decisions.Count == 0
-                ? "No decision was evaluated."
-                : recoveryPlan is not null && !recoveryPlan.CanEnterCombat
-                    ? "RecoveryBlocked"
-                    : null,
-            safety = "Combat execution is disabled; no fight.php request is sent."
-        });
-        await Task.CompletedTask;
-        return 0;
-    }
-
-    private static RecoveryPlan? ReadRecoveryPlan(string[] args)
-    {
-        var snapshotPath = GetOption(args, "--recovery-snapshot");
-        if (snapshotPath is null)
+        if (!(stopReason is "FightRoundLimitReached" or "HpBelowMinimum" or "UnknownFight" || leftoverFight))
             return null;
-        if (!File.Exists(snapshotPath))
-            throw new ArgumentException($"Recovery snapshot '{snapshotPath}' was not found.");
-        try
-        {
-            var snapshot = JsonSerializer.Deserialize<RecoverySnapshot>(
-                File.ReadAllText(snapshotPath), JsonOptions)
-                ?? throw new ArgumentException("Recovery snapshot is empty.");
-            var policyPath = GetOption(args, "--recovery-policy");
-            var policy = policyPath is null
-                ? new RecoveryPolicy()
-                : JsonSerializer.Deserialize<RecoveryPolicy>(File.ReadAllText(policyPath), JsonOptions)
-                    ?? throw new ArgumentException("Recovery policy is empty.");
-            return new RecoveryPlanner(policy).Plan(snapshot);
-        }
-        catch (JsonException exception)
-        {
-            throw new ArgumentException("Recovery snapshot or policy is not valid JSON.", exception);
-        }
-    }
 
-    private static AutoCombatPolicy BuildAutoCombatPolicy(string[] args)
-    {
-        var policyText = GetOption(args, "--policy");
-        var policyPath = GetOption(args, "--policy-file");
-        if (policyPath is not null)
-            policyText = File.ReadAllText(policyPath);
-        if (!string.IsNullOrWhiteSpace(policyText))
-            return policyText.TrimStart().StartsWith("{", StringComparison.Ordinal)
-                ? AutoCombatPolicy.FromJson(policyText)
-                : AutoCombatPolicy.Parse(policyText);
-
-        var rules = new List<AutoCombatRule>();
-        foreach (var skill in GetOptions(args, "--skill"))
-            rules.Add(new AutoCombatRule
-            {
-                Id = $"skill:{skill}",
-                When = new AutoCombatPredicate { MinMp = 1 },
-                Action = AutoCombatAction.Skill(skill, "CLI skill priority")
-            });
-        foreach (var item in GetOptions(args, "--item"))
-            rules.Add(new AutoCombatRule
-            {
-                Id = $"item:{item}",
-                When = AutoCombatPredicate.Any,
-                Action = AutoCombatAction.Item(item, "CLI item priority")
-            });
-        var fallback = HasFlag(args, "--manual-on-fallback")
-            ? AutoCombatAction.Manual("Manual review requested by CLI.")
-            : AutoCombatAction.Attack("Default bounded attack.");
-        return new AutoCombatPolicy
+        var finish = string.Join(' ', new[]
         {
-            Rules = rules,
-            DefaultAction = fallback,
-            Budget = new AutoCombatBudget
-            {
-                MaxRounds = Math.Clamp(ReadInt(args, "--max-rounds", 10), 1, 100),
-                MaxActions = Math.Clamp(ReadInt(args, "--max-actions", 10), 1, 100),
-                MaxSkillUses = Math.Max(0, ReadInt(args, "--max-skills", int.MaxValue)),
-                MaxItemUses = Math.Max(0, ReadInt(args, "--max-items", int.MaxValue))
-            }
+            "kolibri adventure run", "--location", Quote(location), "--role", role.ToString().ToLowerInvariant(),
+            snarfblat is > 0 ? $"--snarfblat {snarfblat.Value}" : "",
+            "--fight-action", DefaultFightAction, "--execute", "--approval-token", "<token>"
+        }.Where(x => x.Length > 0));
+        var why = stopReason switch
+        {
+            "FightRoundLimitReached" => "the fight round limit was reached",
+            "HpBelowMinimum" => "HP is below the configured minimum (or unknown)",
+            "UnknownFight" => "no fight action is configured for this fight (--no-auto-fight or a non-matching --fight-action)",
+            "TurtleEncounter" => "--stop-on-turtle stopped before the first fight action",
+            _ => "the run stopped before the fight ended"
+        };
+        return new
+        {
+            open = true,
+            message = $"A fight is still open on the account: {why}. It was not abandoned; finish it before anything else.",
+            finishCommand = finish,
+            note = "Add --max-fight-rounds N / --min-hp-percent N to change the bounds; the default fight action is 'attack'."
         };
     }
+
+    private static readonly string[] ContinueValueOptions =
+    {
+        "--combat-rules", "--combat-rules-file", "--recover-hp", "--recover-mp", "--max-fight-rounds", "--min-hp-percent", "--max-duration-seconds", "--max-turns", "--turns", "--conditions-file",
+        "--max-recovery-adventures"
+    };
+
+    /// <summary>The command that continues this run later: same location, snarfblat, rules and limits.</summary>
+    internal static string BuildContinueCommand(string[] args, string location, AccountRole role, int? snarfblat)
+    {
+        var parts = new List<string>
+        {
+            "kolibri adventure run", "--location", Quote(location), "--role", role.ToString().ToLowerInvariant()
+        };
+        if (snarfblat is > 0) parts.AddRange(new[] { "--snarfblat", snarfblat.Value.ToString(CultureInfo.InvariantCulture) });
+        foreach (var action in GetOptions(args, "--fight-action")) parts.AddRange(new[] { "--fight-action", Quote(action) });
+        foreach (var choice in GetOptions(args, "--choice-action")) parts.AddRange(new[] { "--choice-action", Quote(choice) });
+        foreach (var name in new[] { "--upkeep", "--stop-item", "--stop-monster", "--stop-title" })
+            foreach (var value in GetOptions(args, name)) parts.AddRange(new[] { name, Quote(value) });
+        foreach (var flag in new[] { "--no-auto-fight", "--stop-on-turtle", "--no-choice-defaults" })
+            if (HasFlag(args, flag)) parts.Add(flag);
+        foreach (var name in ContinueValueOptions)
+            if (GetOption(args, name) is { } value) parts.AddRange(new[] { name, Quote(value) });
+        parts.AddRange(new[] { "--execute", "--approval-token", "<token>" });
+        return string.Join(' ', parts);
+    }
+
+    private static string Quote(string value)
+        => value.Length > 0 && value.All(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or ':' or '=' or ',' or '/')
+            ? value : "\"" + value.Replace("\"", "\\\"") + "\"";
 
     private static string ReadAdventureId(string[] args)
-        => ReadOptionalAdventureId(args)
-            ?? throw new ArgumentException("--location LOCATION is required.");
-
-    private static string? ReadOptionalAdventureId(string[] args)
         => GetOption(args, "--location")
             ?? GetOption(args, "--adventure")
-            ?? Positionals(args).FirstOrDefault();
-
-    private static string? CheckpointPath(string[] args)
-        => GetOption(args, "--checkpoint") ?? GetOption(args, "--state");
-
-    private static AdventureCheckpoint ReadCheckpoint(string path)
-    {
-        if (!File.Exists(path))
-            throw new ArgumentException($"Checkpoint file '{path}' was not found.");
-        try
-        {
-            return JsonSerializer.Deserialize<AdventureCheckpoint>(File.ReadAllText(path), JsonOptions)
-                ?? throw new ArgumentException($"Checkpoint file '{path}' is empty.");
-        }
-        catch (JsonException exception)
-        {
-            throw new ArgumentException($"Checkpoint file '{path}' is not valid JSON.", exception);
-        }
-    }
+            ?? Positionals(args).FirstOrDefault()
+            ?? throw new ArgumentException("--location LOCATION is required.");
 
     private static T[] ReadJsonArray<T>(string path, string propertyName)
     {
-        using var document = ReadJsonDocument(path);
-        var element = document.RootElement.ValueKind == JsonValueKind.Array
-            ? document.RootElement
-            : document.RootElement.TryGetProperty(propertyName, out var nested) ? nested : default;
-        if (element.ValueKind != JsonValueKind.Array)
-            throw new ArgumentException($"{path} must be a JSON array or an object with '{propertyName}'.");
-        return element.Deserialize<T[]>(JsonOptions) ?? Array.Empty<T>();
-    }
-
-    private static T ReadJsonObject<T>(string path, string propertyName)
-    {
-        using var document = ReadJsonDocument(path);
-        var element = document.RootElement.ValueKind == JsonValueKind.Object
-            && document.RootElement.TryGetProperty(propertyName, out var nested) ? nested : document.RootElement;
-        return element.Deserialize<T>(JsonOptions)
-            ?? throw new ArgumentException($"{path} does not contain a valid {typeof(T).Name} object.");
-    }
-
-    private static JsonDocument ReadJsonDocument(string path)
-    {
         if (!File.Exists(path))
             throw new ArgumentException($"JSON file '{path}' was not found.");
-        try { return JsonDocument.Parse(File.ReadAllText(path)); }
+        JsonDocument document;
+        try { document = JsonDocument.Parse(File.ReadAllText(path)); }
         catch (JsonException exception) { throw new ArgumentException($"JSON file '{path}' is invalid.", exception); }
-    }
-
-    private static void SaveCheckpoint(string path, AdventureCheckpoint checkpoint)
-    {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(path));
-        if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
-        File.WriteAllText(path, JsonSerializer.Serialize(checkpoint, JsonOptions));
+        using (document)
+        {
+            var root = document.RootElement;
+            var element = root.ValueKind == JsonValueKind.Array ? root
+                : root.ValueKind == JsonValueKind.Object && root.TryGetProperty(propertyName, out var nested) ? nested : default;
+            if (element.ValueKind != JsonValueKind.Array)
+                throw new ArgumentException($"{path} must be a JSON array or an object with '{propertyName}'.");
+            return element.Deserialize<T[]>(JsonOptions) ?? Array.Empty<T>();
+        }
     }
 
     private static int ReadInt(string[] args, string name, int fallback)
@@ -983,11 +682,6 @@ internal static partial class KolibriCli
         => int.TryParse(GetOption(args, name), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
             ? value
             : null;
-
-    private static IReadOnlyList<string> ParseCsv(string? value)
-        => string.IsNullOrWhiteSpace(value)
-            ? Array.Empty<string>()
-            : value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     private static IReadOnlyList<string> Positionals(string[] args)
     {
@@ -1005,143 +699,25 @@ internal static partial class KolibriCli
         return values;
     }
 
-    private static string PreviewHash(string[] args)
-        => $"cli-preview:{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes(string.Join('\u001f', args)))).ToLowerInvariant()}";
-
-    private static object DecisionDocument(AdventureKernelDecision decision)
-        => new
-        {
-            phase = decision.State.Phase.ToString(),
-            stateKind = decision.State.StateKind.ToString(),
-            aborted = decision.IsAborted,
-            complete = decision.IsComplete,
-            requiresRefresh = decision.RequiresRefresh,
-            abortReason = decision.AbortReason?.ToString(),
-            action = decision.NextAction is null ? null : KernelActionDocument(decision.NextAction)
-        };
-
-    private static object KernelActionDocument(AdventureKernelAction action)
-        => action switch
-        {
-            AdventureFightAction fight => new
-            {
-                kind = action.Kind.ToString(),
-                adventureId = action.AdventureId,
-                actionId = fight.ActionId,
-                round = fight.Round,
-                encounterId = fight.EncounterId,
-                monsterId = fight.MonsterId
-            },
-            AdventureChoiceAction choice => new
-            {
-                kind = action.Kind.ToString(),
-                adventureId = action.AdventureId,
-                choiceId = choice.ChoiceId,
-                optionId = choice.OptionId,
-                encounterId = choice.EncounterId,
-                extraFields = choice.ExtraFields
-            },
-            _ => new { kind = action.Kind.ToString(), adventureId = action.AdventureId }
-        };
-
-    private static object CombatActionDocument(AdventureFightAction action)
-        => new
-        {
-            kind = "Fight",
-            actionId = action.ActionId,
-            round = action.Round,
-            adventureId = action.AdventureId,
-            encounterId = action.EncounterId,
-            monsterId = action.MonsterId
-        };
-
-    private static object ManualCombatActionDocument(ManualCombatAction action)
-        => new
-        {
-            kind = action.Kind.ToString(),
-            actionId = action.ActionId,
-            quantity = action.Quantity,
-            type = action.Type.ToString()
-        };
-
-    private static object ManualObservationDocument(ManualCombatObservation observation)
-        => new
-        {
-            combatId = observation.CombatId,
-            adventureId = observation.AdventureId,
-            monsterId = observation.MonsterId,
-            monsterName = observation.MonsterName,
-            round = observation.Round,
-            playerHp = observation.PlayerHp,
-            playerMaxHp = observation.PlayerMaxHp,
-            playerMp = observation.PlayerMp,
-            playerMaxMp = observation.PlayerMaxMp,
-            enemyHp = observation.EnemyHp,
-            enemyMaxHp = observation.EnemyMaxHp,
-            outcome = observation.Outcome.ToString(),
-            responseHash = observation.ResponseHash,
-            effects = observation.Effects,
-            availableActions = observation.AvailableActions.Select(ManualCombatActionDocument).ToArray()
-        };
-
-    private static object ManualPreviewDocument(ManualCombatPreview preview)
-        => new
-        {
-            operationId = preview.OperationId,
-            fingerprint = preview.Fingerprint,
-            createdAt = preview.CreatedAt,
-            expiresAt = preview.ExpiresAt,
-            requiresApproval = preview.RequiresApproval,
-            ready = preview.IsReady,
-            request = new
-            {
-                preview.Request.CombatId,
-                preview.Request.AdventureId,
-                action = ManualCombatActionDocument(preview.Request.Action),
-                preview.Request.ExpectedRound,
-                preview.Request.ExpectedResponseHash,
-                preview.Request.AccountId
-            },
-            abortReasons = preview.AbortReasons,
-            messages = preview.Messages
-        };
-
-    private static object EncounterDocument(AdventureEncounterState encounter)
-        => new
-        {
-            adventureId = encounter.AdventureId,
-            kind = encounter.Kind.ToString(),
-            location = encounter.Location,
-            choiceId = encounter.ChoiceId,
-            availableChoices = encounter.AvailableChoices,
-            canContinue = encounter.CanContinue,
-            fightRound = encounter.FightRound,
-            responseHash = encounter.ResponseHash,
-            retryCount = encounter.RetryCount,
-            advisories = encounter.Advisories,
-            extraFields = encounter.ExtraFields
-        };
-
     private static void PrintAdventureHelp()
     {
-        Console.WriteLine("  adventure locations [--location ID]                 read-only location catalog");
-        Console.WriteLine("  adventure start --location ID [--role main] [--run-id ID] [--checkpoint PATH]");
-        Console.WriteLine("  adventure inspect [--checkpoint PATH] [--location ID] [--fixture HTML]");
-        Console.WriteLine("  adventure step --location ID [--action attack] [--round N] [--checkpoint PATH]");
-        Console.WriteLine("  adventure bounded-preview --location ID [--conditions-file PATH] [--snapshot-file PATH]");
-        Console.WriteLine("  adventure run --location ID [--snarfblat N] [--execute --approval-token TOKEN] [--fight-action attack]");
-        Console.WriteLine("  adventure stop --run-id ID [--checkpoint PATH] [--reason TEXT]");
-        Console.WriteLine("  All adventure commands are previews; no adventure.php/fight.php/choice.php POST is sent.");
-    }
-
-    private static void PrintCombatHelp()
-    {
-        Console.WriteLine("  combat preview [--location ID] [--action attack] [--round N] [--monster NAME]");
-        Console.WriteLine("  combat inspect [--location ID] [--round N]                     preview encounter metadata");
-        Console.WriteLine("  combat manual [--location ID] --action ACTION [--round N]       one-step dry-run");
-        Console.WriteLine("  autocombat --dry-run [--location ID] [--max-rounds N] [--skill ID] [--item ID] [--recovery-snapshot FILE]");
-        Console.WriteLine("  autocombat --policy 'skill(123) -> attack' [--dry-run]");
-        Console.WriteLine("  Combat commands are preview-only; no fight.php POST is sent.");
+        Console.WriteLine("  adventure run --location ID [--snarfblat N] [--role main] [--max-turns N] [--execute --approval-token TOKEN]");
+        Console.WriteLine("      fights: default action 'attack' (override with --fight-action attack|run|skill:ID|item:ID, disable with --no-auto-fight),");
+        Console.WriteLine("      bounded by --max-fight-rounds N (30) and --min-hp-percent N (20); a fight left open is reported as openFight with the command to finish it");
+        Console.WriteLine("      choices: --choice-action CHOICE:OPTION plus the defaults of `choice policy`; an unknown choice stops with needsDecision (exit 4)");
+        Console.WriteLine("      farm flags: --combat-rules \"TEXT\" | --combat-rules-file PATH (instead of --fight-action; --min-hp-percent still applies),");
+        Console.WriteLine("      --recover-hp PCT:STEP[,STEP] --recover-mp PCT:STEP[,STEP] --upkeep EFFECT_ID:MINTURNS:STEP (repeatable); STEP = rest | item:ID|NAME | skill:ID|NAME,");
+        Console.WriteLine("      --max-recovery-adventures N (0): paid-rest budget on top of --max-turns. With no budget left, only rests shown as free are sent.");
+        Console.WriteLine("      --stop-item ID|NAME:N --stop-monster NAME --stop-title REGEX (repeatable), --stop-on-turtle (Turtle Tamer encounters are clicked through by default),");
+        Console.WriteLine("      --no-choice-defaults (built-in farm choices such as 1060 -> 2 are on by default)");
+        Console.WriteLine("      farm recipe: kolibri adventure run --location 439 --max-turns 50 --combat-rules \"attack\" --recover-hp 40:rest --stop-item knucklebone:200 --execute --approval-token TOKEN");
+        Console.WriteLine("  choice pending|submit|policy                         see `choice --help`");
+        Console.WriteLine("      start|begin are aliases of `adventure run`; bounded-preview|run-preview only accept preview options");
+        Console.WriteLine("  adventure inspect [--role main]                      the open fight/choice (read-only, exit 4 if one is open)");
+        Console.WriteLine("  adventure step --location ID [--snarfblat N] --execute --approval-token TOKEN   exactly one adventure, nothing resolved (alias: advance)");
+        Console.WriteLine("  adventure fight --action attack|run|skill:ID|item:ID[,ID2] [--until-end --max-rounds N --min-hp-percent N] --execute --approval-token TOKEN");
+        Console.WriteLine("      one round, or with --until-end the same action until the fight ends or a bound is reached (exit 4 = fight still open)");
+        Console.WriteLine("  adventure locations [--name TEXT] [--id N] [--limit N]   location catalog (no login, no request)");
+        Console.WriteLine("  adventure stop|abort|choice-chain: gone (exit 2, the message names the replacement)");
     }
 }

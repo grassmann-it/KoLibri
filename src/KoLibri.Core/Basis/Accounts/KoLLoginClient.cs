@@ -79,11 +79,20 @@ public sealed class KoLLoginClient
     private readonly SemaphoreSlim _requestGate = new(1, 1);
     private DateTimeOffset? _lastRequestAt;
 
+    private readonly Func<CookieContainer, HttpMessageHandler>? _handlerFactory;
+
     public KoLLoginClient(KoLLoginOptions? options = null)
     {
         _options = options ?? new KoLLoginOptions();
         _options.Validate();
     }
+
+    /// <summary>
+    /// For the KoLibri facade: <paramref name="handlerFactory"/> builds the whole handler chain (limiter
+    /// included) around the cookie container the login reads its session cookie from.
+    /// </summary>
+    internal KoLLoginClient(KoLLoginOptions? options, Func<CookieContainer, HttpMessageHandler>? handlerFactory)
+        : this(options) => _handlerFactory = handlerFactory;
 
     public async Task<KoLLoginResult> LoginAsync(
         string userName,
@@ -121,16 +130,17 @@ public sealed class KoLLoginClient
         CancellationToken cancellationToken)
     {
 
-        using var handler = new HttpClientHandler
+        var cookieJar = new CookieContainer();
+        using var handler = _handlerFactory?.Invoke(cookieJar) ?? new KoLRateLimitedHandler(new HttpClientHandler
         {
             UseCookies = true,
-            CookieContainer = new CookieContainer(),
+            CookieContainer = cookieJar,
             // Redirects are followed explicitly below so a Location header
             // cannot send login cookies to an untrusted host.
             AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.All
-        };
-        using var client = new HttpClient(new KoLRateLimitedHandler(handler))
+        });
+        using var client = new HttpClient(handler)
         {
             BaseAddress = _options.BaseUri,
             Timeout = _options.Timeout
@@ -147,7 +157,7 @@ public sealed class KoLLoginClient
             if (KoLHtmlResponseClassifier.Classify(loginPage) == KoLHtmlResponseKind.Empty)
                 throw new KoLLoginException(KoLLoginFailureReason.InvalidResponse, "KoL returned an empty login page.");
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             throw new KoLLoginException(KoLLoginFailureReason.Network, "KoL login page could not be reached.", exception);
         }
@@ -180,17 +190,18 @@ public sealed class KoLLoginClient
             form["secure"] = "0";
         }
 
-        HttpResponseMessage loginResponse;
+        HttpResponseMessage response;
         try
         {
             using var content = new FormUrlEncodedContent(form);
-            loginResponse = await PostFollowingRedirectsAsync(client, loginUri, content, cancellationToken).ConfigureAwait(false);
+            response = await PostFollowingRedirectsAsync(client, loginUri, content, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             throw new KoLLoginException(KoLLoginFailureReason.Network, "KoL login request failed.", exception);
         }
 
+        using var loginResponse = response;
         var finalUri = loginResponse.RequestMessage?.RequestUri ?? loginUri;
         _options.Security.EnsureResponseUri(loginUri, finalUri);
         var finalPath = finalUri.AbsolutePath;
@@ -202,9 +213,8 @@ public sealed class KoLLoginClient
         {
             loginBody = await loginResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
-            loginResponse.Dispose();
             throw new KoLLoginException(KoLLoginFailureReason.Network, "KoL login response could not be read.", exception);
         }
 
@@ -216,15 +226,11 @@ public sealed class KoLLoginClient
         {
             throw new KoLLoginException(KoLLoginFailureReason.InvalidResponse, "KoL returned an unexpected login response.", exception);
         }
-        finally
-        {
-            loginResponse.Dispose();
-        }
 
         if (KoLHtmlResponseClassifier.Classify(loginBody) == KoLHtmlResponseKind.Empty)
             throw new KoLLoginException(KoLLoginFailureReason.InvalidResponse, "KoL returned an empty login response.");
 
-        var cookies = handler.CookieContainer.GetCookies(_options.BaseUri)
+        var cookies = cookieJar.GetCookies(_options.BaseUri)
             .Cast<Cookie>()
             .Where(cookie => !string.IsNullOrWhiteSpace(cookie.Value))
             .ToArray();
@@ -303,13 +309,14 @@ public sealed class KoLLoginClient
             AutomaticDecompression = DecompressionMethods.All
         };
         // Allowlist is outermost: a foreign target is refused before any wait or send.
-        var client = new HttpClient(new KoLAllowlistHandler(new KoLRateLimitedHandler(handler), policy))
+        var client = new HttpClient(new KoLAllowlistHandler(new KoLRateLimitedHandler(handler), policy, markDispatched: false))
         {
             BaseAddress = baseUri,
             Timeout = timeout ?? TimeSpan.FromSeconds(30)
         };
         client.DefaultRequestHeaders.UserAgent.ParseAdd(userAgent ?? credentials.UserAgent ?? KoLUserAgent.LegacyValue);
         client.DefaultRequestHeaders.TryAddWithoutValidation("Cookie", credentials.CookieHeader);
+        KoLAllowlistHandler.MarkTrusted(client);
         return client;
     }
 

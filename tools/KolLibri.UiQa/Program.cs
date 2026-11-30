@@ -5,9 +5,10 @@ using Avalonia.Interactivity;
 using Avalonia.Media.Imaging;
 using Avalonia.Styling;
 using Avalonia.Threading;
-using KoLibri.Core.Basis;
-using KoLibri.Core.Markt;
+using Avalonia.VisualTree;
+using KoLibri;
 using KoLibri.Desktop;
+using KoLibri.Extras;
 
 // Offline: in-memory accounts (no stored session, no network), a temp settings file, fixture data.
 if (Environment.GetEnvironmentVariable("KOLIBRI_QA_XVFB") != "1")
@@ -24,7 +25,7 @@ var thread = new Thread(() =>
 {
     try
     {
-        AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
+        EmbeddedBrowserBackend.Initialize(AppBuilder.Configure<App>().UsePlatformDetect()).SetupWithoutStarting();
         using var stop = new CancellationTokenSource();
         Dispatcher.UIThread.Post(async () =>
         {
@@ -50,9 +51,17 @@ async Task RunAsync()
         {
             var theme = dark ? "dark" : "light";
             var settings = new DesktopSettingsStore(Path.Combine(tmp.FullName, $"s-{w}-{theme}.json"));
-            var window = new MainWindow(null, tmp.FullName,
-                new AccountSessionManager(new InMemoryAccountStore(), new InMemorySecretStore()),
-                null, settings, applySettingsToLimiters: false)
+            // No stored account and an offline-only handler: the window can never reach KoL.
+            var store = new InMemoryAccountStore();
+            var offline = new NoNetwork();
+            var accounts = new DesktopAccounts(new KolibriOptions
+            {
+                AccountStore = store,
+                StateDirectory = tmp.FullName,
+                HttpHandler = offline,
+                AutoReconnect = () => false
+            });
+            var window = new MainWindow(null, tmp.FullName, accounts, settings)
             { Width = w, Height = h };
             Application.Current!.RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light;
             window.Show();
@@ -60,38 +69,179 @@ async Task RunAsync()
             Application.Current.RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light;
             string P(string n) => $"{w}-{theme}-{n}";
             var set = (string name) => !(only is not null && !name.Contains(only));
+            CheckPrimaryNavigation(window);
 
             SeedFixtures(window);
             if (set("settings-signin")) Shot(window, P("settings-signin"));
-            await Section(window, "NavAdventure"); Shot(window, P("adventures"));
-            await Section(window, "NavInventory"); SeedFixtures(window); await Pump(500); Shot(window, P("inventory-items"));
-            foreach (var v in new[] { "Gear", "Skills" })
+            var pickerScenarios = new[] { "picker-empty", "picker-skel", "picker-christmas", "picker-show-all", "picker-access", "picker-favorites" };
+            if (set("adventures") || set("adventures-choice") || pickerScenarios.Any(set))
+                await Section(window, "NavAdventure");
+            Shot(window, P("adventures"));
+            if (pickerScenarios.Any(set))
             {
-                Click(window, $"InvView{v}"); await Pump(400); Shot(window, P($"inventory-{v.ToLower()}"));
+                var picker = Priv<LocationPickerViewModel?>(window, "_locationPicker")
+                    ?? throw new InvalidOperationException("The location picker did not load.");
+                var search = window.FindControl<TextBox>("EncounterFilterBox")!;
+                var showAll = window.FindControl<CheckBox>("LocationPickerShowAll")!;
+                var list = window.FindControl<ListBox>("EncounterLocationsGrid")!;
+                Shot(window, P("picker-empty"));
+                search.Text = "skel"; await Pump(400); Shot(window, P("picker-skel"));
+                search.Text = "Christmas";
+                await Pump(400);
+                list.ScrollIntoView(picker.Entries.Last(entry => entry.IsHeader));
+                await Pump(400); Shot(window, P("picker-christmas"));
+                search.Text = "";
+                showAll.IsChecked = true;
+                await Pump(400);
+                if (!picker.ShowAllLocations || picker.Entries.Last().Section != LocationPickerViewModel.ArchiveSection)
+                    throw new InvalidOperationException("Show all did not reveal the archive.");
+                picker.Move(-1);
+                await Pump(400); Shot(window, P("picker-show-all"));
+                showAll.IsChecked = false;
+                search.Text = "speakeasy"; await Pump(400); Shot(window, P("picker-access"));
+                search.Text = "";
+                foreach (var id in new[] { "adventure=439:The Skeleton Store", "adventure=264:The Defiled Nook" })
+                    picker.ToggleFavorite(id);
+                foreach (var id in new[] { "adventure=15:The Spooky Forest", "adventure=439:The Skeleton Store" })
+                    picker.MarkUsed(id);
+                picker.Select("adventure=439:The Skeleton Store");
+                picker.SetAccess(264, false, "The Cyrpt is not open yet.");
+                await Pump(400);
+                list.ScrollIntoView(0);
+                await Pump(400); Shot(window, P("picker-favorites"));
             }
-            Click(window, "InvViewItems");
-            await Section(window, "NavMall"); Shot(window, P("mall-empty"));
-            await SeedMallResults(window); await Pump(500); Shot(window, P("mall-results"));
-            await Section(window, "NavDaily"); Shot(window, P("daily"));
-            await Section(window, "NavCommunication"); Shot(window, P("chat-mail"));
-            await Section(window, "NavSettings"); Shot(window, P("settings"));
-            window.FindControl<Expander>("SessionLogExpander")!.IsExpanded = true;
-            await Pump(400); Shot(window, P("settings-session-log"));
-            await Section(window, "NavMall");
-            Shot(window, P("mall-session-log"));
-            window.FindControl<Expander>("SessionLogExpander")!.IsExpanded = false;
+            if (w == 1280 && !dark && set("adventures-choice"))
+            {
+                window.ShowDecisionForQa(new NeedsDecisionInfo
+                {
+                    RunId = "qa", ChoiceId = "1003", Title = "A Turtle Tamer appears",
+                    Options = new[] { new ChoiceOptionInfo(1, "Help the turtle"),
+                        new ChoiceOptionInfo(2, "Leave it alone") },
+                    Reason = "No choice policy answers this choice. Pick an option."
+                });
+                await Pump(400); Shot(window, P("adventures-choice"));
+            }
+            if (set("inventory-items") || set("inventory-gear") || set("inventory-skills") || set("charpane-skills"))
+            {
+                await Section(window, "NavInventory"); SeedFixtures(window); await Pump(500); Shot(window, P("inventory-items"));
+                Click(window, "InvViewGear"); await Pump(400); Shot(window, P("inventory-gear"));
+                Click(window, "InvViewSkills"); await Pump(400);
+                var skills = window.FindControl<ListBox>("SkillList")!;
+                var message = window.FindControl<TextBlock>("SkillListMessage")!;
+                if (skills.Items.Count != 0 || !message.IsEffectivelyVisible || message.Text != "Sign in to see your skills")
+                    throw new InvalidOperationException("Signed-out Inventory Skills must show the sign-in prompt.");
+                Shot(window, P("inventory-skills-signed-out"));
+                SeedCharpane(window, withSkills: true);
+                await Pump(300);
+                if (!skills.Items.OfType<SkillRow>().Select(skill => skill.Name).SequenceEqual(["Cannelloni Cocoon", "The Ode to Booze"])
+                    || message.IsVisible)
+                    throw new InvalidOperationException("Inventory Skills must show the fixture character's castable skills.");
+                Shot(window, P("inventory-skills")); Shot(window, P("charpane-skills"));
+                Click(window, "InvViewItems");
+            }
+            else SeedCharpane(window);
+            if (set("mall-empty") || set("mall-results") || set("mall-clover") || set("mall-queued-buys"))
+            {
+                await Section(window, "NavMall"); Shot(window, P("mall-empty"));
+                if (set("mall-results")) { await SeedMallResults(window); await Pump(500); Shot(window, P("mall-results")); }
+                if (set("mall-clover")) { await SeedCloverResults(window); await Pump(500); Shot(window, P("mall-clover")); }
+                if (set("mall-queued-buys"))
+                {
+                    await SeedQueuedBuys(window); await Pump(900);
+                    var mall = window.FindControl<MallSearchView>("MallSearch")!;
+                    CheckTextFits(mall.FindControl<TextBlock>("UnclearPurchasesText")!, mustWrap: w == 820);
+                    Shot(window, P("mall-queued-buys"));
+                }
+            }
+            if (set("daily") || set("daily-stale") || set("daily-invalid-cargo"))
+            {
+                await Section(window, "NavDaily");
+                if (set("daily"))
+                {
+                    var snapshot = window.FindControl<TextBlock>("DailySnapshotText")!;
+                    var summary = window.FindControl<TextBlock>("DailySummaryText")!;
+                    if (!snapshot.IsEffectivelyVisible || snapshot.Text != "Sign in to load today's steps." || summary.IsVisible)
+                        throw new InvalidOperationException("Signed-out Daily must show the sign-in prompt.");
+                    Shot(window, P("daily-signed-out"));
+                    SeedDaily(window, stale: false); await Pump(400);
+                    if (snapshot.IsVisible || summary.Text != "3 open · 3 done")
+                        throw new InvalidOperationException("Populated Daily fixtures must replace the empty messages.");
+                    Shot(window, P("daily"));
+                }
+                SeedDaily(window, stale: true); await Pump(400); Shot(window, P("daily-stale"));
+                SeedDaily(window, stale: false);
+                await CheckDailyOptions(window, settings);
+                if (set("daily-invalid-cargo"))
+                {
+                    window.FindControl<TextBox>("DailyCargoPockets")!.Text = "abc";
+                    await Pump(400);
+                    var error = window.FindControl<TextBlock>("DailyItemError")!;
+                    if (!error.IsVisible || settings.Load().DailyCargoPockets != "621,484")
+                        throw new InvalidOperationException("Invalid Cargo pockets must show an error and keep the last saved list.");
+                    var scroll = window.FindControl<ScrollViewer>("PageScroll")!;
+                    var errorPosition = error.TranslatePoint(new Point(), scroll);
+                    if (errorPosition is not { } at || at.Y < -1 || at.Y + error.Bounds.Height > scroll.Viewport.Height + 1)
+                        throw new InvalidOperationException("Invalid Cargo input must bring the entire error into the page viewport.");
+                    var action = window.FindControl<ListBox>("DailyRows")!.GetVisualDescendants().OfType<TextBlock>()
+                        .Single(text => text.Text == "Pocket 4: onyx knight");
+                    CheckTextFits(action, mustWrap: false);
+                    Shot(window, P("daily-invalid-cargo"));
+                }
+            }
+            if (set("chat-mail")) { await Section(window, "NavCommunication"); Shot(window, P("chat-mail")); }
+            if (set("browser") || set("browser-opening") || set("browser-error") || set("browser-system"))
+            {
+                await Section(window, "NavBrowser"); await Pump(600); Shot(window, P("browser"));
+                if (w == 1280 && !dark)
+                {
+                    var browser = window.FindControl<BrowserView>("BrowserPanel")!;
+                    foreach (var state in new[] { "opening", "error", "system" })
+                    {
+                        browser.ShowStateForQa(state); await Pump(300); Shot(window, P("browser-" + state));
+                    }
+                    await CheckBrowserResize(window, browser);
+                    if (only == "browser" && OperatingSystem.IsLinux() &&
+                        BrowserModePolicy.Current() == BrowserMode.Embedded)
+                        await CheckGtkBrowser(browser, store, offline);
+                }
+            }
+            if (set("settings") || set("settings-session-log") || set("help") || set("settings-daily")
+                || set("settings-combat") || set("settings-combat-farm"))
+            {
+                await Section(window, "NavSettings"); Shot(window, P("settings"));
+                if (set("settings-session-log"))
+                {
+                    var qaLog = Priv<SessionLogViewModel>(window, "_log");
+                    qaLog.RoleProvider = () => "Main"; qaLog.Purchase("Purchased 1 × hot wing at 1,200 Meat");
+                    qaLog.Purchase("Purchased 1 × hot wing at 1,200 Meat");
+                    qaLog.RoleProvider = () => "Mallbot"; qaLog.Error("Mall search failed: KoL did not answer.");
+                    window.FindControl<Expander>("SessionLogExpander")!.IsExpanded = true;
+                    await Pump(400); Shot(window, P("settings-session-log"));
+                }
+                if (set("help"))
+                {
+                    window.ShowShortcutHelpForQa(); await Pump(300); Shot(window, P("help"));
+                    window.FindControl<Border>("ShortcutHelpOverlay")!.IsVisible = false;
+                }
+                if (set("settings-daily")) { await SeedSettingsDaily(window); Shot(window, P("settings-daily")); }
+                if (set("settings-combat") || set("settings-combat-farm"))
+                {
+                    await SeedSettingsCombat(window, "CombatSection"); Shot(window, P("settings-combat"));
+                    await SeedSettingsCombat(window, "CombatFarmCard"); Shot(window, P("settings-combat-farm"));
+                    window.FindControl<Expander>("CombatExpander")!.IsExpanded = false;
+                }
+            }
+            if (set("mall-session-log"))
+            {
+                window.FindControl<Expander>("SessionLogExpander")!.IsExpanded = true;
+                await Section(window, "NavMall"); Shot(window, P("mall-session-log"));
+                window.FindControl<Expander>("SessionLogExpander")!.IsExpanded = false;
+            }
 
-            if (w == 1280)
+            if (w == 1280 && set("buy-dialog"))
             {
                 var dialog = new MallPurchaseDialog(
-                    new MallPurchasePromptContext("Mallbot", FixtureOffers()[0], 5),
-                    (q, _) => Task.FromResult(new DesktopMallPurchasePreview
-                    {
-                        ActionId = "qa", Role = "Mallbot", ItemId = "1", ShopId = "100", Quantity = q,
-                        RequestedUnitPrice = 1200, UnitPrice = 1200, TotalPrice = 1200L * q, Meat = 50000,
-                        RemainingDailyBudget = 20000, RemainingPurchaseBudget = 20000,
-                        Problems = Array.Empty<MallPurchaseAbortReason>(), Messages = Array.Empty<string>()
-                    }));
+                    new MallPurchasePromptContext("Mallbot", FixtureOffers()[2], 3, 20_000, 3_500));
                 dialog.Show(window);
                 await Pump(800);
                 Shot(dialog, P("buy-dialog"));
@@ -104,6 +254,116 @@ async Task RunAsync()
     finally { try { tmp.Delete(true); } catch { } }
 }
 
+static void CheckPrimaryNavigation(MainWindow window)
+{
+    var buttons = new[] { "NavAdventure", "NavInventory", "NavMall", "NavDaily" }
+        .Select(name => window.FindControl<Button>(name)!).ToArray();
+    var first = buttons[0].TranslatePoint(new Point(), window);
+    if (first is null || buttons.Any(button => button.TranslatePoint(new Point(), window) is not { } at ||
+        Math.Abs(at.Y - first.Value.Y) > 1 || at.X + button.Bounds.Width > window.ClientSize.Width))
+        throw new InvalidOperationException("The primary navigation must fit on one row.");
+}
+
+static void CheckTextFits(TextBlock text, bool mustWrap)
+{
+    var layout = text.TextLayout;
+    if (!text.IsEffectivelyVisible || layout.Width > text.Bounds.Width + 1 || layout.Height > text.Bounds.Height + 1 ||
+        layout.TextLines.Sum(line => line.Length) < text.Text?.Length || (mustWrap && layout.TextLines.Count < 2))
+        throw new InvalidOperationException($"Text does not fit {text.Bounds.Size} in {layout.TextLines.Count} line(s) ({layout.Width}×{layout.Height}): {text.Text}");
+}
+
+static async Task CheckDailyOptions(MainWindow window, DesktopSettingsStore settings)
+{
+    var mode = window.FindControl<ComboBox>("DailyCargoMode")!;
+    var pockets = window.FindControl<TextBox>("DailyCargoPockets")!;
+    var chess = window.FindControl<CheckBox>("DailyPlayChess")!;
+    if (pockets.IsEnabled) throw new InvalidOperationException("Cargo pockets must be disabled in automatic mode.");
+    mode.SelectedIndex = 1;
+    pockets.Text = "621,484";
+    chess.IsChecked = true;
+    await Pump(300);
+    var saved = settings.Load();
+    if (!pockets.IsEnabled || saved.DailyCargoMode != "list" || saved.DailyCargoPockets != "621,484" || !saved.DailyPlayChess)
+        throw new InvalidOperationException("Daily options did not apply without running the routine.");
+}
+
+static async Task CheckGtkBrowser(BrowserView browser, InMemoryAccountStore store, NoNetwork offline)
+{
+    if (File.ReadLines("/proc/self/maps").Any(line => line.Contains("libwebkit2gtk", StringComparison.Ordinal)))
+        throw new InvalidOperationException("WebKitGTK was loaded before the browser needed it.");
+
+    var account = new Account(new AccountId(DesktopAccounts.IdOf(AccountRole.Main)), "Offline browser", 1, null, []);
+    await store.SaveAsync(new AccountRecord(account, "PHPSESSID=offline", null, DateTimeOffset.UtcNow.AddHours(1)), default);
+    offline.ServeBrowser = true;
+    await browser.OpenAsync();
+    await WaitForAsync(() => Priv<bool>(browser, "_navigated") && offline.BrowserLoads >= 1);
+
+    var firstView = Priv<IEmbeddedBrowser>(browser, "_web");
+    await browser.OpenAsync(forceRefresh: true);
+    await WaitForAsync(() => offline.BrowserLoads >= 2);
+    if (firstView.AllowNavigation("file:///offline") ||
+        firstView.AllowNavigation("https://example.invalid/first") ||
+        firstView.AllowNavigation("https://example.invalid/second"))
+        throw new InvalidOperationException("An external navigation bypassed relay policy.");
+    await WaitForAsync(() => Priv<Window?>(browser, "_externalDialog") is not null);
+    var dialog = Priv<Window>(browser, "_externalDialog");
+    if (dialog.GetVisualDescendants().OfType<Button>().Count(button => button.IsCancel && Equals(button.Content, "Stay here")) != 1)
+        throw new InvalidOperationException("The external-link dialog needs a cancel action.");
+    dialog.Close();
+    await Pump(150);
+    if (Priv<Window?>(browser, "_externalDialog") is not null)
+        throw new InvalidOperationException("External navigations opened multiple prompts.");
+
+    browser.StopForLogin();
+    if (Priv<IEmbeddedBrowser?>(browser, "_web") is not null)
+        throw new InvalidOperationException("Re-login left a native browser attached.");
+    await browser.OpenAsync();
+    await WaitForAsync(() => Priv<bool>(browser, "_navigated") && offline.BrowserLoads >= 3);
+    if (ReferenceEquals(firstView, Priv<IEmbeddedBrowser>(browser, "_web")))
+        throw new InvalidOperationException("Re-login reused the previous browser view.");
+    Console.WriteLine("Browser lifecycle: deferred GTK, refreshed, single external prompt, recreated after re-login.");
+}
+
+static async Task WaitForAsync(Func<bool> condition)
+{
+    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+    while (!condition()) await Task.Delay(50, limit.Token);
+}
+
+static async Task CheckBrowserResize(MainWindow window, BrowserView browser)
+{
+    var original = browser.Bounds.Height;
+    window.Height -= 100;
+    await Pump(150);
+    var smaller = browser.Bounds.Height;
+    var log = window.FindControl<Expander>("SessionLogExpander")!;
+    log.IsExpanded = true;
+    await Pump(150);
+    if (smaller >= original || browser.Bounds.Height >= smaller)
+        throw new InvalidOperationException("The browser did not resize with its window and log.");
+    log.IsExpanded = false;
+}
+
+static void SeedCharpane(MainWindow w, bool withSkills = false)
+{
+    var now = DateTimeOffset.UtcNow;
+    var status = new Status("QA Tester", 13, 2345678, 87, now)
+    {
+        Hp = 120, MaxHp = 200, Mp = 85, MaxMp = 150,
+        Fullness = new global::KoLibri.OrganState(5, null), Inebriety = new global::KoLibri.OrganState(3, null), Spleen = new global::KoLibri.OrganState(7, null),
+        FamiliarId = 9, FamiliarWeight = 20,
+        Effects = [new(71, "Ode to Booze", 14), new(0, "Ur-Kel's Aria of Annoyance", 120), new(0, "Polka of Plenty", 1)]
+    };
+    var charpane = CharpaneState.FromStatus(status, "Main", now);
+    if (withSkills)
+    {
+        typeof(Status).GetProperty("Skills", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(status,
+            new[] { "Cannelloni Cocoon", "The Ode to Booze", "%fn, sing a song of my prowess" });
+        typeof(MainWindow).GetMethod("ShowCharpane", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(w, [charpane, status]);
+    }
+    else w.FindControl<CharpaneView>("CharacterPane")!.Show(charpane);
+}
+
 static async Task Pump(int ms) => await Task.Delay(ms);
 
 async Task Section(MainWindow w, string nav) { Click(w, nav); await Pump(700); }
@@ -113,6 +373,7 @@ static void Click(MainWindow w, string name)
 
 void Shot(TopLevel t, string name)
 {
+    if (only is not null && !name.Contains(only, StringComparison.Ordinal)) return;
     Dispatcher.UIThread.RunJobs();
     var size = t.ClientSize;
     var scaling = 1.0;
@@ -139,16 +400,99 @@ static MallOfferRow Row(int rank, string item, long price, int? stock) => new()
 
 static void SeedFixtures(MainWindow w)
 {
-    // Real KoLmafia ids: hot wing, seal-clubbing club, meat paste, disco ball, Knob Goblin harem veil.
-    string[] ItemIds = { "471", "1", "25", "10", "306" };
+    // Real KoLmafia ids and flags; the inventory classifies them from the catalog, so the flags here
+    // only mirror the catalog: hot wing (food, t d), Sir Schlitz (booze), moxie weed (spleen),
+    // tamarind gum (potion), seal-clubbing club, Knob Goblin harem veil (hat), action figure body (quest, q), meat paste.
+    var items = new (string Id, string Name, int Qty, string[] Flags)[]
+    {
+        ("471", "hot wing", 12, new[] { "t", "d" }), ("41", "ice-cold Sir Schlitz", 3, new[] { "t", "d" }),
+        ("14", "moxie weed", 4, new[] { "t", "d" }), ("297", "tamarind-flavored chewing gum", 2, new[] { "t", "d" }),
+        ("1", "seal-clubbing club", 1, new[] { "t", "d" }), ("306", "Knob Goblin harem veil", 1, new[] { "t", "d" }),
+        ("63", "action figure body", 1, new[] { "q" }), ("25", "meat paste", 340, new[] { "t", "d" })
+    };
     var inv = Priv<InventoryViewModel>(w, "_inventory");
-    var items = new[] { ("hot wing", 12, new[] { "t", "d" }), ("seal-clubbing club", 1, new[] { "t", "d" }),
-        ("Meat paste", 340, new[] { "t", "d" }), ("disco ball", 2, new[] { "t", "d" }), ("Knob Goblin harem veil", 1, new[] { "t", "d" }) };
     inv.ApplySnapshot(items.Select((i, n) => new DesktopInventoryItem
     {
-        ItemId = ItemIds[n], Name = i.Item1, Quantity = i.Item2, AccessFlags = i.Item3,
+        ItemId = i.Id, Name = i.Name, Quantity = i.Qty, AccessFlags = i.Flags,
         Uses = new[] { "Use", "Autosell" }, CheapestMallPrice = 100 * (n + 1)
     }).ToList(), DateTimeOffset.Now);
+    inv.Organs = new KoLibri.Desktop.OrganState(3, 2, 5);
+    inv.SelectedItem = inv.Items.First(i => i.Name == "hot wing");
+    inv.ActionResult = "Ate 2 × hot wing; 10 left. " + inv.OrganSummary;
+}
+
+async Task SeedCloverResults(MainWindow w)
+{
+    var search = w.FindControl<MallSearchView>("MallSearch")!;
+    var model = new MallSearchViewModel(new FixtureBackend(FixtureOffers().Select((r, i) => r with { UnitPrice = 25_500 + i * 1_200 }).ToList()));
+    model.PurchaseRequest = new AllowAll();
+    model.CloverThreshold = () => 27_000;
+    search.Attach(model, Priv<LiveMallViewModel>(w, "_mall"));
+    await model.SearchCloverAsync();
+}
+
+static void SeedDaily(MainWindow w, bool stale)
+{
+    var daily = Priv<DailyBriefingViewModel>(w, "_daily");
+    daily.Steps.Clear();
+    if (!stale)
+        foreach (var r in new[]
+        {
+            new DailyStepRow(DailyStepKind.Adventures, "Adventure target", "Knucklebones 1,621 / 100 · target reached", "done", "Plan", true),
+            new DailyStepRow(DailyStepKind.LuckyEgg, "Eat Lucky Surprise Egg", "3 in the inventory (item 995)", "open", "Run", true),
+            new DailyStepRow(DailyStepKind.FreeRests, "Free rests", "Up to 5 rests; stops at the first rest that costs adventures", "open", "Run", true),
+            new DailyStepRow(DailyStepKind.Booze, "Booze", "No booze chosen. Pick them in Settings.", "blocked", "Run", false, "Choose booze in Settings first."),
+            new DailyStepRow(DailyStepKind.Spleen, "Spleen", "Fixture spleen item × 1 · spleen 4", "skipped", "Run", false, "Skipped for today."),
+            new DailyStepRow(DailyStepKind.CloverCheck, "Clover check", "No 11-leaf clovers in the inventory", "open", "Check", true),
+        }) daily.Steps.Add(r);
+    daily.Rows.Clear();
+    if (!stale)
+        foreach (var (surface, action, detail, state) in new[]
+        {
+            ("Toaster", "Use the cheap toaster", "One free toast per day.", "open"),
+            ("VIP Lounge", "Deluxe Mr. Klaw (3x)", "3 of 3 free pulls left.", "open"),
+            ("Cargo Shorts", "Empty one pocket", "Pick the first full pocket in this list: 621 (917 Meat), 484 (872 Meat)", "open"),
+            ("Cargo #1", "Pocket 4: onyx knight", "1 × 25,000 = 25,000 Meat (Pricegun)", "chosen"),
+            ("Cargo #2", "Pocket 621: 917 Meat", "917 × 1 = 917 Meat (fixed Meat)", "candidate"),
+            ("Chess set", "Play one game (opt-in)", "Optional. A loss costs 10 adventures.", "skipped"),
+        }) daily.Rows.Add(new DailyBriefingRow { Surface = surface, Description = action, Detail = detail, State = state });
+    typeof(DailyBriefingViewModel).GetProperty(nameof(DailyBriefingViewModel.SessionStale))!.SetValue(daily, stale);
+}
+
+/// <summary>Opens "Combat rules and auto-combat" with a sample farm setup and scrolls <paramref name="anchor"/> to the top.</summary>
+async Task SeedSettingsCombat(MainWindow w, string anchor)
+{
+    w.FindControl<Expander>("SessionLogExpander")!.IsExpanded = false;
+    w.FindControl<Expander>("CombatExpander")!.IsExpanded = true;
+    var combat = Priv<AutoCombatViewModel>(w, "_autoCombat");
+    // Sample values through reflection, so the same QA code also shoots builds without the farm settings.
+    foreach (var (name, value) in new (string, object)[]
+    {
+        ("HealBelowHpPercent", 50), ("HealStepsText", "rest, item:Doc Galaktik's Pungent Unguent"),
+        ("UpkeepEffectText", "Polka of Plenty"), ("UpkeepMinTurns", 3), ("UpkeepStepText", "skill:The Polka of Plenty"),
+        ("ChoiceOverridesText", "1060:2")
+    })
+        combat.GetType().GetProperty(name)?.SetValue(combat, value);
+    await Pump(400);
+    // Builds without the farm card: show the end of the section (abort rules and preview) instead.
+    var target = w.FindControl<Control>(anchor) ?? w.FindControl<Control>("CombatAbortHp");
+    if (target?.FindAncestorOfType<ScrollViewer>() is { } scroll && target.TranslatePoint(new Avalonia.Point(0, 0), (Visual)scroll.Content!) is { } at)
+        scroll.Offset = new Avalonia.Vector(0, Math.Max(0, at.Y - 8));
+    await Pump(500);
+}
+
+async Task SeedSettingsDaily(MainWindow w)
+{
+    var view = w.FindControl<ContentControl>("SettingsHost")!.Content as SettingsView;
+    if (view?.DataContext is not SettingsViewModel model) return;
+    model.Booze.Item = "1234"; model.Booze.Quantity = 2; model.Booze.Add.Execute(null);
+    model.Spleen.Item = "5678"; model.Spleen.Add.Execute(null);
+    await Pump(300);
+    var header = view.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault(t => t.Text == "Daily");
+    w.FindControl<Expander>("SessionLogExpander")!.IsExpanded = false;
+    if (header?.FindAncestorOfType<ScrollViewer>() is { } scroll && header.TranslatePoint(new Avalonia.Point(0, 0), (Visual)scroll.Content!) is { } at)
+        scroll.Offset = new Avalonia.Vector(0, Math.Max(0, at.Y - 8));
+    await Pump(500);
 }
 
 async Task SeedMallResults(MainWindow w)
@@ -161,6 +505,61 @@ async Task SeedMallResults(MainWindow w)
     await model.SearchAsync();
 }
 
+/// <summary>Several buys in different states: refused, settled, unclear, sending and two still queued.</summary>
+async Task SeedQueuedBuys(MainWindow w)
+{
+    var search = w.FindControl<MallSearchView>("MallSearch")!;
+    var model = new MallSearchViewModel(new FixtureBackend(FixtureOffers()));
+    var log = Priv<SessionLogViewModel>(w, "_log");
+    var ledger = new MallSpendLedger();
+    var queue = new MallBuyQueue("Mallbot", ledger, log, a => Avalonia.Threading.Dispatcher.UIThread.Post(a),
+        verifyDelay: TimeSpan.FromMilliseconds(50), batchWait: TimeSpan.FromMilliseconds(50));
+    model.PurchaseRequest = new MallPurchaseCoordinator("Mallbot", _ => Task.FromResult<DesktopMallPurchaseService?>(null),
+        null!, log, ledger, queue: queue);
+    search.Attach(model, Priv<LiveMallViewModel>(w, "_mall"));
+    model.SearchText = "Hot wing";
+    await model.SearchAsync();
+    var options = new DesktopMallPurchaseOptions { MaxDailySpend = 500_000, MaxMeatPerPurchase = 250_000, MaxQuantityPerPurchase = 10 };
+    var engine = new QaEngine();
+    var rows = FixtureOffers();
+    MallBuyOrder O(int i, int qty) => new(rows[i].ItemId, rows[i].ItemName, rows[i].ShopId, rows[i].ShopName, rows[i].UnitPrice, qty);
+    queue.Enqueue(O(0, 1), engine, options);   // refused by KoL
+    queue.Enqueue(O(1, 2), engine, options);   // delivered
+    queue.Enqueue(O(2, 1), engine, options);   // never shows up: unclear
+    queue.Enqueue(O(0, 3), engine, options);   // blocks: sending
+    queue.Enqueue(O(1, 1), engine, options);   // queued
+    queue.Enqueue(O(2, 2), engine, options);   // queued
+    model.RefreshUnclear();
+}
+
+sealed class QaEngine : IMallBuyEngine
+{
+    private readonly Dictionary<string, int> _items = new();
+    private int _sends;
+    public Task<MallAccountReading> ReadAccountAsync(CancellationToken ct)
+        => Task.FromResult(new MallAccountReading(1_000_000, new Dictionary<string, int>(_items), true));
+    public async Task<DesktopMallPurchaseResult> SendAsync(MallBuyOrder order, CancellationToken ct)
+    {
+        var n = Interlocked.Increment(ref _sends);
+        if (n == 1)
+            return new DesktopMallPurchaseResult { Status = DesktopMallPurchaseStatus.Rejected, Message = "The shop no longer has the item at that price (sold or repriced)." };
+        if (n == 4) await Task.Delay(Timeout.Infinite, ct);
+        if (n == 2) _items[order.ItemId] = _items.GetValueOrDefault(order.ItemId) + order.Quantity;
+        return new DesktopMallPurchaseResult { Status = DesktopMallPurchaseStatus.Sent, Confirmed = true, UnitPrice = order.ShownUnitPrice, Message = "ok" };
+    }
+
+    public async Task<DesktopMallPurchaseResult> SendAsync(MallBuyOrder order,
+        Func<CancellationToken, ValueTask<GuardDecision>> beforeEachSend, CancellationToken ct)
+    {
+        var decision = await beforeEachSend(ct);
+        return decision.Allowed ? await SendAsync(order, ct) : new DesktopMallPurchaseResult
+        {
+            Status = DesktopMallPurchaseStatus.NotSent,
+            Message = decision.Reason ?? "Blocked before send."
+        };
+    }
+}
+
 sealed class AllowAll : IMallPurchaseRequest
 {
     public bool CanRequest(MallOfferRow offer) => true;
@@ -169,34 +568,34 @@ sealed class AllowAll : IMallPurchaseRequest
 
 sealed class FixtureBackend(List<MallOfferRow> rows) : IMallSearchBackend
 {
-    public Task<MallSearchPage> SearchAsync(string term, bool forceRefresh, CancellationToken ct)
+    public Task<global::KoLibri.MallSearchResult> SearchAsync(string term, bool forceRefresh, CancellationToken ct)
     {
-        var uri = new Uri("https://www.kingdomofloathing.com/mall.php");
-        var listings = rows.Select(r => new MallListing(r.ItemId, r.ShopId, r.ShopName, r.UnitPrice, r.Stock ?? 0, r.DailyLimit,
-            DateTimeOffset.Now, uri)
-        { ItemName = r.ItemName, QuantityKnown = r.Stock is not null, LimitKind = r.LimitKind }).ToList();
-        var page = new MallSearchPage(term, [new MallItemOffers("471", "Hot wing", listings, 40)], DateTimeOffset.Now, uri);
-        return Task.FromResult(page);
+        var listings = rows.Select(r => new MallListing(int.Parse(r.ShopId), r.ShopName, 471, r.UnitPrice, r.Stock ?? 0, r.DailyLimit)
+        { QuantityKnown = r.Stock is not null, LimitKnown = r.LimitKind != MallLimitKind.Unknown }).ToList();
+        return Task.FromResult(new global::KoLibri.MallSearchResult(term,
+            [new MallOffers(471, "Hot wing", listings, DateTimeOffset.Now)], DateTimeOffset.Now));
     }
     public Task<PricegunInfo> LoadPricegunAsync(string itemId, CancellationToken ct)
         => Task.FromResult(new PricegunInfo(1300, DateTimeOffset.Now, false));
 }
 
-sealed class InMemoryAccountStore : IAccountStore
+/// <summary>Offline guard for the screenshots: every request fails before it leaves the process.</summary>
+sealed class NoNetwork : HttpMessageHandler
 {
-    private AccountConfiguration _config = new() { Accounts = new() };
-    public Task<AccountConfiguration> LoadAsync(CancellationToken cancellationToken = default) => Task.FromResult(_config);
-    public Task SaveAsync(AccountConfiguration configuration, CancellationToken cancellationToken = default)
-    { _config = configuration; return Task.CompletedTask; }
-}
+    private int _browserLoads;
+    public bool ServeBrowser { get; set; }
+    public int BrowserLoads => Volatile.Read(ref _browserLoads);
 
-sealed class InMemorySecretStore : ISecretStore
-{
-    private readonly Dictionary<string, AccountCredentials> _secrets = new(StringComparer.OrdinalIgnoreCase);
-    public Task<AccountCredentials?> GetAsync(string accountId, CancellationToken cancellationToken = default)
-        => Task.FromResult(_secrets.TryGetValue(accountId, out var c) ? c : null);
-    public Task SetAsync(string accountId, AccountCredentials credentials, CancellationToken cancellationToken = default)
-    { _secrets[accountId] = credentials; return Task.CompletedTask; }
-    public Task RemoveAsync(string accountId, CancellationToken cancellationToken = default)
-    { _secrets.Remove(accountId); return Task.CompletedTask; }
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (ServeBrowser && request.Method == HttpMethod.Get && request.RequestUri?.AbsolutePath == "/main.php")
+        {
+            Interlocked.Increment(ref _browserLoads);
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("<html><body>Offline browser fixture</body></html>", System.Text.Encoding.UTF8, "text/html")
+            });
+        }
+        throw new HttpRequestException("UiQa is offline; no request leaves the process.");
+    }
 }

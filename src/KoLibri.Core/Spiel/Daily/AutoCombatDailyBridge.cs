@@ -46,7 +46,22 @@ public sealed class AutoCombatDailyBridge
         public required IReadOnlyList<AdventureStepSpec> Steps { get; init; }
         public required IReadOnlyList<string> AllowlistedChoiceIds { get; init; }
         public required string? AuditPath { get; init; }
+        /// <summary>Choice steps that were attempted but not accepted (step label and outcome), in order.</summary>
+        public IReadOnlyList<string> FailedSteps { get; init; } = Array.Empty<string>();
+        /// <summary>Number of choice steps that were submitted successfully.</summary>
+        public int SubmittedSteps { get; init; }
+        /// <summary>Number of choice steps the run tried to execute.</summary>
+        public int AttemptedSteps { get; init; }
+        /// <summary>None: nothing executed. Complete: every attempted step succeeded. Partial: some did, some failed.
+        /// Failed: attempted steps, none succeeded.</summary>
+        public BridgeCompleteness Completeness
+            => AttemptedSteps == 0 ? BridgeCompleteness.None
+             : FailedSteps.Count == 0 ? BridgeCompleteness.Complete
+             : SubmittedSteps > 0 ? BridgeCompleteness.Partial
+             : BridgeCompleteness.Failed;
     }
+
+    public enum BridgeCompleteness { None, Complete, Partial, Failed }
 
     public BridgeExecutionResult Plan(
         AccountDailyState state,
@@ -71,8 +86,23 @@ public sealed class AutoCombatDailyBridge
         string accountKey,
         CancellationToken cancellationToken)
     {
+        var r = await ExecuteMemeStepDetailedAsync(step, dispatcher, credentials, doneStore, accountKey, cancellationToken).ConfigureAwait(false);
+        return (r.Accepted, r.Message);
+    }
+
+    /// <summary>Like <see cref="ExecuteMemeStepAsync"/>; <c>Unclear</c> is true when the POST was sent but its answer is
+    /// unknown (transport error or a 5xx answer), so the caller must not continue as if nothing happened.</summary>
+    public static async Task<(bool Accepted, string Message, bool Unclear)> ExecuteMemeStepDetailedAsync(
+        ChoiceStepSpec step,
+        FreePullDispatcher? dispatcher,
+        AccountCredentials? credentials,
+        DailyDoneStore? doneStore,
+        string accountKey,
+        CancellationToken cancellationToken)
+    {
         if (dispatcher is null || credentials is null)
-            return (false, "No free-pull dispatcher or stored credentials for this role.");
+            return (false, "No free-pull dispatcher or stored credentials for this role.", false);
+        var sent = false;
         try
         {
             var page = await dispatcher.ReadMemeShopAsync(credentials, cancellationToken).ConfigureAwait(false);
@@ -82,10 +112,11 @@ public sealed class AutoCombatDailyBridge
             if (string.IsNullOrWhiteSpace(pwd) && step.ChoiceId == DailyInternetShopPlanner.MachineChoiceId)
                 pwd = await dispatcher.ReadSessionHashAsync(credentials, cancellationToken).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(pwd))
-                return (false, "No request hash available (the meme shop is closed without BACON, or the session expired).");
+                return (false, "No request hash available (the meme shop is closed without BACON, or the session expired).", false);
 
             if (step.ChoiceId == DailyInternetShopPlanner.MachineChoiceId)
             {
+                sent = true;
                 var pushed = await dispatcher.UseBaconMachineAsync(credentials, pwd, cancellationToken).ConfigureAwait(false);
                 var spent = pushed.BodySnippet.Contains("nothing happens", StringComparison.OrdinalIgnoreCase)
                     || pushed.BodySnippet.Contains("no more bacon", StringComparison.OrdinalIgnoreCase)
@@ -97,25 +128,28 @@ public sealed class AutoCombatDailyBridge
                     && (pushed.Location?.Contains("inventory.php", StringComparison.OrdinalIgnoreCase) ?? false);
                 var ok = pushed.Accepted || redirected;
                 if (ok || spent) doneStore?.MarkDone(accountKey, DailyDoneStore.BaconMachine);
-                return (ok, pushed.BodySnippet);
+                return (ok, pushed.BodySnippet, !ok && !spent && pushed.StatusCode >= 500);
             }
 
             var item = step.OptionId;
             var price = MemeShopCatalog.DailyItems.FirstOrDefault(
                 i => string.Equals(i.Name, item, StringComparison.OrdinalIgnoreCase)).Price;
-            if (price <= 0) return (false, $"'{item}' is not a known daily meme shop item.");
+            if (price <= 0) return (false, $"'{item}' is not a known daily meme shop item.", false);
             var row = page.Find(item);
             if (row is null)
             {
+                if (!page.ConfirmsUnavailable(item))
+                    return (false, $"Could not verify whether the meme shop offers '{item}'.", false);
                 // KoL removes a daily item from the shop once it was bought.
                 doneStore?.MarkDone(accountKey, DailyDoneStore.MemeBuy(item));
-                return (false, $"'{item}' is not on offer; already bought today.");
+                return (false, $"'{item}' is not on offer; already bought today.", false);
             }
             if (page.Bacon is { } bacon && bacon < price)
-                return (false, $"Only {bacon} BACON for '{item}' ({price} needed).");
+                return (false, $"Only {bacon} BACON for '{item}' ({price} needed).", false);
+            sent = true;
             var bought = await dispatcher.BuyMemeShopRowAsync(credentials, row.RowId, pwd, cancellationToken).ConfigureAwait(false);
             if (bought.Accepted) doneStore?.MarkDone(accountKey, DailyDoneStore.MemeBuy(item));
-            return (bought.Accepted, bought.BodySnippet);
+            return (bought.Accepted, bought.BodySnippet, !bought.Accepted && bought.StatusCode >= 500);
         }
         catch (OperationCanceledException)
         {
@@ -123,7 +157,7 @@ public sealed class AutoCombatDailyBridge
         }
         catch (Exception ex)
         {
-            return (false, ex.Message);
+            return (false, ex.Message, sent);
         }
     }
 
@@ -142,7 +176,8 @@ public sealed class AutoCombatDailyBridge
         //    only makes sense when that many leaves are on hand.
         var leafAvailable = snapshot.CampfireLeaves > snapshot.CampfireReserve;
         var dayUseful = snapshot.MainMeat > 0; // we already got meat; day is useful by default.
-        if (snapshot.CampfireLeaves > snapshot.CampfireReserve
+        if (!snapshot.CampfireLeafDoneToday
+            && snapshot.CampfireLeaves > snapshot.CampfireReserve
             && snapshot.MainMeat > 0)
         {
             // Exactly one leaf — KoL's burning-leaves choice burns the
@@ -167,7 +202,11 @@ public sealed class AutoCombatDailyBridge
         //    clover count. When permits run out but enough worthless items
         //    are on hand we emit the trade intent as well — one worthless
         //    item buys one permit.
-        if (snapshot.HermitCloversWanted > 0 && snapshot.HermitPermits > 0)
+        if (snapshot.HermitDoneToday)
+        {
+            // The Hermit's daily clover stock was already bought today.
+        }
+        else if (snapshot.HermitCloversWanted > 0 && snapshot.HermitPermits > 0)
         {
             // Explicit request: buy N clovers (up to the daily stock) with
             // worthless items. One permit opens the shop; the result of each
@@ -295,6 +334,7 @@ public sealed class AutoCombatDailyBridge
                 AuditPath = audit?.FilePath
             };
         }
+        var failedSteps = new List<string>();
         var allowlist = extraAllowlist ?? new AdventureActionAllowlist();
         foreach (var cs in choiceSteps)
             allowlist = allowlist.AddChoiceOption(cs.ChoiceId, cs.ChoiceId, cs.OptionId);
@@ -409,6 +449,10 @@ public sealed class AutoCombatDailyBridge
                     if (result.Accepted) executedCount++;
                     if (result.Accepted && cs.ChoiceId == "choice-day-shortner" && doneStore is not null)
                         doneStore.MarkDone(doneAccountKey ?? accountId ?? "Main", DailyDoneStore.DayShortener);
+                    if (result.Accepted && cs.ChoiceId == "choice-campfire" && doneStore is not null)
+                        doneStore.MarkDone(doneAccountKey ?? accountId ?? "Main", DailyDoneStore.CampfireLeaf);
+                    if (result.Accepted && cs.ChoiceId == "choice-clover" && doneStore is not null)
+                        doneStore.MarkDone(doneAccountKey ?? accountId ?? "Main", DailyDoneStore.HermitClovers);
                     lastFreePullSnippet = result.Location is { } loc
                         ? $"[{result.StatusCode}] -> {loc} | {(result.BodySnippet.Length > 0 ? result.BodySnippet : "(empty body)")}"
                         : result.BodySnippet;
@@ -437,6 +481,7 @@ public sealed class AutoCombatDailyBridge
             catch (Exception ex)
             {
                 outcome = "exception";
+                failedSteps.Add($"{cs.ChoiceId}:{cs.OptionId} ({ex.Message})");
                 requestId = Guid.NewGuid().ToString("N");
                 if (audit is not null)
                 {
@@ -450,6 +495,7 @@ public sealed class AutoCombatDailyBridge
                 }
                 continue;
             }
+            if (outcome != "submitted") failedSteps.Add($"{cs.ChoiceId}:{cs.OptionId} ({outcome})");
             if (audit is not null)
             {
                 await audit.AppendAsync(new AuditEvent(
@@ -490,6 +536,9 @@ public sealed class AutoCombatDailyBridge
         return new BridgeExecutionResult
         {
             Executed = executedCount > 0,
+            FailedSteps = failedSteps,
+            SubmittedSteps = executedCount,
+            AttemptedSteps = executedCount + failedSteps.Count,
             Steps = steps,
             AllowlistedChoiceIds = choiceSteps
                 .Select(c => c.ChoiceId + ":" + c.OptionId).ToArray(),

@@ -1,11 +1,10 @@
 using System.Text.Json;
-using KoLibri.Core.Basis;
-using LibKolibri.Access;
+using KoLibri.Safety.Access;
 
 namespace KolLibri.Mcp;
 
 /// <summary>Result of the per-call check: allowed or a message for the AI, plus a way to book the outcome.</summary>
-public sealed record ToolAuthorization(bool Allowed, string? Message, UsageReservation? Reservation = null, PlanTicket? Plan = null)
+internal sealed record ToolAuthorization(bool Allowed, string? Message, UsageReservation? Reservation = null, PlanTicket? Plan = null)
 {
     public static ToolAuthorization Ok(UsageReservation? reservation = null) => new(true, null, reservation);
     public static ToolAuthorization Deny(string message) => new(false, message);
@@ -14,13 +13,13 @@ public sealed record ToolAuthorization(bool Allowed, string? Message, UsageReser
 }
 
 /// <summary>Decides, for one tool call, whether it may run. Installed by the host; null means unrestricted.</summary>
-public delegate ToolAuthorization ToolAuthorizer(string toolName, JsonElement arguments);
+internal delegate ToolAuthorization ToolAuthorizer(string toolName, JsonElement arguments);
 
 /// <summary>
 /// Maps MCP tools to operations of the catalog. Tools without a mapping are refused
 /// over HTTP, so a newly added tool is closed until someone assigns it a right.
 /// </summary>
-public static class McpAccessPolicy
+internal static class McpAccessPolicy
 {
     private static readonly Dictionary<string, string> ReadTools = new(StringComparer.Ordinal)
     {
@@ -28,20 +27,15 @@ public static class McpAccessPolicy
         ["kol_inventory"] = "account.inventory",
         ["kol_login_status"] = "account.status",
         ["kol_price_summary"] = "market.search",
-        ["kol_price_recommendation"] = "market.search",
-        ["kol_underprice_preview"] = "market.search",
-        ["kol_preview_purchase"] = "market.search",
-        ["kol_preview_transfer"] = "account.status",
+        ["kol_arbitrage_plan"] = "market.search",
         ["kol_shop_sales"] = "shop.read",
         ["kol_shop_buyers"] = "shop.read",
         ["kol_shop_price_suggestions"] = "shop.read",
-        ["kol_workflow_plan"] = "daily.preview",
         ["kol_daily_routine"] = "daily.preview",
         ["kol_daily_campfire_plan"] = "daily.preview",
         ["kol_daily_hermit_plan"] = "daily.preview",
         ["kol_daily_audit"] = "daily.preview",
         ["kol_run_daily_bridge"] = "daily.preview",
-        ["kol_plan_daily_adventures"] = "daily.preview",
         ["kol_adventure_locations"] = "account.status",
         ["kol_adventure_bounded_preview"] = "account.status",
         ["kol_adventure_daily_schedule"] = "account.status",
@@ -51,16 +45,14 @@ public static class McpAccessPolicy
         ["kol_combat_decision"] = "account.status",
         ["kol_recovery_plan"] = "account.status",
         ["kol_choice_options"] = "account.status",
+        ["kol_choice_pending"] = "account.status",
     };
 
     /// <summary>Read tools whose handler really works on several roles (<c>roles</c>, "all"). Every other read tool uses one role.</summary>
     private static readonly HashSet<string> MultiRoleTools = new(StringComparer.Ordinal) { "kol_login_status", "kol_daily_audit", "kol_run_daily_bridge" };
 
     /// <summary>Extra rights a read tool needs on the same role because its answer contains private account data.</summary>
-    private static readonly Dictionary<string, string[]> ExtraReadRights = new(StringComparer.Ordinal)
-    {
-        ["kol_preview_purchase"] = ["account.status", "account.inventory"],
-    };
+    private static readonly Dictionary<string, string[]> ExtraReadRights = new(StringComparer.Ordinal);
 
     /// <summary>Tools that read the buyer CRM, which is shared by both accounts: they need the right on every account.</summary>
     private static readonly HashSet<string> AllAccountTools = new(StringComparer.Ordinal) { "kol_shop_buyers" };

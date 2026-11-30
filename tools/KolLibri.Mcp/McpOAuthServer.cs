@@ -2,15 +2,16 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using LibKolibri.Access;
+using KoLibri.Safety.Access;
+using ClientFile = KoLibri.Safety.Json;
 
 namespace KolLibri.Mcp;
 
 /// <summary>A client that registered itself (RFC 7591). Only redirect targets and a display name.</summary>
-public sealed record OAuthClient(string ClientId, string ClientName, IReadOnlyList<string> RedirectUris);
+internal sealed record OAuthClient(string ClientId, string ClientName, IReadOnlyList<string> RedirectUris);
 
 /// <summary>What an AI client asked for, as shown to the human. Strings here come from the client: escape before showing.</summary>
-public sealed record PendingConsent(
+internal sealed record PendingConsent(
     string Id, string Csrf, string ConfirmationCode, OAuthClient Client, string RedirectUri,
     string CodeChallenge, string? State, string Resource,
     IReadOnlyList<string> RequestedRights, IReadOnlyDictionary<string, RightLimit> RequestedLimits,
@@ -26,14 +27,12 @@ internal sealed record IssuedCode(
 /// bookkeeping, authorization codes with PKCE and token issue. The human decision
 /// happens on the consent page; this class never grants anything by itself.
 /// </summary>
-public sealed class McpOAuthServer
+internal sealed class McpOAuthServer
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly GrantStore _grants;
     private readonly TimeProvider _clock;
     private readonly string _clientsPath;
-    private readonly object _gate = new();
-    private readonly Dictionary<string, OAuthClient> _clients = new();
     private readonly ConcurrentDictionary<string, PendingConsent> _pending = new();
     private readonly ConcurrentDictionary<string, IssuedCode> _codes = new();
 
@@ -41,15 +40,10 @@ public sealed class McpOAuthServer
     {
         _grants = grants;
         _clock = clock ?? TimeProvider.System;
-        _clientsPath = clientsPath ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoLibri", "oauth-clients.json");
-        try
-        {
-            if (File.Exists(_clientsPath))
-                foreach (var c in JsonSerializer.Deserialize<List<OAuthClient>>(File.ReadAllText(_clientsPath), Json) ?? [])
-                    _clients[c.ClientId] = c;
-        }
-        catch (Exception ex) when (ex is IOException or JsonException) { }
+        _clientsPath = Path.GetFullPath(clientsPath ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KoLibri", "oauth-clients.json"));
+        using var fileLock = ClientFile.Lock(_clientsPath);
+        ReadClients();
     }
 
     /// <summary>Registers a client; only loopback http, https and custom-scheme redirects are accepted.</summary>
@@ -57,18 +51,27 @@ public sealed class McpOAuthServer
     {
         if (redirectUris.Count is 0 or > 10 || redirectUris.Any(u => !ValidRedirect(u))) return null;
         var client = new OAuthClient("kc_" + Hex(10), Clean(name, 80) ?? "Unnamed client", redirectUris.ToArray());
-        lock (_gate)
-        {
-            _clients[client.ClientId] = client;
-            Directory.CreateDirectory(Path.GetDirectoryName(_clientsPath)!);
-            File.WriteAllText(_clientsPath, JsonSerializer.Serialize(_clients.Values.ToList(), Json));
-        }
+        using var fileLock = ClientFile.Lock(_clientsPath);
+        var clients = ReadClients();
+        clients.Add(client);
+        ClientFile.WriteAtomic(_clientsPath, JsonSerializer.Serialize(clients, Json));
         return client;
     }
 
     public OAuthClient? FindClient(string? id)
     {
-        lock (_gate) return id is not null && _clients.TryGetValue(id, out var c) ? c : null;
+        if (id is null) return null;
+        using var fileLock = ClientFile.Lock(_clientsPath);
+        return ReadClients().Find(client => client.ClientId == id);
+    }
+
+    private List<OAuthClient> ReadClients()
+    {
+        var clients = ClientFile.ReadList<OAuthClient>(_clientsPath, Json);
+        if (clients.Any(client => string.IsNullOrWhiteSpace(client.ClientId) || string.IsNullOrWhiteSpace(client.ClientName)
+            || client.RedirectUris is not { Count: > 0 and <= 10 } || client.RedirectUris.Any(uri => !ValidRedirect(uri))))
+            throw new JsonException($"'{_clientsPath}' contains an incomplete client registration.");
+        return clients;
     }
 
     /// <summary>Redirect must match a registered one; loopback addresses may differ in port (RFC 8252).</summary>

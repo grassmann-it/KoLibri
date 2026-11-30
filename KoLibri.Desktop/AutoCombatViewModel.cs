@@ -1,6 +1,4 @@
 using System.Collections.ObjectModel;
-using KoLibri.Core.Basis;
-using KoLibri.Core.Spiel;
 
 namespace KoLibri.Desktop;
 
@@ -33,26 +31,109 @@ public sealed record CombatTarget
 /// </summary>
 public sealed class AutoCombatViewModel : DesktopViewModel
 {
-    private readonly KoLibri.Core.Spiel.KoLmafiaCatalog? _catalog;
+    private readonly KoLmafiaCatalog? _catalog;
     private CombatTarget? _selectedTarget;
     private CombatOption? _selectedSkill;
     private CombatOption? _selectedItem;
+    private bool _targetEdited;
+    private bool _skillsEdited;
+    private bool _itemsEdited;
     private int _abortHpPercent = 30;
     private int _maxRounds = 20;
+    private int _healBelowHpPercent;
+    private string _healStepsText = "rest";
+    private string _upkeepEffectText = string.Empty;
+    private int _upkeepMinTurns = 5;
+    private string _upkeepStepText = string.Empty;
+    private bool _stopOnMonster;
+    private string _stopMonsterName = string.Empty;
+    private bool _stopOnTurtle;
+    private bool _useChoiceDefaults = true;
+    private string _choiceOverridesText = string.Empty;
 
-    public AutoCombatViewModel(KoLibri.Core.Spiel.KoLmafiaCatalog? catalog = null)
+    public AutoCombatViewModel(KoLmafiaCatalog? catalog = null)
     {
         _catalog = catalog;
         Targets = new ObservableCollection<CombatTarget>();
         Skills = new ObservableCollection<CombatOption>();
         Items = new ObservableCollection<CombatOption>();
         SelectedSkills = new ObservableCollection<CombatOption>();
+        SelectedSkills.CollectionChanged += (_, _) =>
+        {
+            _skillsEdited = true;
+            OnPropertyChanged(nameof(HasConfiguration));
+        };
         SelectedItems = new ObservableCollection<CombatOption>();
+        SelectedItems.CollectionChanged += (_, _) => _itemsEdited = true;
     }
 
     public ObservableCollection<CombatTarget> Targets { get; }
     public ObservableCollection<CombatOption> Skills { get; }
     public ObservableCollection<CombatOption> Items { get; }
+
+    public IEnumerable<CombatTarget> FindTargets(string? filter)
+    {
+        var term = filter?.Trim();
+        return string.IsNullOrEmpty(term) ? Targets : Targets.Where(target =>
+            target.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
+            || target.Id.Equals(term, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public void RestoreFarmSettings(DesktopCombatSettings settings)
+    {
+        HealBelowHpPercent = settings.HealBelowHpPercent;
+        HealStepsText = settings.HealStepsText;
+        UpkeepEffectText = settings.UpkeepEffectText;
+        UpkeepMinTurns = settings.UpkeepMinTurns;
+        UpkeepStepText = settings.UpkeepStepText;
+        StopOnMonster = settings.StopOnMonster;
+        StopMonsterName = settings.StopMonsterName;
+        StopOnTurtle = settings.StopOnTurtle;
+        UseChoiceDefaults = settings.UseChoiceDefaults;
+        ChoiceOverridesText = settings.ChoiceOverridesText;
+    }
+
+    public void RestoreSelection(DesktopCombatSettings settings)
+    {
+        SelectedSkill = null;
+        SelectedItem = null;
+        SelectedSkills.Clear();
+        SelectedItems.Clear();
+        SelectedTarget = Targets.FirstOrDefault(target => target.Id == settings.TargetId
+            && (target.Id != "0" || target.Name == settings.TargetName));
+        foreach (var id in (settings.SkillIds ?? []).Distinct())
+            SelectedSkill = Skills.FirstOrDefault(skill => skill.Id == id);
+        foreach (var id in (settings.ItemIds ?? []).Distinct())
+            SelectedItem = Items.FirstOrDefault(item => item.Id == id);
+        AcceptSavedSelection();
+        OnPropertyChanged(nameof(PreviewText));
+        OnPropertyChanged(nameof(HasConfiguration));
+    }
+
+    internal void AcceptSavedSelection() => _targetEdited = _skillsEdited = _itemsEdited = false;
+
+    public DesktopCombatSettings SaveSettings(DesktopCombatSettings previous, bool catalogLoaded)
+    {
+        var ready = catalogLoaded && LoadState == DesktopLoadState.Ready;
+        var saveTarget = ready && _targetEdited && Targets.Count > 0;
+        return previous with
+        {
+            TargetId = saveTarget ? SelectedTarget?.Id : previous.TargetId,
+            TargetName = saveTarget ? SelectedTarget?.Name : previous.TargetName,
+            SkillIds = ready && _skillsEdited && Skills.Count > 0 ? SelectedSkills.Select(skill => skill.Id).ToArray() : previous.SkillIds,
+            ItemIds = ready && _itemsEdited && Items.Count > 0 ? SelectedItems.Select(item => item.Id).ToArray() : previous.ItemIds,
+            HealBelowHpPercent = HealBelowHpPercent,
+            HealStepsText = HealStepsText,
+            UpkeepEffectText = UpkeepEffectText,
+            UpkeepMinTurns = UpkeepMinTurns,
+            UpkeepStepText = UpkeepStepText,
+            StopOnMonster = StopOnMonster,
+            StopMonsterName = StopMonsterName,
+            StopOnTurtle = StopOnTurtle,
+            UseChoiceDefaults = UseChoiceDefaults,
+            ChoiceOverridesText = ChoiceOverridesText
+        };
+    }
 
     /// <summary>The skills the engine will use, in order.</summary>
     public ObservableCollection<CombatOption> SelectedSkills { get; }
@@ -66,7 +147,10 @@ public sealed class AutoCombatViewModel : DesktopViewModel
         set
         {
             if (!SetProperty(ref _selectedTarget, value)) return;
+            _targetEdited = true;
             OnPropertyChanged(nameof(PreviewText));
+            OnPropertyChanged(nameof(FarmSummary));
+            OnPropertyChanged(nameof(FarmError));
             OnPropertyChanged(nameof(HasConfiguration));
         }
     }
@@ -119,6 +203,171 @@ public sealed class AutoCombatViewModel : DesktopViewModel
         }
     }
 
+    // ------------------------------------------------------------ farming between turns
+
+    /// <summary>Heal before a new turn when HP is below this percentage; 0 = off.</summary>
+    public int HealBelowHpPercent
+    {
+        get => _healBelowHpPercent;
+        set => SetFarm(ref _healBelowHpPercent, Math.Clamp(value, 0, 100));
+    }
+
+    /// <summary>Heal steps in priority order: <c>rest, item:ID|NAME, skill:ID|NAME</c>.</summary>
+    public string HealStepsText
+    {
+        get => _healStepsText;
+        set => SetFarm(ref _healStepsText, value ?? string.Empty);
+    }
+
+    /// <summary>The effect to keep up (id or name); blank = no upkeep.</summary>
+    public string UpkeepEffectText
+    {
+        get => _upkeepEffectText;
+        set => SetFarm(ref _upkeepEffectText, value ?? string.Empty);
+    }
+
+    public int UpkeepMinTurns
+    {
+        get => _upkeepMinTurns;
+        set => SetFarm(ref _upkeepMinTurns, Math.Clamp(value, 1, 1000));
+    }
+
+    /// <summary>How to renew the effect: one step (<c>item:…</c>, <c>skill:…</c> or <c>rest</c>).</summary>
+    public string UpkeepStepText
+    {
+        get => _upkeepStepText;
+        set => SetFarm(ref _upkeepStepText, value ?? string.Empty);
+    }
+
+    /// <summary>Opt-in: stop after the turn that showed <see cref="StopMonsterName"/> (or the target, when blank).</summary>
+    public bool StopOnMonster
+    {
+        get => _stopOnMonster;
+        set => SetFarm(ref _stopOnMonster, value);
+    }
+
+    public string StopMonsterName
+    {
+        get => _stopMonsterName;
+        set => SetFarm(ref _stopMonsterName, value ?? string.Empty);
+    }
+
+    /// <summary>Opt-in: stop on Turtle Tamer encounters. Off by default: turtles are clicked through.</summary>
+    public bool StopOnTurtle
+    {
+        get => _stopOnTurtle;
+        set => SetFarm(ref _stopOnTurtle, value);
+    }
+
+    /// <summary>Answer choices from KoLibri's curated defaults (on by default).</summary>
+    public bool UseChoiceDefaults
+    {
+        get => _useChoiceDefaults;
+        set => SetFarm(ref _useChoiceDefaults, value);
+    }
+
+    /// <summary>Overrides for the choice defaults: <c>CHOICE:OPTION</c>, comma separated.</summary>
+    public string ChoiceOverridesText
+    {
+        get => _choiceOverridesText;
+        set => SetFarm(ref _choiceOverridesText, value ?? string.Empty);
+    }
+
+    /// <summary>Why the farm settings cannot be used (null when they are valid).</summary>
+    public string? FarmError => TryBuildFarmOptions(out _, out var error) ? null : error;
+
+    /// <summary>One line: what the batch does between turns.</summary>
+    public string FarmSummary => TryBuildFarmOptions(out var options, out var error) ? options!.Summary : error!;
+
+    private void SetFarm<T>(ref T field, T value, [System.Runtime.CompilerServices.CallerMemberName] string? propertyName = null)
+    {
+        if (!SetProperty(ref field, value, propertyName)) return;
+        OnPropertyChanged(nameof(FarmSummary));
+        OnPropertyChanged(nameof(FarmError));
+        OnPropertyChanged(nameof(PreviewText));
+    }
+
+    /// <summary>
+    /// The farm settings as <see cref="FarmOptions"/>; false with a readable error for bad input
+    /// (unknown name, bad step, bad override). Names resolve through the KoLmafia catalog.
+    /// </summary>
+    public bool TryBuildFarmOptions(out FarmOptions? options, out string? error)
+    {
+        options = null;
+        if (!FarmStepText.TryParseSteps(HealStepsText, ItemIdByName, SkillIdByName, out var heal, out error))
+        {
+            error = "Heal steps: " + error;
+            return false;
+        }
+        if (HealBelowHpPercent > 0 && heal.Count == 0)
+        {
+            error = "Heal steps: name at least one step (rest, item:…, skill:…) or set the HP percentage to 0.";
+            return false;
+        }
+        UpkeepRule? upkeep = null;
+        if (!string.IsNullOrWhiteSpace(UpkeepEffectText))
+        {
+            var effect = EffectByText(UpkeepEffectText);
+            if (effect is null)
+            {
+                error = $"Upkeep: unknown effect '{UpkeepEffectText.Trim()}'.";
+                return false;
+            }
+            if (!FarmStepText.TryParseStep(UpkeepStepText, ItemIdByName, SkillIdByName, out var step, out error))
+            {
+                error = "Upkeep step: " + error;
+                return false;
+            }
+            upkeep = new UpkeepRule(effect.Value.Id, effect.Value.Name, UpkeepMinTurns, step!);
+        }
+        if (!FarmStepText.TryParseOverrides(ChoiceOverridesText, out var overrides, out error))
+        {
+            error = "Choice overrides: " + error;
+            return false;
+        }
+        string? monster = null;
+        if (StopOnMonster)
+        {
+            monster = string.IsNullOrWhiteSpace(StopMonsterName) ? SelectedTarget?.Name : StopMonsterName.Trim();
+            if (string.IsNullOrWhiteSpace(monster))
+            {
+                error = "Stop on monster: enter a monster name or pick a target.";
+                return false;
+            }
+        }
+        options = new FarmOptions
+        {
+            HealBelowHpPercent = HealBelowHpPercent,
+            HealSteps = heal,
+            Upkeep = upkeep,
+            StopOnMonster = monster,
+            StopOnTurtle = StopOnTurtle,
+            UseChoiceDefaults = UseChoiceDefaults,
+            ChoiceOverrides = overrides
+        };
+        return true;
+    }
+
+    private int? ItemIdByName(string name)
+        => _catalog?.Items.FirstOrDefault(i => string.Equals(i.Name, name, StringComparison.OrdinalIgnoreCase)) is { } item
+           && int.TryParse(item.Id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var id)
+            ? id : null;
+
+    private int? SkillIdByName(string name)
+        => _catalog?.Skills.FirstOrDefault(s => string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase))?.Id;
+
+    private (int Id, string Name)? EffectByText(string text)
+    {
+        var trimmed = text.Trim();
+        if (int.TryParse(trimmed, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var id) && id > 0)
+        {
+            var known = _catalog?.Effects.FirstOrDefault(e => e.Id == id);
+            return (id, known?.Name ?? $"effect {id}");
+        }
+        return _catalog?.Effects.FirstOrDefault(e => string.Equals(e.Name, trimmed, StringComparison.OrdinalIgnoreCase)) is { } effect
+            ? (effect.Id, effect.Name) : null;
+    }
+
     public bool HasConfiguration => SelectedTarget is not null && SelectedSkills.Count > 0;
 
     /// <summary>What the engine would do with the current configuration.
@@ -142,7 +391,7 @@ public sealed class AutoCombatViewModel : DesktopViewModel
             }
             return $"{SelectedTarget.Name} ({SelectedTarget.Detail}) · "
                 + $"{MaxRounds} rounds max · abort below {AbortHpPercent} % HP · "
-                + $"skills: {skills} · items: {items}";
+                + $"skills: {skills} · items: {items} · between turns: {FarmSummary}";
         }
     }
 
@@ -162,8 +411,7 @@ public sealed class AutoCombatViewModel : DesktopViewModel
             }
             foreach (var monster in _catalog.Monsters
                 .Where(m => !string.IsNullOrWhiteSpace(m.Name))
-                .OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
-                .Take(300))
+                .OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase))
             {
                 Targets.Add(new CombatTarget
                 {
@@ -174,7 +422,7 @@ public sealed class AutoCombatViewModel : DesktopViewModel
                 });
             }
             foreach (var skill in _catalog.Skills
-                .Where(s => !string.IsNullOrWhiteSpace(s.Name))
+                .Where(s => !string.IsNullOrWhiteSpace(s.Name) && s.UsableInCombat)
                 .OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase))
             {
                 Skills.Add(new CombatOption
@@ -185,21 +433,19 @@ public sealed class AutoCombatViewModel : DesktopViewModel
                     Detail = skill.Name ?? string.Empty
                 });
             }
-            foreach (var item in _catalog.Items
-                .Where(i => i.AccessFlags.Contains("q", StringComparer.OrdinalIgnoreCase)
-                    && !string.IsNullOrWhiteSpace(i.Name))
-                .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
-                .Take(400))
+            foreach (var item in new ItemClassifier(_catalog).All
+                .Where(i => i.IsCombatItem && !string.IsNullOrWhiteSpace(i.Name))
+                .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase))
             {
                 Items.Add(new CombatOption
                 {
-                    Id = item.Id ?? string.Empty,
+                    Id = item.ItemId,
                     Name = item.Name ?? string.Empty,
                     Kind = "item",
                     Detail = item.Name ?? string.Empty
                 });
             }
-            LoadState = Targets.Count == 0 ? DesktopLoadState.Empty : DesktopLoadState.Ready;
+            LoadState = Targets.Count + Skills.Count + Items.Count == 0 ? DesktopLoadState.Empty : DesktopLoadState.Ready;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -222,24 +468,35 @@ public sealed class AutoCombatViewModel : DesktopViewModel
     /// <summary>Removes a skill from the plan.</summary>
     public void RemoveSkill(CombatOption skill)
     {
-        if (SelectedSkills.Remove(skill)) OnPropertyChanged(nameof(PreviewText));
+        if (!SelectedSkills.Remove(skill)) return;
+        if (SelectedSkill == skill) SelectedSkill = null;
+        OnPropertyChanged(nameof(PreviewText));
     }
 
     /// <summary>Removes an item from the plan.</summary>
     public void RemoveItem(CombatOption item)
     {
-        if (SelectedItems.Remove(item)) OnPropertyChanged(nameof(PreviewText));
+        if (!SelectedItems.Remove(item)) return;
+        if (SelectedItem == item) SelectedItem = null;
+        OnPropertyChanged(nameof(PreviewText));
     }
 
     /// <summary>
-    /// Builds the deterministic policy from the current selection. The
-    /// skills come first in the order the operator picked them, the items
-    /// follow, and attacking is the fallback.
+    /// Builds the deterministic plan from the current selection as rule text for
+    /// <see cref="CombatStrategies.FromRules"/>. The skills come first in the order the operator
+    /// picked them (each once), the items follow (each once), and attacking is the fallback.
     /// </summary>
-    public KoLibri.Core.Spiel.AutoCombatPolicy BuildPolicy()
-        => BuildPolicyCore(
+    public string BuildPolicy()
+        => BuildRules(
             SelectedSkills.Select(s => s.Id).ToArray(),
             SelectedItems.Select(i => i.Id).ToArray());
+
+    /// <summary>
+    /// The plan for fights in an adventure batch: the plan's skills and items, then attack. Null
+    /// when no skill or item is picked, so the batch keeps its plain attack default.
+    /// </summary>
+    public string? BuildBatchPolicy()
+        => SelectedSkills.Count == 0 && SelectedItems.Count == 0 ? null : BuildPolicy();
 
     /// <summary>The accounts the operator wants to fight on.</summary>
     public ObservableCollection<AccountRole> Roles { get; } = new()
@@ -249,158 +506,24 @@ public sealed class AutoCombatViewModel : DesktopViewModel
     };
 
     /// <summary>
-    /// The policy builder lives here rather than in the core so the
-    /// desktop does not depend on the core's internal assembly layout for
-    /// something this small.
+    /// The 0.4 policy (one rule per skill/item with maxUses 1, default attack) in the JSON form of the
+    /// AutoCombatPolicy DSL: the text DSL has no per-rule use limit.
     /// </summary>
-    private static KoLibri.Core.Spiel.AutoCombatPolicy BuildPolicyCore(
-        IReadOnlyList<string> skillIds,
-        IReadOnlyList<string> itemIds)
+    internal static string BuildRules(IReadOnlyList<string> skillIds, IReadOnlyList<string> itemIds)
     {
-        var rules = new List<KoLibri.Core.Spiel.AutoCombatRule>();
-        foreach (var skill in skillIds.Where(s => !string.IsNullOrWhiteSpace(s)))
+        static object Rule(string kind, string id) => new Dictionary<string, object>
         {
-            rules.Add(new KoLibri.Core.Spiel.AutoCombatRule
-            {
-                When = new KoLibri.Core.Spiel.AutoCombatPredicate(),
-                Then = new KoLibri.Core.Spiel.AutoCombatAction
-                {
-                    Kind = KoLibri.Core.Spiel.AutoCombatActionKind.Skill,
-                    Id = skill.Trim(),
-                    Quantity = 1
-                },
-                MaxUses = 1
-            });
-        }
-        foreach (var item in itemIds.Where(i => !string.IsNullOrWhiteSpace(i)))
-        {
-            rules.Add(new KoLibri.Core.Spiel.AutoCombatRule
-            {
-                When = new KoLibri.Core.Spiel.AutoCombatPredicate(),
-                Then = new KoLibri.Core.Spiel.AutoCombatAction
-                {
-                    Kind = KoLibri.Core.Spiel.AutoCombatActionKind.Item,
-                    Id = item.Trim(),
-                    Quantity = 1
-                },
-                MaxUses = 1
-            });
-        }
-        return new KoLibri.Core.Spiel.AutoCombatPolicy
-        {
-            Rules = rules.ToArray(),
-            DefaultAction = new KoLibri.Core.Spiel.AutoCombatAction
-            {
-                Kind = KoLibri.Core.Spiel.AutoCombatActionKind.Attack,
-                Quantity = 1
-            }
+            ["when"] = new Dictionary<string, object>(),
+            ["action"] = new Dictionary<string, object> { ["kind"] = kind, ["id"] = id.Trim(), ["quantity"] = 1 },
+            ["maxUses"] = 1
         };
-    }
-
-    /// <summary>
-    /// Runs the fight on every selected account. Each account gets its own
-    /// gateway and its own run; one account failing never stops the
-    /// others.
-    /// </summary>
-    public async Task<IReadOnlyList<CombatRunOutcome>> RunAsync(
-        string encounterId,
-        string? adventureId,
-        string? approvalToken,
-        CancellationToken cancellationToken = default)
-    {
-        var outcomes = new List<CombatRunOutcome>();
-        if (!HasConfiguration)
+        var rules = skillIds.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => Rule("skill", s))
+            .Concat(itemIds.Where(i => !string.IsNullOrWhiteSpace(i)).Select(i => Rule("item", i)))
+            .ToArray();
+        return System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object>
         {
-            outcomes.Add(new CombatRunOutcome
-            {
-                Role = AccountRole.Main,
-                Outcome = "not-configured",
-                Rationale = "Pick a target and at least one skill first."
-            });
-            return outcomes;
-        }
-        if (string.IsNullOrWhiteSpace(approvalToken))
-        {
-            outcomes.Add(new CombatRunOutcome
-            {
-                Role = AccountRole.Main,
-                Outcome = "no-token",
-                Rationale = "Live fights need an approval token."
-            });
-            return outcomes;
-        }
-        var policy = BuildPolicy();
-        foreach (var role in Roles)
-        {
-            try
-            {
-                var gateway = await CreateCombatGatewayAsync(role, approvalToken, cancellationToken)
-                    ;
-                var runner = new KoLibri.Core.Spiel.AutoCombatRunner(gateway);
-                var result = await runner.RunAsync(
-                    policy,
-                    combatId: encounterId,
-                    adventureId: adventureId,
-                    accountId: role.ToString(),
-                    maxRounds: MaxRounds,
-                    abortBelowHpPercent: AbortHpPercent,
-                    approvalToken: approvalToken,
-                    cancellationToken: cancellationToken);
-                outcomes.Add(new CombatRunOutcome
-                {
-                    Role = role,
-                    Outcome = result.Outcome,
-                    Rationale = result.Rationale,
-                    Rounds = result.Rounds,
-                    RoundLog = result.RoundLog
-                });
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception exception)
-            {
-                outcomes.Add(new CombatRunOutcome
-                {
-                    Role = role,
-                    Outcome = "failed",
-                    Rationale = exception.Message
-                });
-            }
-        }
-        return outcomes;
+            ["rules"] = rules,
+            ["defaultAction"] = new Dictionary<string, object> { ["kind"] = "attack", ["quantity"] = 1 }
+        });
     }
-
-    private static async Task<KoLibri.Core.Spiel.ManualCombatGateway>
-        CreateCombatGatewayAsync(AccountRole role, string approvalToken, CancellationToken cancellationToken)
-    {
-        var accounts = AccountSessionManager.CreateDefault();
-        await accounts.InitializeAsync(cancellationToken);
-        var session = await accounts.GetSessionAsync(role, cancellationToken: cancellationToken)
-            ;
-        if (session is null || string.IsNullOrWhiteSpace(session.Credentials.CookieHeader))
-            throw new InvalidOperationException($"No valid session for {role}.");
-        var http = KoLibri.Core.Basis.KoLLoginClient.CreateAuthenticatedClient(
-            session.Credentials, new Uri("https://www.kingdomofloathing.com/"));
-        var transport = new KoLibri.Core.Spiel.LiveManualCombatTransport(http);
-        var approval = new KoLibri.Core.Spiel.DelegateManualCombatApprovalHook(
-            (context, _) => ValueTask.FromResult(
-                KoLibri.Core.Spiel.ManualCombatApprovalDecision.Allow(approvalToken)));
-        return new KoLibri.Core.Spiel.ManualCombatGateway(
-            transport,
-            policy: null,
-            approval: approval);
-    }
-}
-
-/// <summary>What one account's fight did.</summary>
-public sealed record CombatRunOutcome
-{
-    public required AccountRole Role { get; init; }
-    public required string Outcome { get; init; }
-    public required string Rationale { get; init; }
-    public int Rounds { get; init; }
-    public IReadOnlyList<KoLibri.Core.Spiel.AutoCombatRound> RoundLog { get; init; }
-        = Array.Empty<KoLibri.Core.Spiel.AutoCombatRound>();
 }

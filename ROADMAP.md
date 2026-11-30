@@ -1,18 +1,19 @@
 # KoLibri roadmap
 
-## Goals
+## Goal
 
-1. **LibKolibri is the product.** A .NET library (`KoLibri.LibKolibri`) that lets anyone build small
-   applications that talk to Kingdom of Loathing: mallbots, arbitrage, daily routines, adventure runners,
-   shop analytics. Stable public API, documented, no UI dependency.
-2. **`kolibri` (alias `kolicli`) and `kolibri-mcp` are for automation without writing .NET.** Scripts and AI
-   assistants use the same capabilities through the command line and through MCP, under limits the human
-   approves (rights, Meat budgets, price ceilings, reserves).
-3. **The desktop app is an example.** It shows what the library can do and is useful for manual play, but
-   it is not where features start.
-4. **Feature-complete with KoLmafia where that makes sense.** Data comes from KoLmafia's own data files and
-   reports; we import and credit them rather than re-deriving them. Where KoLmafia's approach does not fit
-   (for example embedding its scripting languages), we say so and offer a library or MCP equivalent.
+A KoLmafia-like client for Kingdom of Loathing, built on a .NET library you can program against.
+
+1. **Play by hand first.** Log in, see the character, adventure through the browser tab and the encounter view,
+   eat, drink and use items, buy from the mall, send KMail.
+2. **Simple auto-combat farming.** Run N turns in a zone with a combat strategy, stop on a choice, a defeat or a
+   HP threshold.
+3. **The `KoLibri` library is the product: write your own tool with it.** The library ships game primitives — session,
+   requests, adventures, fights, choices, items, mall, KMail, data — with a small, documented public API.
+4. **We do not ship finished solutions in the library.** Diet optimizers, arbitrage, shop CRM, analytics or a
+   buffbot are things you build *with* KoLibri. Some exist today as experimental extras in the apps; they
+   stay hidden by default and are not part of the library's promise.
+5. **The CLI, the MCP server and the desktop app are consumers of the library**, not where features start.
 
 ## Credits and data sources
 
@@ -23,45 +24,56 @@
 
 See [NOTICE.md](NOTICE.md).
 
-## 0.4.0 (this release)
+## 0.4.0 — internal milestone (not released)
 
-Library with account, mall, shop, KMail, item use and adventure sessions; CLI with agent-mode guard; MCP over
-localhost HTTP with OAuth consent and per-grant limits; shop analytics and customer rewards; desktop early
-alpha; packages for Windows, Linux and macOS.
+0.4.0 was never tagged or published. Its scope went into 0.5.0: manual adventuring, a simple auto-combat batch in the
+desktop, mall search and guarded buying, KMail, and the extras (arbitrage, bribes, CRM) hidden behind
+`--experimental` / `KOLIBRI_EXPERIMENTAL=1`. The 0.4 library facade `LibKolibri` is replaced by `KoLibri`.
 
-Known gaps are listed honestly in [planning/RELEASE_0_4_0.md](planning/RELEASE_0_4_0.md) and
-[planning/LEARNINGS_2026-11-21.md](planning/LEARNINGS_2026-11-21.md).
+## 0.5.0 — Library first (this release, Early Alpha)
 
-## Next: 0.5 (library first)
+Status: **done** = in 0.5.0, **partly** = in 0.5.0 with a stated limit, **later** = not in 0.5.0.
 
-- Publish `KoLibri.LibKolibri`, `KoLibri.Core`, `KoLibri.Cli` and `KoLibri.Mcp` on nuget.org.
-- Public API pass: one documented front door (`KolibriClient`), XML docs everywhere, API reference.
-- Cookbook of small apps: mallbot, arbitrage watcher, daily runner, shop CRM, adventure loop.
-- Move shop analytics, CRM and price suggestions from the MCP tool layer into the library.
-- IotM scanner as a library call, CLI command and MCP tool.
-- Consolidate the ~34 MCP tools into a smaller, clearer set.
-- Buffbot building blocks in LibKolibri (so a buffbot is a small app, like KoLmafia's): cast a skill on another
-  player (`runskillz.php` with `targetplayer`), poll and parse incoming KMail (requests, meat/items), reply or
-  send KMail with items and meat, mood/buff list with MP budget, soulsauce/MP restore (Soul Food is available as
-  `kolibri cast --skill 7185`), per-player cooldown and daily limits. Today: KMail send/read and self casts exist,
-  casting on others and an inbox watcher are missing.
-- Live-verify the remaining write tools (meme shop, item use, reprice, KMail, adventures).
+1. **One core package.** *Partly.* The `KoLibri` facade is the one public package and `KoLibri.Core` is bundled
+   privately inside it (`KoLibri.Core` and `LibKolibri` are not packable). Folding Core into `KoLibri` and deleting
+   `KoLibri.Core`, `LibKolibri` and the old runtime layer is **later** (0.5.x / 0.6), once the desktop no longer uses them.
+2. **A small public API.** *Done.* About 110 public types in `KoLibri`, locked by `PublicAPI.Unshipped.txt`
+   (analyzers RS0016/17/26 as errors, `check-api.sh`). At release `Unshipped` moves to `Shipped`; ApiCompat against
+   0.5.0 starts with 0.5.1.
+3. **Accounts by id or name** instead of fixed roles. *Done* in the library (`AccountRegistry`,
+   `LoginOptions.AccountId`); the roles `main` / `mallbot` are only an app convention in the CLI and desktop.
+4. **New primitives.** *Done:* raw page access through the allowlist and rate limiter, `AdventureAsync` returning
+   fight / choice / non-combat, `ICombatStrategy` and `IChoiceResolver`, events, equip, mail. *Later:* KoL combat
+   macros, outfits.
+5. **One adventure runner.** *Done:* `RunAsync(RunRequest)` with stop conditions; CLI `adventure run` and the desktop
+   batch use it.
+6. **Data in the package.** *Partly.* The KoLmafia data files ship inside the nupkg and are copied next to your app
+   (`KolibriOptions.DataDirectory` overrides the location). *Later:* an embedded resource or a `KoLibri.Data`
+   package, and a loud diagnostic when data is missing.
+7. **Policy out of the core.** *Done.* The optional package `KoLibri.Safety` (grants, budgets, approval tokens, audit
+   journal) sits behind the one `IActionGuard` hook; daily routines and market extras live in `KoLibri.Daily` /
+   `KoLibri.Extras`, which are not packed.
+8. **Cookbook.** *Done:* five small apps in [samples/cookbook](samples/cookbook/README.md) (status, farm loop with your
+   own strategy, mall buy under a price ceiling, KMail bot, events). `scripts/consumer-smoke.sh` builds them
+   against the packed nupkgs.
+9. **Dogfooding.** *Partly.* CLI and MCP use the `KoLibri` API; the desktop is moving over.
+10. **Distribution.** *Changed.* The two library nupkgs (`KoLibri`, `KoLibri.Safety`) are attached to the GitHub
+    release, not pushed to nuget.org. nuget.org and `dotnet tool` packages for the CLI and MCP server are **later**.
 
-## 0.6 (KoLmafia data and reports)
+0.5.0 ships the CLI farm flags listed by `kolibri adventure run --help` and the experimental price report
+`kolibri --experimental reprice`.
 
-- Import of personal KoLmafia data: price and sales history, settings, session and combat logs.
-- Keep the bundled KoLmafia data snapshot current (scripted import, versioned, with provenance).
-- Pricegun: configurable freshness, clear attribution in every report that uses it.
-- Quest, path and ascension state (planning/KOLMAFIA_PARITAET.md AP10).
+## After 0.5 — towards KoLmafia parity
 
-## 0.7 and beyond (parity where sensible)
+1. State tracking: session state, quest log, counters and wanderers.
+2. Choice defaults from KoLmafia data; CCS-like combat scripts.
+3. Moods and buff upkeep, HP/MP restore, equipment rules.
+4. Crafting, coinmasters, closet / storage / stash.
+5. Relay overrides and a scripting bridge (limited ASH/JavaScript or library equivalents; to be decided with users).
 
-- Maximizer and moods, relay-style special pages, broader CLI command coverage (AP11 to AP14).
-- Script compatibility: a way to run common KoLmafia workflows, either through a limited ASH/JavaScript
-  bridge or through library equivalents. To be decided with users, not assumed.
-- OS keychain for secrets on macOS and Linux, signed Windows and macOS builds.
+Maximizer, diet planning, arbitrage and CRM stay example apps outside the library.
 
 ## 1.0
 
-API stability promise for the library, a real-account verified test matrix per supported workflow, and a
+An API stability promise for the library, a real-account verified test matrix per supported workflow, and a
 documented list of what is intentionally not covered.

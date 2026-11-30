@@ -1,9 +1,5 @@
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Globalization;
-using KoLibri.Cli.Repl;
-using KoLibri.Core.Basis;
-using KoLibri.Core.Spiel;
+using KoLibri;
 
 internal static partial class KolibriCli
 {
@@ -39,83 +35,80 @@ internal static partial class KolibriCli
         if (string.IsNullOrEmpty(password)) throw new ArgumentException("Password is missing.");
 
         var rememberPassword = !HasFlag(args, "--no-remember-password");
-        var login = await new KoLLoginClient().LoginAsync(username, password, rememberPassword);
-        var accounts = AccountSessionManager.CreateDefault();
-        await accounts.SetProfileAsync(new AccountProfile
+        await using var client = CreateClient();
+        // An explicit login with a name and password is the user's decision to (re)bind the role.
+        await using var session = await client.LoginAsync(username, password, new LoginOptions
         {
-            Id = role == AccountRole.Main ? "main" : "mallbot",
-            DisplayName = username,
-            Role = role,
-            Enabled = true
+            AccountId = AccountIdOf(role),
+            RememberPassword = rememberPassword,
+            AllowIdentityChange = true
         });
-        await accounts.SetCredentialsAsync(role, login.Credentials);
-        WriteJson(new { ok = true, role = role.ToString(), username, rememberPassword, loggedInAt = login.LoggedInAt });
+        if (session.Account.PlayerId is null)
+            Console.Error.WriteLine("login: could not verify the player id; saving without it.");
+        WriteJson(new { ok = true, role = role.ToString(), username, rememberPassword, loggedInAt = DateTimeOffset.UtcNow });
         return 0;
     }
 
+    internal enum SessionProbe { Works, Rejected, Unreachable }
+
     /// <summary>
-    /// Asks KoL whether the session still works. The answer comes back as
-    /// a redirect to the login page when the session was dropped.
+    /// Asks KoL whether the session still works. Only a login page, a 401/403 or a status answer without a player id
+    /// counts as a rejection; timeouts, network errors and other HTTP errors (e.g. 503) leave the question open.
+    /// The probe uses the action lane on purpose: there the library never logs in again by itself.
     /// </summary>
-    private static async Task<bool> SessionStillWorksAsync(AccountCredentials credentials)
+    internal static async Task<SessionProbe> ProbeSessionAsync(KolibriSession session)
     {
         try
         {
-            using var http = KoLLoginClient.CreateAuthenticatedClient(
-                credentials,
-                new Uri("https://www.kingdomofloathing.com/"));
-            var response = await http.GetAsync(
-                new Uri("https://www.kingdomofloathing.com/api.php?what=status&for=KoLibri"));
-            if (!response.IsSuccessStatusCode) return false;
-            var location = response.Headers.Location?.ToString() ?? string.Empty;
-            if (location.Contains("login.php", StringComparison.OrdinalIgnoreCase)) return false;
-            var body = await response.Content.ReadAsStringAsync();
-            return body.Contains("playerid", StringComparison.OrdinalIgnoreCase);
+            var page = await session.GetPageAsync("api.php",
+                new Dictionary<string, string> { ["what"] = "status", ["for"] = "KoLibri" }, RequestLane.Action).ConfigureAwait(false);
+            return page.Html.Contains("playerid", StringComparison.OrdinalIgnoreCase) ? SessionProbe.Works : SessionProbe.Rejected;
         }
-        catch (HttpRequestException)
+        catch (SessionExpiredException) { return SessionProbe.Rejected; }
+        catch (UnexpectedPageException) { return SessionProbe.Unreachable; }
+        catch (HttpRequestException) { return SessionProbe.Unreachable; }
+        catch (TaskCanceledException) { return SessionProbe.Unreachable; }
+    }
+
+    internal static object LoginStatusRow(AccountRole role, Account? account, SessionProbe? probe, DateTimeOffset? now = null)
+    {
+        var expired = account?.SessionExpiresAt is { } at && at <= (now ?? DateTimeOffset.UtcNow);
+        var hasCookie = account is not null && (account.HasSession || expired);
+        var rejected = probe == SessionProbe.Rejected;
+        var unreachable = probe == SessionProbe.Unreachable;
+        return new
         {
-            return false;
-        }
-        catch (TaskCanceledException)
-        {
-            return false;
-        }
+            role = role.ToString(),
+            profileId = account?.Id.Value,
+            displayName = account?.PlayerName,
+            enabled = account is not null,
+            hasCookie,
+            expired,
+            expiresAt = account?.SessionExpiresAt,
+            // true only when KoL itself answered with a rejection
+            rejectedByServer = rejected,
+            // true when the check could not reach KoL (timeout, 5xx); the session is then neither confirmed nor rejected
+            serverUnreachable = unreachable,
+            // null = unknown (KoL not reachable)
+            usable = unreachable ? (bool?)null : hasCookie && !expired && !rejected,
+            endpoint = (string?)null
+        };
     }
 
     private static async Task<int> LoginStatusAsync(string[] args)
     {
-        var accounts = AccountSessionManager.CreateDefault();
-        await accounts.InitializeAsync();
-        var profiles = await accounts.GetAccountsAsync();
+        await using var client = CreateClient();
         var rows = new List<object>();
         foreach (var role in Enum.GetValues<AccountRole>())
         {
-            var profile = profiles.FirstOrDefault(p => p.Role == role);
-            var session = await accounts.GetSessionAsync(role, includeExpired: true);
-            var expired = session?.IsExpired() ?? false;
-            var hasCookie = !string.IsNullOrWhiteSpace(session?.Credentials.CookieHeader);
-            // The stored expiry only says when the cookie runs out. KoL
-            // drops a session earlier — when the password is changed or
-            // the account is signed out elsewhere — so the session is
-            // asked whether it still works.
-            var rejected = false;
-            if (hasCookie && !expired)
+            var account = (await client.Accounts.ListAsync()).FirstOrDefault(a => a.Id.Value == AccountIdOf(role));
+            SessionProbe? probe = null;
+            if (account is { HasSession: true })
             {
-                rejected = !await SessionStillWorksAsync(session!.Credentials).ConfigureAwait(false);
+                await using var session = await client.OpenAsync(account.Id.Value);
+                probe = await ProbeSessionAsync(session).ConfigureAwait(false);
             }
-            rows.Add(new
-            {
-                role = role.ToString(),
-                profileId = profile?.Id,
-                displayName = profile?.DisplayName,
-                enabled = profile?.Enabled ?? false,
-                hasCookie,
-                expired,
-                rejectedByServer = rejected,
-                usable = hasCookie && !expired && !rejected,
-                loggedInAt = session?.Credentials.ExpiresAt,
-                endpoint = session?.Profile.Endpoint?.ToString()
-            });
+            rows.Add(LoginStatusRow(role, account, probe));
         }
         WriteJson(new
         {
@@ -125,13 +118,11 @@ internal static partial class KolibriCli
         return 0;
     }
 
-    private static async Task<int> LoginClearAsync(string[] args)
+    internal static async Task<int> LoginClearAsync(string[] args)
     {
-        var roleValue = GetOption(args, "--role");
-        var roles = ResolveLoginRoles(roleValue);
-        var accounts = AccountSessionManager.CreateDefault();
-        await accounts.InitializeAsync();
-        var cleared = await LoginClear.ClearAsync(accounts, roles);
+        var roles = StrictOptions.LoginRoles(args);
+        await using var client = CreateClient();
+        var cleared = await LoginClear.ClearAsync(client.Accounts, roles);
         foreach (var role in roles)
         {
             Console.Error.WriteLine(cleared.Contains(role)
@@ -144,132 +135,82 @@ internal static partial class KolibriCli
 
     private static async Task<int> LoginRefreshAsync(string[] args)
     {
-        var roleValue = GetOption(args, "--role") ?? "main";
-        var role = ParseRole(roleValue);
-        var username = GetOption(args, "--username");
-        var password = GetOption(args, "--password");
-        if (string.IsNullOrWhiteSpace(username) && string.IsNullOrEmpty(password))
+        var role = StrictOptions.Role(args);
+        var username = StrictOptions.Value(args, "--username");
+        var password = StrictOptions.Value(args, "--password");
+        var rememberFlag = HasFlag(args, "--no-remember-password") ? false : (bool?)null;
+        await using var client = CreateClient();
+        var current = await client.Accounts.FindAsync(AccountIdOf(role));
+        var storedPassword = current?.HasPassword == true;
+        if (string.IsNullOrWhiteSpace(username) && string.IsNullOrEmpty(password) && storedPassword)
         {
             // No flags: log in again with the password saved for this role. It is never printed.
-            var stored = AccountSessionManager.CreateDefault();
-            await stored.InitializeAsync();
-            var current = await stored.GetSessionAsync(role, includeExpired: true);
-            if (current is null)
-                throw new ArgumentException($"No stored account for {role}. Run 'login {role.ToString().ToLowerInvariant()}' first.");
-            var renewed = await stored.ReconnectAsync(current,
-                (user, pass, token) => new KoLLoginClient().LoginAsync(user, pass, true, token));
-            if (renewed is null)
-                throw new ArgumentException($"No password stored for {role}. Log in with --username/--password first.");
+            await using var session = await client.OpenAsync(AccountIdOf(role));
+            await session.ReconnectAsync();
             WriteJson(new { command = "login refresh", role = role.ToString(), ok = true, usedSavedPassword = true });
             return 0;
         }
         if (string.IsNullOrWhiteSpace(username) || string.IsNullOrEmpty(password))
         {
-            // Fall back to interactive prompt when neither flag was supplied.
-            if (!Console.IsInputRedirected)
+            // No saved password (or only one flag): ask on the terminal.
+            if (Console.IsInputRedirected)
+                throw new ArgumentException(
+                    $"No password stored for {role} and input is not a terminal. Pass --username and --password, or run 'login refresh --role {role.ToString().ToLowerInvariant()}' in a terminal.");
+            if (string.IsNullOrWhiteSpace(username))
             {
-                if (string.IsNullOrWhiteSpace(username))
-                {
-                    Console.Error.Write($"login refresh {role} Username: ");
-                    username = Console.ReadLine()?.Trim();
-                }
-                if (string.IsNullOrEmpty(password))
-                {
-                    password = await ReadPasswordAsync();
-                }
+                var suggestion = current?.PlayerName;
+                Console.Error.Write($"login refresh {role} Username{(string.IsNullOrWhiteSpace(suggestion) ? "" : $" [{suggestion}]")}: ");
+                username = Console.ReadLine()?.Trim();
+                if (string.IsNullOrWhiteSpace(username)) username = suggestion;
             }
+            if (string.IsNullOrEmpty(password))
+                password = await ReadPasswordAsync();
         }
         if (string.IsNullOrWhiteSpace(username) || string.IsNullOrEmpty(password))
-            throw new ArgumentException("login refresh requires --username and --password.");
+            throw new ArgumentException("login refresh requires a username and a password.");
 
-        var login = await new KoLLoginClient().LoginAsync(username, password, rememberPassword: true);
-        var accounts = AccountSessionManager.CreateDefault();
-        await accounts.InitializeAsync();
-        await accounts.SetCredentialsAsync(role, login.Credentials);
-        WriteJson(new
+        // Keep the earlier choice: an account that had no password stored keeps having none, unless told otherwise.
+        var rememberPassword = rememberFlag ?? (current is null || storedPassword);
+        KolibriSession renewed;
+        try
         {
-            command = "login refresh",
-            role = role.ToString(),
-            ok = true,
-            loggedInAt = login.LoggedInAt
-        });
-        return 0;
-    }
-
-    private static async Task<int> DailyAuditCommandAsync(string[] args)
-    {
-        // Usage:
-        //   kolibri daily-audit [path] [--tail N] [--verify] [--role X]
-        var path = args.Length > 0 && !args[0].StartsWith('-')
-            ? args[0]
-            : KoLibri.Core.Spiel.BridgeAuditLog.DefaultPath();
-        var tail = int.TryParse(GetOption(args, "--tail"), out var t) ? t : 0;
-        var verify = args.Any(a => string.Equals(a, "--verify", StringComparison.OrdinalIgnoreCase));
-        var roleFilter = GetOption(args, "--role");
-        var accountFilter = GetOption(args, "--account");
-
-        await using var log = new KoLibri.Core.Spiel.BridgeAuditLog(path);
-        var rows = log.ReadSealedEvents();
-        if (verify)
-        {
-            var breakInfo = log.VerifyChain();
-            if (breakInfo is null)
+            renewed = await client.LoginAsync(username, password, new LoginOptions
             {
-                WriteJson(new { command = "daily-audit", path, state = "verified", rowCount = rows.Count });
-                return 0;
-            }
-            WriteJson(new
-            {
-                command = "daily-audit",
-                path,
-                state = "broken",
-                breakIndex = breakInfo.Index,
-                brokenAction = breakInfo.BrokenRow.AuditEvent.Action,
-                expectedHash = breakInfo.ExpectedHash,
-                actualHash = breakInfo.BrokenRow.Hash
+                AccountId = AccountIdOf(role),
+                RememberPassword = rememberPassword,
+                AllowIdentityChange = HasFlag(args, "--switch-account")
             });
+        }
+        catch (IdentityMismatchException exception)
+        {
+            WriteJson(new { command = "login refresh", role = role.ToString(), ok = false, error = exception.Message });
             return 1;
         }
-        IEnumerable<KoLibri.Core.Basis.SealedAuditEvent> filtered = rows;
-        if (!string.IsNullOrWhiteSpace(roleFilter))
+        await using (renewed)
         {
-            // legacy `role` filter maps Main/Mallbot to accountId values; we
-            // treat either as a substring match so the operator can grep.
-            filtered = filtered.Where(r =>
-                r.AuditEvent.AccountId?.Contains(roleFilter, StringComparison.OrdinalIgnoreCase) == true);
-        }
-        if (!string.IsNullOrWhiteSpace(accountFilter))
-        {
-            filtered = filtered.Where(r =>
-                r.AuditEvent.AccountId?.Contains(accountFilter, StringComparison.OrdinalIgnoreCase) == true);
-        }
-        var ordered = filtered.ToArray();
-        if (tail > 0) ordered = ordered.TakeLast(tail).ToArray();
-        WriteJson(new
-        {
-            command = "daily-audit",
-            path,
-            rowCount = ordered.Length,
-            rows = ordered.Select(r => new
+            var account = renewed.Account;
+            if (account.PlayerId is null)
+                throw new InvalidOperationException(
+                    "login refresh: KoL did not report which player this session belongs to; the session was stored without a verified player id.");
+            WriteJson(new
             {
-                occurredAt = r.AuditEvent.OccurredAt,
-                phase = r.AuditEvent.Phase.ToString(),
-                accountId = r.AuditEvent.AccountId,
-                action = r.AuditEvent.Action,
-                status = r.AuditEvent.Status,
-                requestId = r.AuditEvent.RequestId,
-                message = r.AuditEvent.Message,
-                hash = r.Hash
-            })
-        });
+                command = "login refresh",
+                role = role.ToString(),
+                ok = true,
+                rememberPassword,
+                player = account.PlayerName,
+                playerId = account.PlayerId?.ToString(CultureInfo.InvariantCulture),
+                accountChanged = current?.PlayerId is { } before && before != account.PlayerId,
+                loggedInAt = DateTimeOffset.UtcNow
+            });
+        }
         return 0;
     }
 
     private static async Task<int> TokenDispatchAsync(string[] args)
     {
         var sub = args.Length > 0 ? args[0].ToLowerInvariant() : "show";
-        var store = new KoLibri.Core.Basis.ApprovalTokenStore(
-            KoLibri.Core.Basis.ApprovalTokenStore.DefaultRoot());
+        using var store = new ApprovalTokenStore(AgentGuard.TokenRoot);
         switch (sub)
         {
             case "mint":
@@ -277,10 +218,7 @@ internal static partial class KolibriCli
             {
                 var label = GetOption(args[1..], "--label");
                 var token = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
-                var record = new KoLibri.Core.Basis.ApprovalToken(
-                    Token: token,
-                    CreatedAt: DateTimeOffset.UtcNow,
-                    Label: label ?? "kolibri-cli");
+                var record = new ApprovalToken(Token: token, CreatedAt: DateTimeOffset.UtcNow, Label: label ?? "kolibri-cli");
                 await store.SaveAsync(record);
                 WriteJson(new
                 {
@@ -315,13 +253,5 @@ internal static partial class KolibriCli
                 Console.Error.WriteLine("token: subcommand must be mint or show.");
                 return 2;
         }
-    }
-
-    private static List<AccountRole> ResolveLoginRoles(string? roleValue)
-    {
-        var value = (roleValue ?? "all").Trim().ToLowerInvariant();
-        if (value is "all" or "both")
-            return new() { AccountRole.Main, AccountRole.Mallbot };
-        return new() { ParseRole(value) };
     }
 }

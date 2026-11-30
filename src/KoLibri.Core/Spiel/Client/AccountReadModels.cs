@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using KoLibri.Core.Basis;
 
@@ -13,9 +14,13 @@ public sealed record KoLStatusSnapshot(
     DateTimeOffset FetchedAt,
     bool IsStale = false)
 {
+    internal Exception? RefreshFailure { get; init; }
+
     // Optional combat fields keep the original positional contract intact.
     // Older status endpoints may omit them; callers must then treat recovery
     // as blocked until a richer snapshot is available.
+    /// <summary>False when the status payload carried no adventure counter (Adventures is then a placeholder 0, not a reading).</summary>
+    public bool AdventuresKnown { get; init; } = true;
     public int CurrentHp { get; init; }
     public int MaximumHp { get; init; }
     public int CurrentMp { get; init; }
@@ -33,6 +38,19 @@ public sealed record KoLStatusSnapshot(
     public IReadOnlyList<KoLTimedEffect> TimedEffects { get; init; } = Array.Empty<KoLTimedEffect>();
     public string? PlayerId { get; init; }
     public string? FamiliarId { get; init; }
+    /// <summary>The familiar's name when the status reports one; null when it does not (the charpane then shows the id).</summary>
+    public string? FamiliarName { get; init; }
+    /// <summary>Organ capacities when the status reports them; null when it does not (the charpane then marks defaults as assumed).</summary>
+    public int? FullnessLimit { get; init; }
+    public int? InebrietyLimit { get; init; }
+    public int? SpleenLimit { get; init; }
+    /// <summary>Known skill names (api.php "skills" or charsheet.php); null when the skill list was not read.</summary>
+    public IReadOnlyList<string>? Skills { get; init; }
+    /// <summary>Where the three limits came from. Unknown means they are null and must be shown as "?".</summary>
+    public OrganLimitConfidence OrganLimitConfidence { get; init; }
+    public string? OrganLimitNote { get; init; }
+    /// <summary>Familiar weight in pounds when the status endpoint reports it (api.php "famlevel").</summary>
+    public int? FamiliarWeight { get; init; }
     public string? ClassId { get; init; }
     public IReadOnlyDictionary<string, string> Equipment { get; init; }
         = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -95,6 +113,7 @@ public sealed class KoLAccountReadClient : IAccountReadClient
     private readonly object _cacheGate = new();
     private DateTimeOffset? _lastRequest;
     private KoLStatusSnapshot? _status;
+    private int _statusEpoch;
     private KoLInventorySnapshot? _inventory;
     private readonly Func<string, string?>? _itemNameResolver;
 
@@ -121,29 +140,77 @@ public sealed class KoLAccountReadClient : IAccountReadClient
     public async Task<KoLStatusSnapshot> FetchStatusAsync(bool forceRefresh = false, CancellationToken cancellationToken = default)
     {
         var now = _clock.GetUtcNow();
+        int epoch;
         lock (_cacheGate)
         {
             if (!forceRefresh && _status is { } cached && now - cached.FetchedAt <= _policy.CacheTtl)
                 return cached;
+            epoch = _statusEpoch;
         }
 
         try
         {
             var json = await GetJsonAsync(KoLRoutes.Status("status"), cancellationToken).ConfigureAwait(false);
             var snapshot = ParseStatus(json, _clock.GetUtcNow());
-            lock (_cacheGate) _status = snapshot;
+            if (snapshot.Skills is null && ReadCharsheetForOrganLimits) snapshot = snapshot with { Skills = await ReadSkillsFromCharsheetAsync(cancellationToken).ConfigureAwait(false) };
+            snapshot = OrganLimitDeriver.Apply(snapshot);
+            lock (_cacheGate)
+            {
+                if (_statusEpoch == epoch) _status = snapshot;
+            }
             return snapshot;
         }
+        catch (HttpRequestException exception) when (exception.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            // The server rejected the session. A cached status cannot confirm it anymore.
+            lock (_cacheGate)
+            {
+                _statusEpoch++;
+                _status = null;
+            }
+            throw;
+        }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
-            && exception is not KoLHtmlResponseException { Kind: KoLHtmlResponseKind.LoginPage })
+            && KoLHtmlResponseClassifier.IsActionFailure(exception, cancellationToken))
         {
             lock (_cacheGate)
             {
                 if (_status is { } stale && now - stale.FetchedAt <= _policy.MaxStale)
-                    return stale with { IsStale = true };
+                    return stale with { IsStale = true, RefreshFailure = exception };
             }
             throw;
         }
+    }
+
+    /// <summary>Opt-in: one extra charsheet.php read (cached an hour) so organ limits can be derived when api.php
+    /// has no skill list. Off by default so action/verification clients pay no extra request per status read.</summary>
+    public bool ReadCharsheetForOrganLimits { get; init; }
+
+    private IReadOnlyList<string>? _charsheetSkills;
+    private DateTimeOffset _charsheetSkillsAt;
+
+    /// <summary>When api.php status has no skill list, the character's skills come from charsheet.php (cached for an hour;
+    /// skills change rarely). Session rejection propagates. Other failures leave the last good list, or null.</summary>
+    private async Task<IReadOnlyList<string>?> ReadSkillsFromCharsheetAsync(CancellationToken cancellationToken)
+    {
+        var now = _clock.GetUtcNow();
+        if (_charsheetSkills is not null && now - _charsheetSkillsAt < TimeSpan.FromHours(1)) return _charsheetSkills;
+        try
+        {
+            var html = await ReadAccountPageAsync("charsheet.php", cancellationToken).ConfigureAwait(false);
+            if (OrganLimitDeriver.ParseCharsheetSkills(html) is { } skills)
+            {
+                _charsheetSkills = skills;
+                _charsheetSkillsAt = now;
+            }
+        }
+        catch (HttpRequestException exception) when (exception.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            throw;
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested
+            && KoLHtmlResponseClassifier.IsActionFailure(exception, cancellationToken)) { }
+        return _charsheetSkills;
     }
 
     public async Task<KoLInventorySnapshot> FetchInventoryAsync(bool forceRefresh = false, CancellationToken cancellationToken = default)
@@ -163,7 +230,7 @@ public sealed class KoLAccountReadClient : IAccountReadClient
             return snapshot;
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
-            && exception is not KoLHtmlResponseException { Kind: KoLHtmlResponseKind.LoginPage })
+            && KoLHtmlResponseClassifier.IsActionFailure(exception, cancellationToken))
         {
             lock (_cacheGate)
             {
@@ -551,14 +618,16 @@ public sealed class KoLAccountReadClient : IAccountReadClient
         if (!Enum.IsDefined(folder)) throw new ArgumentOutOfRangeException(nameof(folder));
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionHash);
-        if (id.Any(character => character is < '0' or > '9'))
+        // KoL's messageform posts the checkbox as sel<id>=on; accept the bare ID or the field name.
+        var digits = id.StartsWith("sel", StringComparison.OrdinalIgnoreCase) ? id[3..] : id;
+        if (digits.Length == 0 || digits.Any(character => character is < '0' or > '9'))
             throw new ArgumentException("Message ID must contain only digits.", nameof(id));
 
         var uri = new Uri(_baseUri, "messages.php");
         _security.EnsureAllowed(uri, "KoLmail");
         using var form = new FormUrlEncodedContent(new Dictionary<string, string>
         {
-            ["box"] = folder.ToString(), ["the_action"] = action, [id] = "on", ["pwd"] = sessionHash
+            ["box"] = folder.ToString(), ["the_action"] = action, ["sel" + digits] = "on", ["pwd"] = sessionHash
         });
         using var response = await _http.PostAsync(uri, form, cancellationToken).ConfigureAwait(false);
         _security.EnsureResponseUri(uri, response.RequestMessage?.RequestUri);
@@ -630,7 +699,9 @@ public sealed class KoLAccountReadClient : IAccountReadClient
         _security.EnsureResponseUri(uri, response.RequestMessage?.RequestUri);
         RejectLoginRedirect(uri, response);
         response.EnsureSuccessStatusCode();
-        return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        KoLHtmlResponseClassifier.ThrowIfLoginPage(response, body);
+        return body;
     }
 
     private void RejectLoginRedirect(Uri uri, HttpResponseMessage response)
@@ -648,6 +719,7 @@ public sealed class KoLAccountReadClient : IAccountReadClient
     {
         lock (_cacheGate)
         {
+            _statusEpoch++;
             _status = null;
             _inventory = null;
         }
@@ -706,13 +778,20 @@ public sealed class KoLAccountReadClient : IAccountReadClient
             IntValue(root, "level"),
             fetchedAt)
         {
+            AdventuresKnown = NullableIntValue(root, "adventures", "adventure", "turns") is not null,
             CurrentHp = IntValue(root, "currenthp", "current_hp", "hp", "hitpoints", "health"),
             MaximumHp = IntValue(root, "maximumhp", "maximum_hp", "maxhp", "max_hp", "maxhitpoints", "max_health"),
             CurrentMp = IntValue(root, "currentmp", "current_mp", "mp", "mana"),
             MaximumMp = IntValue(root, "maximummp", "maximum_mp", "maxmp", "max_mp", "maxmana"),
             PlayerId = StringValue(root, "playerid"),
             FamiliarId = StringValue(root, "familiarid", "familiar_id", "familiar"),
+            FamiliarWeight = NullableIntValue(root, "famlevel", "familiar_weight"),
+            FamiliarName = StringValue(root, "familiarname", "familiar_name", "famname"),
+            FullnessLimit = NullableIntValue(root, "fullnessmax", "fullness_max", "maxfullness", "fullmax"),
+            InebrietyLimit = NullableIntValue(root, "drunkmax", "drunk_max", "inebrietymax", "maxdrunk", "maxinebriety"),
+            SpleenLimit = NullableIntValue(root, "spleenmax", "spleen_max", "maxspleen"),
             ClassId = StringValue(root, "classid", "class_id", "class"),
+            Skills = ReadSkillNames(root),
             Fullness = NullableIntValue(root, "full", "fullness"),
             Inebriety = NullableIntValue(root, "drunk", "drunkenness", "inebriety"),
             Spleen = NullableIntValue(root, "spleen", "spleenuse"),
@@ -803,6 +882,23 @@ public sealed class KoLAccountReadClient : IAccountReadClient
 
     private static int? NullableIntValue(JsonElement element, params string[] names)
         => int.TryParse(StringValue(element, names), out var value) ? value : null;
+
+    /// <summary>Skill names from an api.php "skills" array or object; null when the payload has none.</summary>
+    private static IReadOnlyList<string>? ReadSkillNames(JsonElement root)
+    {
+        if (!root.TryGetProperty("skills", out var skills)) return null;
+        if (skills.ValueKind == JsonValueKind.Array)
+            return skills.EnumerateArray().Select(i => i.ValueKind == JsonValueKind.String ? i.GetString() : null)
+                .Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => n!).ToArray();
+        if (skills.ValueKind == JsonValueKind.Object)
+        {
+            // Either {"id":"Name"} or {"Name":1}; values that are not names fall back to the key.
+            return skills.EnumerateObject()
+                .Select(p => p.Value.ValueKind == JsonValueKind.String && !int.TryParse(p.Value.GetString(), out _) ? p.Value.GetString()! : p.Name)
+                .Where(n => !int.TryParse(n, out _)).ToArray();
+        }
+        return null;
+    }
 
     private static IReadOnlyList<KoLTimedEffect> ReadTimedEffects(JsonElement root)
     {

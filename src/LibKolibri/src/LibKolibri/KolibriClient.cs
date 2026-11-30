@@ -8,13 +8,14 @@ namespace LibKolibri;
 public sealed class KolibriLoginRequiredException(string message) : InvalidOperationException(message);
 
 /// <summary>One step of the Internet Meme Shop run and what KoL answered.</summary>
-public sealed record MemeShopStepResult(string Description, bool Accepted, string Message);
+public sealed record MemeShopStepResult(string Description, bool Accepted, string Message, bool Unclear = false);
 
 /// <summary>Outcome of <see cref="KolibriClient.RunMemeShopAsync"/>.</summary>
 public sealed record MemeShopRunResult(
     string Verdict,
     IReadOnlyList<MemeShopStepResult> Steps,
-    BaconArbitrageExecutor.Outcome? BaconTopUp);
+    BaconArbitrageExecutor.Outcome? BaconTopUp,
+    bool Unclear = false);
 
 /// <summary>
 /// The front door of LibKolibri: sign in, read the account, search and buy in the mall, run the
@@ -38,8 +39,8 @@ public sealed class KolibriClient : IDisposable
         _accounts = accounts;
         _session = session;
         _http = KoLLoginClient.CreateAuthenticatedClient(session.Credentials, KolBase);
-        _read = new KoLAccountReadClient(_http);
-        _mall = new KoLMallReadClient(_http);
+        _read = new KoLAccountReadClient(_http) { ReadCharsheetForOrganLimits = true };
+        _mall = new KoLMallReadClient(_http, itemNameResolver: KoLibri.Core.Spiel.BundledItemNames.Resolver);
     }
 
     public AccountRole Role => _session.Profile.Role;
@@ -58,14 +59,25 @@ public sealed class KolibriClient : IDisposable
         await manager.InitializeAsync(cancellationToken).ConfigureAwait(false);
         var login = await new KoLLoginClient()
             .LoginAsync(username, password, rememberPassword, cancellationToken).ConfigureAwait(false);
-        await manager.SetProfileAsync(new AccountProfile
+        using (var probe = KoLLoginClient.CreateAuthenticatedClient(login.Credentials, KolBase))
         {
-            Id = role == AccountRole.Main ? "main" : "mallbot",
-            DisplayName = login.UserName,
-            Role = role,
-            Enabled = true
-        }, cancellationToken).ConfigureAwait(false);
-        await manager.SetCredentialsAsync(role, login.Credentials, cancellationToken).ConfigureAwait(false);
+            var verified = await KoLPwdHashResolver.TryReadIdentityAsync(probe, cancellationToken).ConfigureAwait(false);
+            if (verified is not null)
+                // An explicit login with a name and password is the user's decision to (re)bind the role.
+                await manager.ApplyVerifiedLoginAsync(role, verified, login.Credentials, allowAccountChange: true, cancellationToken)
+                    .ConfigureAwait(false);
+            else
+            {
+                await manager.SetProfileAsync(new AccountProfile
+                {
+                    Id = role == AccountRole.Main ? "main" : "mallbot",
+                    DisplayName = login.UserName,
+                    Role = role,
+                    Enabled = true
+                }, cancellationToken).ConfigureAwait(false);
+                await manager.SetCredentialsAsync(role, login.Credentials, cancellationToken).ConfigureAwait(false);
+            }
+        }
         var session = await manager.GetRequiredSessionAsync(role, cancellationToken).ConfigureAwait(false);
         return new KolibriClient(manager, session);
     }
@@ -148,6 +160,9 @@ public sealed class KolibriClient : IDisposable
                 topUp = await BuyCheapAsync(BaconArbitrageExecutor.Ids.Bacon, "BACON", needed,
                     maxBaconPrice, meatReserve, cancellationToken).ConfigureAwait(false);
                 bacon += topUp.Quantity;
+                // A BACON purchase whose answer is unknown may be booked: stop before the shop steps.
+                if (topUp.Unclear)
+                    return new MemeShopRunResult("Unclear", Array.Empty<MemeShopStepResult>(), topUp, Unclear: true);
             }
         }
         var plan = new DailyInternetShopPlanner().Plan(new InternetShopSnapshot
@@ -159,14 +174,16 @@ public sealed class KolibriClient : IDisposable
         });
         var dispatcher = new FreePullDispatcher(_http, FreePullDispatcher.DefaultBaseUri);
         var results = new List<MemeShopStepResult>();
+        var unclear = false;
         foreach (var step in plan.Steps)
         {
-            var (accepted, message) = await AutoCombatDailyBridge.ExecuteMemeStepAsync(
+            var (accepted, message, stepUnclear) = await AutoCombatDailyBridge.ExecuteMemeStepDetailedAsync(
                 new ChoiceStepSpec(step.ChoiceId, step.OptionId), dispatcher, _session.Credentials,
                 store, Role.ToString(), cancellationToken).ConfigureAwait(false);
-            results.Add(new MemeShopStepResult(step.Description, accepted, message));
+            results.Add(new MemeShopStepResult(step.Description, accepted, message, stepUnclear));
+            if (stepUnclear) { unclear = true; break; }
         }
-        return new MemeShopRunResult(plan.Verdict.ToString(), results, topUp);
+        return new MemeShopRunResult(unclear ? "Unclear" : plan.Verdict.ToString(), results, topUp, unclear);
     }
 
     /// <summary>
@@ -202,13 +219,31 @@ public sealed class KolibriClient : IDisposable
             .ConfigureAwait(false);
     }
 
+    /// <summary>Typed variant of <see cref="SendKMailAsync"/>: a lost reply is Unconfirmed, not "not sent".</summary>
+    public async Task<KoLMailSendOutcome> SendKMailOutcomeAsync(
+        string recipient, string message, IReadOnlyList<KoLMailAttachment>? items = null, long meat = 0,
+        CancellationToken cancellationToken = default)
+    {
+        var hash = await new FreePullDispatcher(_http, FreePullDispatcher.DefaultBaseUri)
+            .ReadSessionHashAsync(_session.Credentials, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(hash))
+            throw new InvalidOperationException("No request hash for this account; nothing was sent.");
+        return await KoLMailbox.SendWithOutcomeAsync(_http, hash, recipient, message, items ?? [], meat, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Uses an inventory item <paramref name="quantity"/> times (one request each, stops at the first
     /// refusal). Returns how many uses KoL confirmed by the inventory count going down.
     /// </summary>
+    /// <summary>Items that stay in the inventory when used (cheap toaster, infinite BACON machine). A fallback for
+    /// callers without a catalog; callers that know better pass <c>reusable</c>.</summary>
+    public static readonly IReadOnlySet<int> KnownReusableItemIds = new HashSet<int> { 637, 9025 };
+
     public async Task<(int Used, string? Rejection)> UseItemAsync(
-        int itemId, int quantity, CancellationToken cancellationToken = default)
+        int itemId, int quantity, CancellationToken cancellationToken = default, bool reusable = false)
     {
+        reusable |= KnownReusableItemIds.Contains(itemId);
         ArgumentOutOfRangeException.ThrowIfLessThan(quantity, 1);
         var hash = await new FreePullDispatcher(_http, FreePullDispatcher.DefaultBaseUri)
             .ReadSessionHashAsync(_session.Credentials, cancellationToken).ConfigureAwait(false);
@@ -224,7 +259,10 @@ public sealed class KolibriClient : IDisposable
         {
             var result = await actions.ExecuteAsync(new UseInventoryItem(itemId), cancellationToken).ConfigureAwait(false);
             var after = result.Inventory.IsStale ? current : Count(result.Inventory);
-            if (after >= current) { rejection = result.RejectionReason ?? "KoL did not confirm the use."; break; }
+            if (result.RejectionReason is not null) { rejection = result.RejectionReason; break; }
+            // A reusable item keeps its stock: KoL accepting the request (no refusal text) is the evidence.
+            if (reusable && !result.Inventory.IsStale) { used++; continue; }
+            if (after >= current) { rejection = "KoL did not confirm the use."; break; }
             used++;
             current = after;
         }
@@ -239,6 +277,21 @@ public sealed class KolibriClient : IDisposable
             throw new InvalidOperationException("No request hash for this account; nothing was sent.");
         return new CharacterActionClient(_http, hash);
     }
+
+    /// <summary>Crimbo 2023 pirate encryption keys: assemble parts, read the rare-item form, redeem keys.</summary>
+    public async Task<PirateKeyClient> OpenPirateKeysAsync(CancellationToken cancellationToken = default)
+    {
+        var hash = await new FreePullDispatcher(_http, FreePullDispatcher.DefaultBaseUri)
+            .ReadSessionHashAsync(_session.Credentials, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(hash))
+            throw new InvalidOperationException("No request hash for this account; nothing was sent.");
+        return new PirateKeyClient(_http, hash);
+    }
+
+    /// <summary>Lists <paramref name="quantity"/> of an item in the own store and reads the store back.</summary>
+    public Task<ShopAddOutcome> AddToShopAsync(int itemId, int quantity, int price, int dailyLimit = 0, CancellationToken cancellationToken = default)
+        => ShopStocker.AddAsync(new StoreLister(_http), _session.Credentials, ct => _mall.FetchOwnShopAsync(true, ct),
+            itemId, quantity, price, dailyLimit, cancellationToken);
 
     /// <summary>
     /// Eats, drinks or takes a spleen item. Returns how many KoL confirmed by the inventory count going
@@ -300,13 +353,16 @@ public sealed class KolibriClient : IDisposable
             .FetchSalesAsync(forceRefresh, cancellationToken);
     }
 
-    /// <summary>Display name of the stored account for a role, or null when none is stored.</summary>
+    /// <summary>
+    /// Name of the other role's player as KoL itself reports it for that role's live session, or throws
+    /// (mismatch with the stored profile, no session, no identity). A transfer must never use a stale stored name.
+    /// </summary>
     public async Task<string?> OtherAccountNameAsync(CancellationToken cancellationToken = default)
     {
         var other = Role == AccountRole.Main ? AccountRole.Mallbot : AccountRole.Main;
-        var session = await _accounts.GetSessionAsync(other, includeExpired: true, cancellationToken: cancellationToken)
+        var identity = await AccountIdentityVerifier.VerifyRoleAsync(_accounts, other, cancellationToken)
             .ConfigureAwait(false);
-        return session?.Profile.DisplayName;
+        return identity.Name;
     }
 
     private async Task<bool> SessionWorksAsync(CancellationToken cancellationToken)
@@ -332,8 +388,8 @@ public sealed class KolibriClient : IDisposable
         _http.Dispose();
         _session = renewed;
         _http = KoLLoginClient.CreateAuthenticatedClient(renewed.Credentials, KolBase);
-        _read = new KoLAccountReadClient(_http);
-        _mall = new KoLMallReadClient(_http);
+        _read = new KoLAccountReadClient(_http) { ReadCharsheetForOrganLimits = true };
+        _mall = new KoLMallReadClient(_http, itemNameResolver: KoLibri.Core.Spiel.BundledItemNames.Resolver);
     }
 
     public void Dispose() => _http.Dispose();

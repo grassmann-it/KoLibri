@@ -241,6 +241,10 @@ public sealed class AdventureResponseTooLargeException : AdventureHttpTransportE
 }
 
 /// <summary>Options for the guarded adventure HTTP adapter.</summary>
+/// <summary>Adventures left and whether a fight or choice is open, read before and after an interstitial.</summary>
+/// <param name="Fresh">False when the counter came from a stale/cached status; such a snapshot cannot release a second start.</param>
+public sealed record AdventureStateSnapshot(int Adventures, bool EncounterOpen, bool Fresh = true);
+
 public record AdventureHttpTransportOptions
 {
     public Uri BaseUri { get; init; } =
@@ -257,6 +261,12 @@ public record AdventureHttpTransportOptions
     }
 
     public KoLSecurityPolicy Security { get; init; } = new() { MaxRedirects = 0 };
+
+    /// <summary>
+    /// Reads the adventure count and whether an encounter is open. Needed for the one-time interstitial
+    /// recovery: without it (or when it fails) a start redirected to main.php is never retried.
+    /// </summary>
+    public Func<CancellationToken, Task<AdventureStateSnapshot>>? StateProbe { get; init; }
 
     /// <summary>Compatibility alias for callers using the longer name.</summary>
     public KoLSecurityPolicy SecurityPolicy
@@ -598,6 +608,15 @@ public sealed record AdventureTransportResponse
     /// <summary>Optional echo of the request's action fingerprint.</summary>
     public string? RequestFingerprint { get; init; }
 
+    /// <summary>
+    /// How the HTTP adapter got to this page: each request and its answer ("POST /adventure.php -> 302 /main.php").
+    /// Kept with an archived unknown page so the path that led there is visible.
+    /// </summary>
+    public IReadOnlyList<string> Trail { get; init; } = Array.Empty<string>();
+
+    /// <summary>The page read just before this one on the same request (for example main.php after a redirect).</summary>
+    public string? PrecedingHtml { get; init; }
+
     public string? EffectiveResponseHash
         => ResponseHash
             ?? Observation?.ResponseHash
@@ -763,6 +782,8 @@ public sealed record AdventureExecutionResult
     public string? RequestId { get; init; }
     public AdventureTransportResponse? Response { get; init; }
     public IReadOnlyList<string> Messages { get; init; } = Array.Empty<string>();
+    /// <summary>The redacted copy of the response page when the run stopped on an unknown page; see <see cref="UnknownPageArchive"/>.</summary>
+    public string? UnknownPagePath { get; init; }
 
     public AdventureRunState State => Decision.State;
     public AdventureCheckpoint Checkpoint => Decision.Checkpoint;

@@ -1,6 +1,6 @@
+using System.Net;
 using Avalonia.Controls;
 using Avalonia.Threading;
-using KoLibri.Core.Spiel;
 
 namespace KoLibri.Desktop;
 
@@ -13,79 +13,169 @@ namespace KoLibri.Desktop;
 public sealed partial class MainWindow
 {
     private int _sidebarVersion;
+    private Task? _forcedSidebarRefresh;
+    private KolibriSession? _headerSession;
+    private readonly Dictionary<AccountRole, KolibriSession> _confirmedSessions = new();
+    private KolibriSession? _adventureLogin;
+    private string? _adventureLoginProblem;
 
-    private T? Side<T>(string name) where T : Control => this.FindControl<T>(name);
-
-    private void SetSide(string name, string text)
+    private void ShowCharpane(CharpaneState state, Status? status = null)
     {
-        if (Side<TextBlock>(name) is { } block) block.Text = text;
-    }
-
-    private void SetSideBar(string name, int current, int maximum)
-    {
-        if (Side<ProgressBar>(name) is { } bar)
-            bar.Value = maximum > 0 ? Math.Clamp((double)current / maximum, 0, 1) : 0;
-    }
-
-    private void ShowSidebarOffline(string reason)
-    {
-        SetSide("SidebarName", "Not signed in");
-        SetSide("SidebarRole", $"{_selectedRole} · {reason}");
-        SetSide("SidebarLevel", "Level —");
-        SetSide("SidebarHp", "HP —");
-        SetSide("SidebarMp", "MP —");
-        SetSideBar("SidebarHpBar", 0, 0);
-        SetSideBar("SidebarMpBar", 0, 0);
-        SetSide("SidebarAdventures", "Adventures —");
-        SetSide("SidebarMeat", "Meat —");
-        SetSide("SidebarFullness", "Fullness —");
-        SetSide("SidebarDrunk", "Drunkenness —");
-        SetSide("SidebarSpleen", "Spleen —");
-        SetSide("SidebarFamiliar", "None");
-        SetSide("SidebarEffects", "None");
-    }
-
-    private void ShowSidebarStatus(KoLStatusSnapshot status)
-    {
-        SetSide("SidebarName", status.PlayerName ?? _selectedRole.ToString());
-        SetSide("SidebarRole", status.IsStale ? $"{_selectedRole} · stale" : _selectedRole.ToString());
-        SetSide("SidebarLevel", $"Level {status.Level}");
-        SetSide("SidebarHp", status.MaximumHp > 0 ? $"HP {status.CurrentHp:N0} / {status.MaximumHp:N0}" : "HP —");
-        SetSide("SidebarMp", status.MaximumMp > 0 ? $"MP {status.CurrentMp:N0} / {status.MaximumMp:N0}" : "MP —");
-        SetSideBar("SidebarHpBar", status.CurrentHp, status.MaximumHp);
-        SetSideBar("SidebarMpBar", status.CurrentMp, status.MaximumMp);
-        SetSide("SidebarAdventures", $"Adventures {status.Adventures:N0}");
-        SetSide("SidebarMeat", $"Meat {status.Meat:N0}");
-        SetSide("SidebarFullness", $"Fullness {status.Fullness?.ToString("N0") ?? "—"}");
-        SetSide("SidebarDrunk", $"Drunkenness {status.Inebriety?.ToString("N0") ?? "—"}");
-        SetSide("SidebarSpleen", $"Spleen {status.Spleen?.ToString("N0") ?? "—"}");
-        SetSide("SidebarFamiliar", string.IsNullOrWhiteSpace(status.FamiliarId) || status.FamiliarId == "0"
-            ? "None" : $"Familiar #{status.FamiliarId}");
-        var effects = status.TimedEffects.Count > 0
-            ? status.TimedEffects.Select(e => e.TurnsRemaining > 0 ? $"{e.Name} · {e.TurnsRemaining} turns" : e.Name).ToList()
-            : status.Effects.ToList();
-        SetSide("SidebarEffects", effects.Count == 0 ? "None" : string.Join(Environment.NewLine, effects));
+        _charpaneView?.Show(state);
+        _skillsEffectsModel?.ApplyStatus(status);
     }
 
     /// <summary>Reloads the pane for the selected account; never throws.</summary>
-    private async Task RefreshSidebarAsync(bool forceRefresh = false)
+    private Task RefreshSidebarAsync(bool forceRefresh = false, CancellationToken cancellationToken = default)
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+            return Dispatcher.UIThread.InvokeAsync(() => RefreshSidebarAsync(forceRefresh, cancellationToken));
+        if (_windowToken.IsCancellationRequested || cancellationToken.IsCancellationRequested) return Task.CompletedTask;
+
+        // A navigation refresh can use the fresh snapshot already being fetched for an action.
+        if (!forceRefresh && !cancellationToken.CanBeCanceled && _forcedSidebarRefresh is { IsCompleted: false } pending)
+            return pending;
+        var refresh = LoadSidebarAsync(forceRefresh, cancellationToken);
+        if (forceRefresh) _forcedSidebarRefresh = refresh;
+        return refresh;
+    }
+
+    private async Task LoadSidebarAsync(bool forceRefresh, CancellationToken cancellationToken)
     {
         var version = ++_sidebarVersion;
+        var role = _selectedRole;
         try
         {
-            var status = await _live.LoadStatusAsync(_selectedRole, forceRefresh, CancellationToken.None);
-            if (version != _sidebarVersion) return;
+            var session = await _live.SessionAsync(role, cancellationToken);
+            var status = session is null ? null : await session.Character.GetStatusAsync(forceRefresh, cancellationToken);
+            var problem = status is not null ? null
+                : await _accounts.FindAsync(role, cancellationToken) is { SessionExpiresAt: not null } or { HasSession: true }
+                    ? "The KoL session has expired. Sign in again in Settings."
+                    : $"Sign in as {role} under Settings → Accounts.";
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (status is null) ShowSidebarOffline("signed out");
-                else ShowSidebarStatus(status);
+                if (version != _sidebarVersion || cancellationToken.IsCancellationRequested) return;
+                UpdateHeaderSession(session);
+                _adventureLogin = status is null ? null : session;
+                _adventureLoginProblem = problem;
+                UpdateEncounterActions();
+                if (status is null) ShowCharpane(CharpaneState.SignedOut(role.ToString()));
+                else ShowCharpane(CharpaneState.FromStatus(status, role.ToString()), status);
             });
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The operation ended while its final status was being read.
         }
         catch (Exception exception)
         {
-            if (version == _sidebarVersion)
-                await Dispatcher.UIThread.InvokeAsync(() => ShowSidebarOffline("unavailable"));
-            _ = exception;
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (version != _sidebarVersion || cancellationToken.IsCancellationRequested) return;
+                UpdateHeaderSession(IsTransientSidebarError(exception) ? _confirmedSessions.GetValueOrDefault(role) : null);
+                _adventureLogin = null;
+                _adventureLoginProblem = CharpaneState.DescribeError(exception);
+                UpdateEncounterActions();
+                ShowCharpane(CharpaneState.Failed(role.ToString(), exception));
+                _log.Error($"Character pane: {CharpaneState.DescribeError(exception)}");
+            });
         }
+    }
+
+    private static bool IsTransientSidebarError(Exception exception) => exception switch
+    {
+        SessionExpiredException => false,
+        HttpRequestException { StatusCode: { } status } =>
+            status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests || (int)status >= 500,
+        HttpRequestException or OperationCanceledException or TimeoutException or IOException => true,
+        UnexpectedPageException { Page.Kind: PageKind.Maintenance or PageKind.TooFast } => true,
+        KolibriException { InnerException: { } cause } => IsTransientSidebarError(cause),
+        _ => false
+    };
+
+    private void InvalidateAdventureLogin()
+    {
+        _sidebarVersion++;
+        _forcedSidebarRefresh = null;
+        _headerSession = null;
+        if (this.FindControl<Button>("SignInButton") is { } signIn) signIn.IsVisible = false;
+        _adventureLogin = null;
+        _adventureLoginProblem = null;
+        _skillsEffectsModel?.ApplyStatus(null);
+        UpdateEncounterActions();
+    }
+
+    private void AccountSessionReplaced(AccountRole role, KolibriSession? session) => Dispatcher.UIThread.Post(async () =>
+    {
+        if (_windowToken.IsCancellationRequested) return;
+        // Explicit sign-in and startup reconnect publish their live session here. Opening a saved cookie never does.
+        UpdateConfirmedSession(role, session);
+        if (role == _selectedRole)
+        {
+            InvalidateAdventureLogin();
+            _ = RefreshSidebarAsync();
+        }
+        if (session is not null || _settingsPanel?.IsVisible != true) return;
+        try
+        {
+            var account = await _accounts.FindAsync(role, _windowToken);
+            if (!_windowToken.IsCancellationRequested) UpdateSavedAccount(role, account);
+        }
+        catch (OperationCanceledException) when (_windowToken.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            _log.Error($"Could not refresh the saved {role} profile: {exception.GetType().Name}");
+        }
+    });
+
+    private void CheckAdventureLoginExpiry()
+    {
+        if (_headerSession?.IsExpired == true) UpdateHeaderSession(null);
+        foreach (var (role, session) in _confirmedSessions)
+            if (session.IsExpired) UpdateConfirmedSession(role, null);
+        if (_adventureLogin?.IsExpired != true) return;
+        _adventureLogin = null;
+        _adventureLoginProblem = "The KoL session has expired. Sign in again in Settings.";
+        _skillsEffectsModel?.ApplyStatus(null);
+        UpdateEncounterActions();
+    }
+
+    private void UpdateHeaderSession(KolibriSession? session)
+    {
+        _headerSession = session is { IsExpired: false } ? session : null;
+        UpdateConfirmedSession(_selectedRole, _headerSession);
+        if (this.FindControl<Button>("SignInButton") is { } signIn) signIn.IsVisible = _headerSession is null;
+    }
+
+    private void UpdateConfirmedSession(AccountRole role, KolibriSession? session)
+    {
+        if (session?.IsExpired == true) session = null;
+        if (_confirmedSessions.TryGetValue(role, out var previous) && !ReferenceEquals(previous, session))
+        {
+            previous.Events.Request -= ConfirmedSessionRequest;
+            _confirmedSessions.Remove(role);
+        }
+        if (session is not null)
+        {
+            if (_confirmedSessions.TryAdd(role, session))
+                session.Events.Request += ConfirmedSessionRequest;
+            UpdateSavedAccount(role, session.Account);
+        }
+        else UpdateSettingsAccountStatus(role);
+    }
+
+    private void ConfirmedSessionRequest(object? sender, RequestEventArgs request)
+    {
+        if (request.Kind != PageKind.LoginRequired || DesktopAccounts.RoleOf(request.Account) is not { } role) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_windowToken.IsCancellationRequested
+                || !_confirmedSessions.TryGetValue(role, out var confirmed)
+                || !ReferenceEquals(confirmed.Events, sender)) return;
+            // A rejected request outside the status read can leave an otherwise fresh status in the cache.
+            confirmed.InvalidateAccountReads();
+            if (ReferenceEquals(_headerSession, confirmed)) UpdateHeaderSession(null);
+            else UpdateConfirmedSession(role, null);
+        });
     }
 }

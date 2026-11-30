@@ -265,9 +265,19 @@ public sealed record MallPurchasePolicy
     public long? MaxDailySpend { get; init; } = 500_000;
     public long? MaxMeatPerPurchase { get; init; } = 250_000;
     public int? MaxQuantityPerPurchase { get; init; } = 10;
+    /// <summary>Meat that must stay on the account after the purchase, checked against the fresh commit-time reading (0 .. 1 000 000 000, default 0).</summary>
+    public long MeatReserve { get; init; }
+    /// <summary>How often the inventory is re-read after a confirmed or indeterminate purchase when the item is not visible yet (0 .. 5, default 2).</summary>
+    public int ReconcileReads { get; init; } = 2;
+    /// <summary>Wait before each such re-read (default 3 s).</summary>
+    public TimeSpan ReconcileDelay { get; init; } = TimeSpan.FromSeconds(3);
 
     public void Validate()
     {
+        if (ReconcileReads is < 0 or > 5)
+            throw new ArgumentOutOfRangeException(nameof(ReconcileReads));
+        if (ReconcileDelay < TimeSpan.Zero || ReconcileDelay > TimeSpan.FromMinutes(1))
+            throw new ArgumentOutOfRangeException(nameof(ReconcileDelay));
         if (PreviewLifetime <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(PreviewLifetime));
         if (MaxObservationAge <= TimeSpan.Zero)
@@ -276,6 +286,8 @@ public sealed record MallPurchasePolicy
             throw new ArgumentOutOfRangeException(nameof(MaxDailySpend));
         if (MaxMeatPerPurchase is < 0)
             throw new ArgumentOutOfRangeException(nameof(MaxMeatPerPurchase));
+        if (MeatReserve is < 0 or > 1_000_000_000)
+            throw new ArgumentOutOfRangeException(nameof(MeatReserve));
         if (MaxQuantityPerPurchase is <= 0)
             throw new ArgumentOutOfRangeException(nameof(MaxQuantityPerPurchase));
     }
@@ -331,7 +343,9 @@ public enum MallPurchaseAbortReason
     MeatVerificationFailed,
     InventoryVerificationFailed,
     ItemNotReceived,
-    UnexpectedQuantity
+    UnexpectedQuantity,
+    /// <summary>Fewer units than ordered arrived (a partial purchase).</summary>
+    PartialQuantity
 }
 
 public enum MallPurchaseVerificationStatus
@@ -339,7 +353,9 @@ public enum MallPurchaseVerificationStatus
     NotAttempted,
     Verified,
     Failed,
-    Aborted
+    Aborted,
+    /// <summary>The POST was sent (confirmed or unknown); the caller verifies the inventory later.</summary>
+    Pending
 }
 
 /// <summary>Pure review object returned before any mutation is attempted.</summary>
@@ -452,6 +468,8 @@ public sealed record MallPurchaseTransportCommit
         new MallPurchaseOffer(), new MallPurchaseAccountState(), DateTimeOffset.MinValue);
     public string? ApprovalToken { get; init; }
     public DateTimeOffset CommittedAt { get; init; }
+    /// <summary>The caller verifies the inventory later (batched): the transport must not read after the POST.</summary>
+    public bool DeferVerification { get; init; }
 }
 
 /// <summary>Transport acknowledgement and post-mutation observation.</summary>
@@ -477,6 +495,14 @@ public sealed record MallPurchaseTransportReceipt
 
     public bool Accepted { get; init; }
     public bool Committed => Accepted;
+    /// <summary>
+    /// Typed outcome flag: the POST may have been applied but could not be proven (timeout, 5xx, 429, unreadable
+    /// answer, failed reconciliation). Not <see cref="Accepted"/> and not a certain rejection: the spend stays
+    /// reserved until reconciled. Never derived from <see cref="Message"/>.
+    /// </summary>
+    public bool Indeterminate { get; init; }
+    /// <summary>The purchase is confirmed or may have happened; only a receipt without this is a certain rejection.</summary>
+    public bool MaybeSent => Accepted || Indeterminate;
     public MallPurchaseObservation Before { get; init; } = new(
         new MallPurchaseOffer(), new MallPurchaseAccountState(), DateTimeOffset.MinValue);
     public MallPurchaseObservation After { get; init; } = new(
@@ -496,6 +522,8 @@ public sealed record MallPurchaseVerificationResult
     public IReadOnlyList<string> Messages { get; init; } = Array.Empty<string>();
     public MallPurchaseObservation? Before { get; init; }
     public MallPurchaseObservation? After { get; init; }
+    /// <summary>Units the inventory read proves arrived (0 when none or unknown).</summary>
+    public int ReceivedQuantity { get; init; }
     public MallPurchaseAbortReason? PrimaryAbortReason
         => AbortReasons.Count == 0 ? null : AbortReasons[0];
 }
@@ -516,6 +544,10 @@ public sealed record MallPurchaseCommitResult
     public MallPurchaseObservation? Before { get; init; }
     public MallPurchaseObservation? After { get; init; }
     public MallPurchaseTransportReceipt? Receipt { get; init; }
+    /// <summary>Units the inventory read proves arrived (0 when none or unknown).</summary>
+    public int ReceivedQuantity { get; init; }
+    /// <summary>Fresh inventory re-reads that were needed before the outcome was known.</summary>
+    public int RereadCount { get; init; }
     public MallPurchaseAbortReason? PrimaryAbortReason
         => AbortReasons.Count == 0 ? null : AbortReasons[0];
 }

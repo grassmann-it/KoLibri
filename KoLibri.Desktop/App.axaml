@@ -30,6 +30,7 @@
           <SolidColorBrush x:Key="FocusBrush" Color="#0B5FA5" />
           <SolidColorBrush x:Key="FocusRingBrush" Color="#0B5FA5" />
           <SolidColorBrush x:Key="AccentBrush" Color="#0B5FA5" />
+          <SolidColorBrush x:Key="AccentForegroundBrush" Color="#F7F2E9" />
           <SolidColorBrush x:Key="AccentHoverBrush" Color="#084A80" />
           <SolidColorBrush x:Key="AccentSoftBrush" Color="#DCEAF5" />
           <SolidColorBrush x:Key="SuccessBrush" Color="#177245" />
@@ -61,6 +62,7 @@
           <SolidColorBrush x:Key="FocusBrush" Color="#78B7FF" />
           <SolidColorBrush x:Key="FocusRingBrush" Color="#78B7FF" />
           <SolidColorBrush x:Key="AccentBrush" Color="#6CB6FF" />
+          <SolidColorBrush x:Key="AccentForegroundBrush" Color="#0E141A" />
           <SolidColorBrush x:Key="AccentHoverBrush" Color="#9BCFFF" />
           <SolidColorBrush x:Key="AccentSoftBrush" Color="#1B344A" />
           <SolidColorBrush x:Key="SuccessBrush" Color="#5CD49A" />
@@ -217,7 +219,7 @@
 
     <Style Selector="Button.primary">
       <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
-      <Setter Property="Foreground" Value="{DynamicResource CanvasBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource AccentForegroundBrush}" />
       <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="7" />
@@ -226,6 +228,14 @@
     <Style Selector="Button.primary:pointerover">
       <Setter Property="Background" Value="{DynamicResource AccentHoverBrush}" />
       <Setter Property="BorderBrush" Value="{DynamicResource AccentHoverBrush}" />
+    </Style>
+    <Style Selector="Button.primary:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource AccentHoverBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource AccentForegroundBrush}" />
+    </Style>
+    <Style Selector="Button.primary:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource AccentForegroundBrush}" />
     </Style>
     <Style Selector="Button.secondary">
       <Setter Property="Background" Value="{DynamicResource ControlBrush}" />
@@ -296,6 +306,9 @@
     </Style>
     <Style Selector="TextBlock.badge-text.warning">
       <Setter Property="Foreground" Value="{DynamicResource WarningBrush}" />
+    </Style>
+    <Style Selector="TextBlock.error">
+      <Setter Property="Foreground" Value="{DynamicResource ErrorBrush}" />
     </Style>
     <Style Selector="TextBlock.badge-text.error">
       <Setter Property="Foreground" Value="{DynamicResource ErrorBrush}" />

@@ -197,6 +197,7 @@ public sealed class KoLMallReadClient : IMallReadClient
     private readonly KoLSecurityPolicy _security;
     private readonly TimeProvider _clock;
     private readonly SemaphoreSlim _requestGate = new(1, 1);
+    private readonly Func<string, string?>? _itemNameResolver;
     private readonly Dictionary<string, MallSearchPage> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _cacheGate = new();
     private readonly ConcurrentDictionary<string, Lazy<Task<MallSearchPage>>> _inflight = new(StringComparer.OrdinalIgnoreCase);
@@ -210,8 +211,10 @@ public sealed class KoLMallReadClient : IMallReadClient
         Uri? baseUri = null,
         MallReadPolicy? policy = null,
         TimeProvider? clock = null,
-        KoLSecurityPolicy? securityPolicy = null)
+        KoLSecurityPolicy? securityPolicy = null,
+        Func<string, string?>? itemNameResolver = null)
     {
+        _itemNameResolver = itemNameResolver;
         _http = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _baseUri = baseUri ?? new Uri("https://www.kingdomofloathing.com/", UriKind.Absolute);
         _policy = policy ?? new MallReadPolicy();
@@ -287,7 +290,7 @@ public sealed class KoLMallReadClient : IMallReadClient
             _security.EnsureAllowed(uri);
             var html = await PostStringAsync(uri, new Dictionary<string, string>
             {
-                ["pudnuggler"] = normalized,
+                ["pudnuggler"] = SearchTermFor(normalized),
                 ["category"] = "allitems",
                 ["justitems"] = "1",
                 ["sortresultsby"] = "price",
@@ -299,7 +302,7 @@ public sealed class KoLMallReadClient : IMallReadClient
             lock (_cacheGate) _cache[normalized] = page;
             return page;
         }
-        catch
+        catch (Exception exception) when (KoLHtmlResponseClassifier.IsActionFailure(exception, CancellationToken.None))
         {
             lock (_cacheGate)
             {
@@ -353,7 +356,7 @@ public sealed class KoLMallReadClient : IMallReadClient
 
     private async Task<IReadOnlyList<OwnShopListing>> FetchOwnShopCoreAsync()
     {
-        var uri = new Uri(_baseUri, KoLRoutes.ManageStore);
+        var uri = new Uri(_baseUri, KoLRoutes.StoreInventory);
         _security.EnsureAllowed(uri);
         try
         {
@@ -371,7 +374,7 @@ public sealed class KoLMallReadClient : IMallReadClient
                 return _ownShopCache.ToArray();
             }
         }
-        catch
+        catch (Exception exception) when (KoLHtmlResponseClassifier.IsActionFailure(exception, CancellationToken.None))
         {
             lock (_cacheGate)
             {
@@ -417,10 +420,11 @@ public sealed class KoLMallReadClient : IMallReadClient
             _security.EnsureResponseUri(uri, response.RequestMessage?.RequestUri);
             if (response.Headers.Location is { } location && !response.IsSuccessStatusCode)
             {
-                _security.ResolveRedirect(uri, location.ToString());
-                var target = new Uri(uri, location);
+                var target = _security.ResolveRedirect(uri, location.ToString());
+                KoLHtmlResponseClassifier.ThrowIfLoginPage(response);
                 using var follow = await _http.GetAsync(target, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 _security.EnsureResponseUri(target, follow.RequestMessage?.RequestUri);
+                KoLHtmlResponseClassifier.ThrowIfLoginPage(follow);
                 follow.EnsureSuccessStatusCode();
                 var followBody = await follow.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 KoLHtmlResponseClassifier.EnsureContent(followBody, target);
@@ -476,11 +480,12 @@ public sealed class KoLMallReadClient : IMallReadClient
                 // KoL redirects the mall search to the result page. The
                 // client never follows redirects (so cookies can't leak
                 // cross-host), so we follow the location ourselves.
-                _security.ResolveRedirect(uri, location.ToString());
-                var target = new Uri(uri, location);
+                var target = _security.ResolveRedirect(uri, location.ToString());
+                KoLHtmlResponseClassifier.ThrowIfLoginPage(response);
                 using var follow = new HttpRequestMessage(HttpMethod.Get, target);
                 using var followed = await _http.SendAsync(follow, cancellationToken).ConfigureAwait(false);
                 _security.EnsureResponseUri(target, followed.RequestMessage?.RequestUri);
+                KoLHtmlResponseClassifier.ThrowIfLoginPage(followed);
                 followed.EnsureSuccessStatusCode();
                 var followBody = await followed.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 KoLHtmlResponseClassifier.EnsureContent(followBody, target);
@@ -633,6 +638,23 @@ public sealed class KoLMallReadClient : IMallReadClient
     }
 
     private static string StripTags(string value) => WebUtility.HtmlDecode(Regex.Replace(value, "<[^>]+>", " "));
+
+    /// <summary>
+    /// KoL's mall search is name based: posting a bare number searches for the
+    /// text "10881" and finds nothing. A numeric term is therefore turned into
+    /// the exact quoted item name; the parser still pins the numeric id.
+    /// Without a resolvable name this throws instead of reporting "no offers".
+    /// </summary>
+    private string SearchTermFor(string term)
+    {
+        var bare = term.Trim().Trim('"');
+        if (bare.Length == 0 || !bare.All(char.IsDigit)) return term;
+        var name = _itemNameResolver?.Invoke(bare);
+        if (string.IsNullOrWhiteSpace(name))
+            throw new MallSearchParseException(
+                $"Item id {bare} cannot be searched in the mall: its name is unknown (item data missing). Search by item name instead.");
+        return "\"" + name.Trim() + "\"";
+    }
 
     private static string NormalizeId(string itemId)
     {

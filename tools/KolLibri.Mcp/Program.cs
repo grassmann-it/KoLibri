@@ -1,17 +1,19 @@
 using KolLibri.Mcp;
-using KoLibri.Core.Spiel;
-using LibKolibri.Access;
+using KoLibri.Safety.Access;
 
 // kolibri-mcp                       HTTP on 127.0.0.1:8765 (default; AI access needs approval in the browser)
 // kolibri-mcp --port 9000 [--no-code]
 // kolibri-mcp --stdio               read-only tools over stdio, no approvals needed
+// kolibri-mcp --experimental        also offer arbitrage, bribes, CRM, reprice, analytics (or KOLIBRI_EXPERIMENTAL=1)
 // kolibri-mcp grants list|revoke <id>
 if (args.Length > 0 && args[0] == "grants") return GrantsCommand(args);
 
+var options = new KolibriMcpServerOptions { ExperimentalTools = McpToolSurface.ExperimentalRequested(args) };
+
 if (args.Contains("--stdio"))
 {
-    var stdioRuntime = await McpRuntimeBootstrap.CreateConfiguredAsync();
-    return await KolibriMcpServer.RunStdioAsync(stdioRuntime);
+    await using var stdioAccounts = new McpAccounts();
+    return await KolibriMcpServer.RunStdioAsync(stdioAccounts, options);
 }
 
 var port = 8765;
@@ -22,19 +24,21 @@ if (portIndex >= 0 && (portIndex + 1 >= args.Length || !int.TryParse(args[portIn
     return 2;
 }
 
-var runtime = await McpRuntimeBootstrap.CreateConfiguredAsync();
+// 0.5: the stored accounts (same files as the CLI and the desktop); every tool call opens a fresh session.
+await using var accounts = new McpAccounts();
 var grants = new GrantStore();
 var gate = new AccessGate(grants, new UsageLedger());
-await using var adventures = new KoLAdventureGatewayFactory();
-using var bridge = new AdventureMcpExecutionBridge(adventures, new InMemoryAdventureRunCheckpointStore());
-var server = new KolibriMcpServer(runtime, executionBridge: bridge);
-server.Tools.Remove("kol_plan_daily_adventures_execute");
+using var bridge = new AdventureMcpExecutionBridge(accounts);
+var server = new KolibriMcpServer(accounts, options, executionBridge: bridge);
 server.Tools.Remove("kol_login_clear");     // session management stays with the user
 server.Tools.Remove("kol_login_refresh");   // runs on a mock transport, not live
-server.EnableWriteTools(gate, new KolibriClientActions());
+server.EnableWriteTools(gate, new KolibriClientActions(accounts));
 using var host = new McpHttpHost(server, grants, gate, new McpOAuthServer(grants), port, requireCode: !args.Contains("--no-code"));
 host.Start();
 Console.Error.WriteLine($"KoLibri MCP: {host.BaseUrl}/mcp  (nur lokal erreichbar)");
+Console.Error.WriteLine(options.ExperimentalTools
+    ? $"Experimental tools are ON ({server.Tools.Tools.Count} tools)."
+    : $"{server.Tools.Tools.Count} core tools. Arbitrage, CRM, reprice and analytics: --experimental or {McpToolSurface.ExperimentalVariable}=1.");
 Console.Error.WriteLine("On first connect the client opens a browser page where you grant rights and limits.");
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };

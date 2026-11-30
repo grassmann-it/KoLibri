@@ -191,8 +191,32 @@ public class HttpAdventureExecutionTransport : IAdventureExecutionHttpTransport,
         if (operation == AdventureTransportOperation.Adventure) Interlocked.Exchange(ref _startSent, 1);
 
         using var timeout = CreateTimeoutSource(cancellationToken);
+
+        // Baseline for the interstitial retry: adventures and encounter state before the first start.
+        // Only a pristine first start reads it (it costs requests before the POST); every other start
+        // can still recover from a 302 to main.php, but only by continuing an encounter that is open
+        // afterwards - a retry needs the baseline to prove no turn was spent.
+        AdventureStateSnapshot? baseline = null;
+        if (interstitialAllowed && _options.StateProbe is { } probe)
+        {
+            try { baseline = await probe(timeout.Token).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                throw new AdventureHttpTransportException(
+                    "The initial adventure state could not be read; no adventure start was sent.", ex);
+            }
+            if (baseline is { EncounterOpen: true })
+                throw new AdventureHttpTransportException(
+                    "An encounter is already open; no adventure start was sent.");
+        }
+        // Recovery from a 302 to main.php: the first start of a process, or any start with a state probe.
+        var mainRecoveryAllowed = operation == AdventureTransportOperation.Adventure
+            && (interstitialAllowed || _options.StateProbe is not null);
+
         Interlocked.Increment(ref _httpRequestCount);
         LastRequest = request;
+        var trail = new List<string>();
+        string? precedingHtml = null;
 
         HttpResponseMessage response;
         try
@@ -209,6 +233,7 @@ public class HttpAdventureExecutionTransport : IAdventureExecutionHttpTransport,
 
         using (response)
         {
+            trail.Add($"{message.Method} {uri.AbsolutePath} -> {Describe(response)}");
             try
             {
                 // KoL answers adventure.php with a redirect to fight.php or choice.php. Follow exactly
@@ -228,10 +253,10 @@ public class HttpAdventureExecutionTransport : IAdventureExecutionHttpTransport,
                             if (!FollowableRoutes.Contains(target.AbsolutePath.TrimStart('/')))
                                 target = null;
                         }
-                        if (target is null && interstitialAllowed && hop == 0 && location is not null
+                        if (target is null && mainRecoveryAllowed && hop == 0 && location is not null
                             && IsMainPhpInterstitial(currentUri, current, location))
                         {
-                            interstitialAllowed = false; // at most one detour, never again
+                            mainRecoveryAllowed = false; // at most one detour, never again
                             using (var main = new HttpRequestMessage(HttpMethod.Get, new Uri(currentUri, "/main.php")))
                             {
                                 Interlocked.Increment(ref _httpRequestCount);
@@ -243,15 +268,81 @@ public class HttpAdventureExecutionTransport : IAdventureExecutionHttpTransport,
                                     || mainResponse.RequestMessage?.RequestUri is { } mu && !UriEquals(mu, main.RequestUri!))
                                     throw new AdventureHttpTransportException(
                                         "KoL adventure start was redirected to main.php, but main.php did not answer normally; no further start was sent.");
-                                // A plain 200 is not enough: the page must be the known interstitial
-                                // (Daily Reminders / New Events block) without a login or session error.
-                                // The transport has no account reader, so the redirect plus the
-                                // recognised page is the evidence; anything unclear stops the run.
+                                // A login/session error page is never a state change worth recovering from;
+                                // everything else (interstitial, turtle encounter notice, plain main page) is judged
+                                // by the state probe below, not by the page text.
                                 var mainHtml = await ReadBoundedBodyAsync(mainResponse.Content, timeout.Token)
                                     .ConfigureAwait(false);
-                                if (!IsKnownInterstitialPage(mainHtml))
+                                trail.Add($"GET /main.php -> {Describe(mainResponse)}");
+                                precedingHtml = mainHtml;
+                                if (InterstitialErrorMarkers.Any(m => mainHtml.Contains(m, StringComparison.OrdinalIgnoreCase)))
                                     throw new AdventureHttpTransportException(
-                                        "KoL adventure start was redirected to main.php, but the page is not the recognised interstitial; no further start was sent.");
+                                        "KoL adventure start was redirected to main.php, but the page is a login or error page; no further start was sent.");
+                            }
+                            // The first start was answered with a redirect; prove what it did before sending it again.
+                            if (_options.StateProbe is not { } recheck)
+                                throw new AdventureHttpTransportException(
+                                    "KoL adventure start was redirected to main.php and no state baseline exists; not retrying because a turn or encounter cannot be ruled out.");
+                            AdventureStateSnapshot afterState;
+                            try { afterState = await recheck(timeout.Token).ConfigureAwait(false); }
+                            catch (Exception ex) when (ex is not OperationCanceledException)
+                            {
+                                throw new AdventureHttpTransportException(
+                                    "KoL adventure start was redirected to main.php and the adventure state could not be re-read; not retrying.", ex);
+                            }
+                            trail.Add($"state probe -> adventures {afterState.Adventures}, encounter {(afterState.EncounterOpen ? "open" : "none")}");
+                            if (afterState.EncounterOpen)
+                            {
+                                // The redirect only meant "state changed": a fight or choice is open. Continue it
+                                // (read-only GET of fight.php, then choice.php); no second start is sent.
+                                var open = await OpenEncounterPageAsync(currentUri, trail, timeout.Token).ConfigureAwait(false)
+                                    ?? throw new AdventureHttpTransportException(
+                                        "KoL adventure start was redirected to main.php and an encounter is open, but neither fight.php nor choice.php could be read; no further start was sent.");
+                                followed?.Dispose();
+                                followed = open.Response;
+                                current = open.Response;
+                                currentUri = open.Uri;
+                                break;
+                            }
+                            if (baseline is null)
+                                throw new AdventureHttpTransportException(
+                                    $"KoL adventure start was redirected to main.php; no fight or choice is open (adventures now {afterState.Adventures}). "
+                                    + "No pre-start counter exists to prove the turn was not spent, so the start was not repeated: check the adventure counter, then run the command again."
+                                    + $" Requests: {string.Join("; ", trail)}.");
+                            if (!afterState.Fresh || !baseline.Fresh)
+                                throw new AdventureHttpTransportException(
+                                    "KoL adventure start was redirected to main.php but the adventure counter is stale; not retrying.");
+                            if (afterState.Adventures != baseline.Adventures)
+                            {
+                                // The start spent the turn and nothing is open (e.g. a fight that ended at once):
+                                // the adventure is over. Report it as complete; never send the start again.
+                                var done = precedingHtml ?? string.Empty;
+                                var doneHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                                    $"main-after-start|{request.RequestId}|{done}"))).ToLowerInvariant();
+                                var completed = new AdventureTransportResponse
+                                {
+                                    RequestId = request.RequestId,
+                                    RunId = request.RunId,
+                                    AdventureId = request.AdventureId,
+                                    ResponseUri = new Uri(currentUri, "/main.php"),
+                                    StatusCode = HttpStatusCode.OK,
+                                    Html = done,
+                                    BodyBytes = Encoding.UTF8.GetByteCount(done),
+                                    ResponseHash = doneHash,
+                                    RequestFingerprint = request.ActionFingerprint,
+                                    Accepted = true,
+                                    Message = $"KoL adventure start was redirected to main.php; the adventure counter changed ({baseline.Adventures} -> {afterState.Adventures}) and no encounter is open, so the adventure counts as done.",
+                                    Observation = new AdventureKernelObservation
+                                    {
+                                        AdventureId = request.AdventureId,
+                                        Kind = AdventureEncounterKind.Complete,
+                                        EncounterId = "/main.php",
+                                        ResponseHash = doneHash
+                                    },
+                                    Trail = trail.ToArray()
+                                };
+                                LastResponse = completed;
+                                return completed;
                             }
                             var (retry, retryUri) = BuildMessage();
                             using (retry)
@@ -260,6 +351,7 @@ public class HttpAdventureExecutionTransport : IAdventureExecutionHttpTransport,
                                 var again = await _http
                                     .SendAsync(retry, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                                     .ConfigureAwait(false);
+                                trail.Add($"{retry.Method} {retryUri.AbsolutePath} (retry, counter unchanged) -> {Describe(again)}");
                                 followed?.Dispose();
                                 followed = again;
                                 current = again;
@@ -278,13 +370,34 @@ public class HttpAdventureExecutionTransport : IAdventureExecutionHttpTransport,
                         Interlocked.Increment(ref _httpRequestCount);
                         var next = await _http.SendAsync(follow, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                             .ConfigureAwait(false);
+                        trail.Add($"GET {target.AbsolutePath} -> {Describe(next)}");
                         followed?.Dispose();
                         followed = next;
                         current = next;
                         currentUri = target;
                     }
                     EnsureNoRedirect(currentUri, current);
-                    return await BuildResultAsync(current, currentUri).ConfigureAwait(false);
+                    var built = await BuildResultAsync(current, currentUri).ConfigureAwait(false);
+                    if (operation == AdventureTransportOperation.Adventure
+                        && currentUri.AbsolutePath.EndsWith("fight.php", StringComparison.OrdinalIgnoreCase)
+                        && KoLAdventureEncounterParser.IsNotInAFightPage(built.Html))
+                    {
+                        // KoL sent the start to fight.php, but no fight is open. A choice may be open instead:
+                        // read choice.php once (GET, no second start). Otherwise "Not in a Fight" stands and
+                        // the parser reports the adventure as over.
+                        var choice = await OpenEncounterPageAsync(currentUri, trail, timeout.Token, "choice.php")
+                            .ConfigureAwait(false);
+                        if (choice is { } open)
+                        {
+                            followed?.Dispose();
+                            followed = open.Response;
+                            precedingHtml = built.Html;
+                            built = await BuildResultAsync(open.Response, open.Uri).ConfigureAwait(false);
+                        }
+                        built = built with { Trail = trail.ToArray() };
+                        LastResponse = built;
+                    }
+                    return built;
                 }
                 finally { followed?.Dispose(); }
 
@@ -313,7 +426,9 @@ public class HttpAdventureExecutionTransport : IAdventureExecutionHttpTransport,
                     Accepted = response.IsSuccessStatusCode,
                     Message = response.IsSuccessStatusCode
                         ? null
-                        : $"KoL adventure request returned HTTP {(int)response.StatusCode}."
+                        : $"KoL adventure request returned HTTP {(int)response.StatusCode}.",
+                    Trail = trail.ToArray(),
+                    PrecedingHtml = precedingHtml
                 };
                 LastResponse = result;
                 return result;
@@ -497,6 +612,48 @@ public class HttpAdventureExecutionTransport : IAdventureExecutionHttpTransport,
         return !InterstitialErrorMarkers.Any(m => html.Contains(m, StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>
+    /// GETs fight.php, then choice.php, and returns the first that answers 200 with an open encounter.
+    /// fight.php's 200 "Not in a Fight" page means no fight and is skipped.
+    /// </summary>
+    private async Task<(HttpResponseMessage Response, Uri Uri)?> OpenEncounterPageAsync(
+        Uri from, List<string> trail, CancellationToken ct, params string[] pages)
+    {
+        foreach (var page in pages.Length == 0 ? new[] { "fight.php", "choice.php" } : pages)
+        {
+            var uri = new Uri(from, "/" + page);
+            _security.EnsureAllowed(uri, "KoL open encounter read");
+            Interlocked.Increment(ref _httpRequestCount);
+            var response = await _http.SendAsync(new HttpRequestMessage(HttpMethod.Get, uri),
+                HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            trail.Add($"GET /{page} -> {Describe(response)}");
+            if (response.StatusCode == HttpStatusCode.OK && page == "fight.php")
+            {
+                // Buffer the body so it can be checked here and read again by the caller.
+                await response.Content.LoadIntoBufferAsync().ConfigureAwait(false);
+                if (KoLAdventureEncounterParser.IsNotInAFightPage(
+                        await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false)))
+                {
+                    trail[^1] += " (Not in a Fight)";
+                    response.Dispose();
+                    continue;
+                }
+            }
+            if (response.StatusCode == HttpStatusCode.OK)
+                return (response, uri);
+            response.Dispose();
+        }
+        return null;
+    }
+
+    private static string Describe(HttpResponseMessage response)
+    {
+        var code = (int)response.StatusCode;
+        return response.Headers.Location is { } location
+            ? $"{code} {RedirectTarget(response)}"
+            : code.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     private static readonly HashSet<string> FollowableRoutes = new(StringComparer.OrdinalIgnoreCase)
     {
         "fight.php", "choice.php"
@@ -541,6 +698,9 @@ public class HttpAdventureExecutionTransport : IAdventureExecutionHttpTransport,
     private void EnsureNoRedirect(Uri requestUri, HttpResponseMessage response)
     {
         var statusCode = (int)response.StatusCode;
+        var openKind = OpenChoiceRedirect.Classify(response);
+        if (openKind != OpenChoiceKind.None)
+            throw new OpenChoiceException(openKind, requestUri.AbsolutePath);
         var finalUri = response.RequestMessage?.RequestUri;
         var changedUri = finalUri is not null && !UriEquals(requestUri, finalUri);
         if ((statusCode is >= 300 and <= 399)

@@ -189,6 +189,7 @@ public sealed class StoreLister
         request.Content = content;
         using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        KoLHtmlResponseClassifier.ThrowIfLoginPage(response, body);
         // The store's answer carries no confirmation text — the store page
         // itself shows what was stocked. So the listing is read back.
         var listing = ReadOwnListings(body).FirstOrDefault(x => x.ItemId == itemId);
@@ -225,11 +226,13 @@ public sealed class StoreLister
         AccountCredentials credentials,
         CancellationToken cancellationToken)
     {
-        var uri = new Uri(_baseUri, "backoffice.php");
+        var uri = new Uri(_baseUri, KoLRoutes.StoreInventory);
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.Add("Cookie", credentials.CookieHeader);
         using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        KoLHtmlResponseClassifier.ThrowIfLoginPage(response, body);
+        return body;
     }
 
     /// <summary>

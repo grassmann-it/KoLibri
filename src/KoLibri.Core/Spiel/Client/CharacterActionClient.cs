@@ -48,13 +48,33 @@ public sealed record CharacterActionSnapshot(KoLStatusSnapshot Status, KoLInvent
     public string? ResponseExcerpt { get; init; }
 }
 
-/// <summary>Outcome of one cast: <see cref="Problem"/> is null only when KoL's answer or the changed MP/HP confirm it.</summary>
+/// <summary>Outcome of a cast series: casts are sent one at a time and each is confirmed on its own.
+/// <see cref="ConfirmedCount"/> is the number of casts with an observed effect; <see cref="Confirmed"/> is true only
+/// when all <see cref="Requested"/> casts were confirmed. <see cref="Problem"/> is null only then.</summary>
 public sealed record CharacterCastOutcome(
-    CharacterActionSnapshot Before, CharacterActionSnapshot After, bool Confirmed, string? Problem);
+    CharacterActionSnapshot Before, CharacterActionSnapshot After, bool Confirmed, string? Problem)
+{
+    public int Requested { get; init; } = 1;
+    public int ConfirmedCount { get; init; } = Confirmed ? 1 : 0;
+}
+
+/// <summary>The action POST got an answer from KoL but a later step failed (for example the follow-up status
+/// read), so the action may well have happened. Never retry blindly: refresh and compare first.</summary>
+public sealed class CharacterActionOutcomeUnknownException(CharacterAction action, Exception inner)
+    : InvalidOperationException(
+        "KoL accepted the request but reading the result back failed, so the action may have happened. " +
+        "Refresh before repeating it (" + inner.Message + ").", inner)
+{
+    public CharacterAction Action { get; } = action;
+}
 
 /// <summary>Outcome of a rest series. Only rests with an observed effect are in <see cref="Rests"/>.</summary>
 public sealed record CharacterRestOutcome(
-    IReadOnlyList<(int Hp, int Mp)> Rests, int AdventuresSpent, string? Problem);
+    IReadOnlyList<(int Hp, int Mp)> Rests, int AdventuresSpent, string? Problem, bool Unclear = false)
+{
+    /// <summary>True when a status value was stale for at least one confirmed rest, so AdventuresSpent is a lower bound, not a reading.</summary>
+    public bool AdventuresSpentUnknown { get; init; }
+}
 
 /// <summary>Submits one explicit character action and returns fresh account observations.</summary>
 public sealed class CharacterActionClient
@@ -97,13 +117,20 @@ public sealed class CharacterActionClient
         using var body = new FormUrlEncodedContent(fields);
         using var response = await _http.PostAsync(uri, body, cancellationToken).ConfigureAwait(false);
         _security.EnsureResponseUri(uri, response.RequestMessage?.RequestUri);
+        KoLHtmlResponseClassifier.ThrowIfLoginPage(response);
         if (response.StatusCode is >= HttpStatusCode.MultipleChoices and < HttpStatusCode.BadRequest)
             throw new InvalidOperationException("The character action returned a redirect. Refresh the account before trying again.");
         response.EnsureSuccessStatusCode();
         var responseText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (KoLHtmlResponseClassifier.Classify(responseText) == KoLHtmlResponseKind.LoginPage)
-            throw new KoLHtmlResponseException(KoLHtmlResponseKind.LoginPage, "KoL returned a login page.");
-        var snapshot = await ReadAsync(cancellationToken).ConfigureAwait(false);
+        KoLHtmlResponseClassifier.ThrowIfLoginPage(response, responseText);
+        CharacterActionSnapshot snapshot;
+        try { snapshot = await ReadAsync(cancellationToken).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException
+            or System.Text.Json.JsonException or TimeoutException or IOException or TaskCanceledException
+            && KoLHtmlResponseClassifier.IsActionFailure(ex, cancellationToken))
+        {
+            throw new CharacterActionOutcomeUnknownException(action, ex);
+        }
         var rejection = ObserveRejection(action, responseText);
         if (action is CombineCharacterItems craft && before is not null &&
             (snapshot.Inventory.IsStale || CountItem(snapshot.Inventory, craft.OutputId) <= CountItem(before, craft.OutputId)))
@@ -111,8 +138,15 @@ public sealed class CharacterActionClient
         var plain = System.Text.RegularExpressions.Regex.Replace(
             System.Text.RegularExpressions.Regex.Replace(responseText, @"(?is)<(script|style).*?</\1>", " "), "<[^>]+>", " ");
         plain = System.Text.RegularExpressions.Regex.Replace(System.Net.WebUtility.HtmlDecode(plain), @"\s+", " ").Trim();
+        // KoL answers a refused action with HTTP 200 and a short error page. Show its exact text
+        // instead of reporting a silent success.
+        rejection ??= LooksLikeKoLError(plain) ? $"KoL rejected the action: \"{(plain.Length > 300 ? plain[..300] : plain)}\"" : null;
         return snapshot with { RejectionReason = rejection, ResponseExcerpt = plain.Length > 300 ? plain[..300] : plain };
     }
+
+    private static bool LooksLikeKoLError(string plain)
+        => plain.Length is > 0 and < 400 && System.Text.RegularExpressions.Regex.IsMatch(plain,
+            @"(?i)\b(invalid|bad|wrong|missing)\b.{0,30}\b(pwd|password|hash|session)\b|\b(you|i) (can't|cannot|don't have|do not have|aren't|are not)\b|\bnot (a )?valid\b|\bno such\b|\bnot allowed\b|\byou need\b|\bsomething went wrong\b");
 
     private static int CountItem(KoLInventorySnapshot inventory, int id)
         => inventory.Items.Where(item => item.ItemId == id.ToString(CultureInfo.InvariantCulture))
@@ -139,6 +173,9 @@ public sealed class CharacterActionClient
             RestAtCampground when System.Text.RegularExpressions.Regex.IsMatch(response,
                 @"(?i)(don't|do not) have (enough|any) adventures|no (more )?free rests|can't rest")
                 => "KoL refused the rest (no adventures left for a costly rest, or resting is not possible).",
+            UseInventoryItem when System.Text.RegularExpressions.Regex.IsMatch(response,
+                @"(?i)you (can't|cannot|may not|are unable to) (use|do that)|you (don't|do not) (have|own) (that|any|one|enough)|nothing happens|can only (be )?used? (once|\d+)|already (used|have)")
+                => "KoL refused to use the item.",
             RequestFriarBlessing when response.Contains("one of those per day", StringComparison.OrdinalIgnoreCase)
                 => "KoL reports that today's Friar blessing has already been used.",
             _ => null
@@ -147,29 +184,73 @@ public sealed class CharacterActionClient
     private static string Excerpt(CharacterActionSnapshot s)
         => string.IsNullOrWhiteSpace(s.ResponseExcerpt) ? "" : $" KoL said: \"{s.ResponseExcerpt}\"";
 
+    private static readonly System.Text.RegularExpressions.Regex CastSaid =
+        new(@"(?i)you gain|you acquire an effect", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex RestSaid = new(
+        @"(?i)\byou (rest|relax|take a rest|lie down|sleep|feel (much |a lot )?(better|rested|refreshed))|(you|have) [\d,]+ (free )?rests? (remaining|left|today)|[\d,]+ free rests?",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
     /// <summary>
-    /// Casts a skill and checks the effect: KoL's refusal text, or MP/HP/adventures having changed, or its
-    /// "You gain" / "You acquire an effect" answer. Anything else is reported as unconfirmed with the page excerpt.
+    /// Casts a skill <paramref name="times"/> times, one request per cast, and confirms each cast on its own:
+    /// KoL's refusal text, or MP/HP/adventures having changed, or its "You gain" / "You acquire an effect" answer.
+    /// The series stops at the first unconfirmed cast; <see cref="CharacterCastOutcome.ConfirmedCount"/> is the
+    /// number of casts that were actually observed.
     /// </summary>
     public async Task<CharacterCastOutcome> CastAsync(int skillId, int times, CancellationToken cancellationToken = default)
     {
-        var before = await ReadAsync(cancellationToken).ConfigureAwait(false);
-        var after = await ExecuteAsync(new CastCharacterSkill(skillId, times), cancellationToken).ConfigureAwait(false);
-        if (after.RejectionReason is { } refused)
-            return new(before, after, false, refused + Excerpt(after));
-        var text = after.ResponseExcerpt ?? "";
-        var said = System.Text.RegularExpressions.Regex.IsMatch(text, @"(?i)you gain|you acquire an effect");
+        ArgumentOutOfRangeException.ThrowIfLessThan(times, 1);
+        var first = await ReadAsync(cancellationToken).ConfigureAwait(false);
+        var previous = first;
+        var last = first;
+        var confirmed = 0;
+        string? problem = null;
+        for (var i = 0; i < times; i++)
+        {
+            CharacterActionSnapshot after;
+            var cast = new CastCharacterSkill(skillId, 1);
+            try
+            {
+                after = await ExecuteAsync(cast, cancellationToken).ConfigureAwait(false);
+                if (after.Status.IsStale && after.RejectionReason is null && !CastSaid.IsMatch(after.ResponseExcerpt ?? ""))
+                    throw new CharacterActionOutcomeUnknownException(cast, new InvalidOperationException("KoL status is stale."));
+            }
+            catch (CharacterActionOutcomeUnknownException unknown) when (confirmed > 0)
+            {
+                problem = unknown.Message;
+                break;
+            }
+            last = after;
+            if (after.RejectionReason is { } refused) { problem = refused + Excerpt(after); break; }
+            var said = CastSaid.IsMatch(after.ResponseExcerpt ?? "");
+            var changed = !after.Status.IsStale && !previous.Status.IsStale &&
+                (after.Status.CurrentMp != previous.Status.CurrentMp || after.Status.CurrentHp != previous.Status.CurrentHp
+                 || after.Status.Adventures != previous.Status.Adventures);
+            if (!(said || changed))
+            {
+                problem = "KoL did not confirm the cast: MP and HP are unchanged." + Excerpt(after);
+                break;
+            }
+            confirmed++;
+            previous = after;
+        }
+        if (problem is not null && times > 1)
+            problem = $"Confirmed {confirmed} of {times} casts. {problem}";
+        return new(first, last, problem is null, problem) { Requested = times, ConfirmedCount = confirmed };
+    }
+
+    /// <summary>A rest is confirmed by changed HP, MP or adventures, or by KoL's own rest answer
+    /// (a free rest at full HP and MP changes nothing else).</summary>
+    public static bool ConfirmsRest(CharacterActionSnapshot before, CharacterActionSnapshot after)
+    {
         var changed = !after.Status.IsStale && !before.Status.IsStale &&
-            (after.Status.CurrentMp != before.Status.CurrentMp || after.Status.CurrentHp != before.Status.CurrentHp
+            (after.Status.CurrentHp != before.Status.CurrentHp || after.Status.CurrentMp != before.Status.CurrentMp
              || after.Status.Adventures != before.Status.Adventures);
-        return said || changed
-            ? new(before, after, true, null)
-            : new(before, after, false, "KoL did not confirm the cast: MP and HP are unchanged." + Excerpt(after));
+        return changed || RestSaid.IsMatch(after.ResponseExcerpt ?? "");
     }
 
     /// <summary>
-    /// Rests up to <paramref name="times"/> times. A refused rest or one without observable effect (HP, MP and
-    /// adventures unchanged) is not counted and ends the series.
+    /// Rests up to <paramref name="times"/> times. A rest is confirmed by changed HP, MP or adventures or by KoL's
+    /// own rest answer (a free rest at full HP and MP changes nothing else). A refused or unconfirmed rest ends the series.
     /// </summary>
     public async Task<CharacterRestOutcome> RestAsync(int times, CancellationToken cancellationToken = default)
     {
@@ -178,23 +259,33 @@ public sealed class CharacterActionClient
         var seen = new List<(int, int)>();
         var spent = 0;
         string? problem = null;
+        var unclear = false;
+        var costUnknown = false;
         for (var i = 0; i < times; i++)
         {
-            var after = await ExecuteAsync(new RestAtCampground(), cancellationToken).ConfigureAwait(false);
+            CharacterActionSnapshot after;
+            try { after = await ExecuteAsync(new RestAtCampground(), cancellationToken).ConfigureAwait(false); }
+            catch (Exception e) when (KoLHtmlResponseClassifier.IsActionFailure(e, cancellationToken))
+            {
+                // Rests confirmed so far stay in the result; this one was possibly sent, so it is unclear, and
+                // the remaining ones are not started.
+                problem = $"The answer to a rest was lost ({e.Message}); check the account before resting again.";
+                unclear = true;
+                break;
+            }
             if (after.RejectionReason is { } refused) { problem = refused + Excerpt(after); break; }
-            var changed = !after.Status.IsStale && !current.Status.IsStale &&
-                (after.Status.CurrentHp != current.Status.CurrentHp || after.Status.CurrentMp != current.Status.CurrentMp
-                 || after.Status.Adventures != current.Status.Adventures);
-            if (!changed)
+            if (!ConfirmsRest(current, after))
             {
                 problem = "KoL did not confirm the rest: HP, MP and adventures are unchanged." + Excerpt(after);
                 break;
             }
-            spent += Math.Max(0, current.Status.Adventures - after.Status.Adventures);
+            if (!after.Status.IsStale && !current.Status.IsStale && after.Status.AdventuresKnown && current.Status.AdventuresKnown)
+                spent += Math.Max(0, current.Status.Adventures - after.Status.Adventures);
+            else costUnknown = true;
             seen.Add((after.Status.CurrentHp, after.Status.CurrentMp));
             current = after;
         }
-        return new(seen, spent, problem);
+        return new(seen, spent, problem, unclear) { AdventuresSpentUnknown = costUnknown };
     }
 
     public async Task<CharacterActionSnapshot> ReadAsync(CancellationToken cancellationToken = default)
@@ -296,6 +387,8 @@ public sealed class CharacterActionClient
                 fields["howmany1"] = PositiveId(pull.Quantity);
                 return ("storage.php", fields);
             case ConsumeCharacterItem consume:
+                // KoL's inv_eat/inv_booze/inv_spleen pages are addressed with which=1 (inventory) like KoLmafia sends it.
+                fields["which"] = "1";
                 fields["whichitem"] = PositiveId(consume.ItemId);
                 fields["quantity"] = PositiveId(consume.Quantity);
                 return (consume.Kind switch

@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>KoLibri.Safety</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+    <WarningsAsErrors>$(WarningsAsErrors);RS0016;RS0017;RS0026;RS0036;RS0037</WarningsAsErrors>
+
+    <PackageId>KoLibri.Safety</PackageId>
+    <Description>Optional guards for KoLibri: grants, budgets with a usage ledger, approval tokens and a hash-chained audit journal, all as IActionGuard.</Description>
+    <PackageTags>kol;kingdom-of-loathing;kolibri;safety;net8</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <AdditionalFiles Include="PublicAPI.Shipped.txt;PublicAPI.Unshipped.txt" />
+    <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" Version="3.3.4" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Only the public KoLibri API; no KoLibri.Core. -->
+    <ProjectReference Include="../KoLibri/KoLibri.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="KoLibri.Tests" />
+    <!-- Transition: the MCP access layer (Access/) stays internal until it is unified with the guards. -->
+    <InternalsVisibleTo Include="KolLibri.Mcp" />
+    <!-- Transition: the desktop "Agents" page reads and revokes the same MCP grants (Access/). -->
+    <InternalsVisibleTo Include="KoLibri.Desktop" />
+  </ItemGroup>
+</Project>

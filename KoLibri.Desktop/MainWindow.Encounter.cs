@@ -4,6 +4,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Styling;
+using Avalonia.Threading;
 
 
 namespace KoLibri.Desktop;
@@ -20,11 +21,13 @@ public partial class MainWindow
             return;
 
         _encounterBrowser = createEncounterPane?.Invoke(UpdateEncounterStatus)
-            ?? new EncounterBrowserPane(_accounts, UpdateEncounterStatus);
+            ?? new EncounterBrowserPane(_live.Accounts, UpdateEncounterStatus);
         try
         {
             _encounterBrowser.Initialise(catalogDir, tokenDirectory);
             _encounterBrowser.SelectAccount(_selectedRole);
+            _encounterBrowser.OperationChanged += UpdateEncounterActions;
+            _encounterBrowser.RefreshSidebarAfterOperationAsync = token => RefreshSidebarAsync(forceRefresh: true, token);
         }
         catch (Exception exception)
         {
@@ -32,33 +35,24 @@ public partial class MainWindow
             return;
         }
 
-        if (_encounterLocationsGrid is not null && _encounterBrowser.Browser is not null)
+        if (_encounterLocationsGrid is not null && _encounterBrowser.Browser is { } catalogBrowser)
         {
-            _encounterLocationsGrid.ItemsSource = _encounterBrowser.Browser.Locations;
-            _encounterMonstersGrid!.ItemsSource = _encounterBrowser.Browser.Monsters;
-            _encounterActionsGrid!.ItemsSource = _encounterBrowser.Browser.Actions;
-        }
-
-        if (_encounterFilterBox is not null)
-        {
-            _encounterFilterBox.TextChanged += (_, _) =>
+            _encounterMonstersGrid!.ItemsSource = catalogBrowser.Monsters;
+            _encounterActionsGrid!.ItemsSource = catalogBrowser.Actions;
+            // The picker holds every catalog location (the browser's own filter stays empty).
+            _locationPicker = new LocationPickerViewModel(catalogBrowser.Locations.ToList(),
+                _settings.FavoriteLocations, _settings.RecentLocations);
+            _locationPicker.ListsChanged += (_, _) => SaveLocationPickerLists();
+            _locationPicker.PropertyChanged += (_, e) =>
             {
-                if (_encounterBrowser?.Browser is { } browser)
-                    browser.FilterText = _encounterFilterBox.Text ?? string.Empty;
+                if (e.PropertyName != nameof(LocationPickerViewModel.SelectedLocation)) return;
+                catalogBrowser.SelectedLocation = _locationPicker.SelectedLocation;
+                UpdateEncounterActions();
             };
-        }
-
-        if (_encounterLocationsGrid is not null)
-        {
-            _encounterLocationsGrid.SelectionChanged += (_, _) =>
-            {
-                if (_encounterBrowser?.Browser is { } browser
-                    && _encounterLocationsGrid.SelectedItem is EncounterBrowserLocationRow row)
-                {
-                    browser.SelectedLocation = row;
-                    RefreshEncounterStepLog();
-                }
-            };
+            _adventuresView?.AttachLocationPicker(_locationPicker);
+            if (_adventuresView is not null)
+                // Enter in the picker: the location is set; go on to the run buttons.
+                _adventuresView.LocationChosen = _ => this.FindControl<Button>("EncounterBatchStart")?.Focus();
         }
 
         if (_encounterMonstersGrid is not null)
@@ -76,34 +70,36 @@ public partial class MainWindow
         if (_encounterStartButton is not null)
             _encounterStartButton.Click += async (_, _) =>
             {
-                if (_encounterLocationsGrid?.SelectedItem is EncounterBrowserLocationRow row)
-                {
-                    _encounterBrowser.ApplyApprovalToken(Guid.NewGuid().ToString("N"));
-                    await _encounterBrowser.StartAdventureAsync(row);
-                }
+                if (_locationPicker?.SelectedLocation is { } row)
+                    await StartLocationAsync(row, 1);
+                else
+                    UpdateEncounterStatus("Select a location in the list first.");
                 RefreshEncounterStepLog();
+            };
+
+        if (this.FindControl<NumericUpDown>("EncounterBatchTurns") is { } budget)
+            budget.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == NumericUpDown.TextProperty) UpdateEncounterActions();
             };
 
         if (this.FindControl<Button>("EncounterBatchStart") is { } runTurns)
             runTurns.Click += async (_, _) =>
             {
-                if (_encounterLocationsGrid?.SelectedItem is not EncounterBrowserLocationRow row) return;
-                var budget = (int)(this.FindControl<NumericUpDown>("EncounterBatchTurns")?.Value ?? 1);
-                var item = this.FindControl<TextBox>("EncounterBatchItem")?.Text?.Trim();
-                if (!string.IsNullOrEmpty(item) && (!int.TryParse(item, out var id) || id <= 0))
+                if (_locationPicker?.SelectedLocation is not { } row)
                 {
-                    UpdateEncounterStatus("Enter a positive item ID or leave it blank.");
+                    UpdateEncounterStatus("Select a location in the list first.");
                     return;
                 }
-                _encounterBrowser.ApplyApprovalToken(Guid.NewGuid().ToString("N"));
-                await _encounterBrowser.RunTurnsAsync(row, budget, item);
+                await StartLocationAsync(row, int.MaxValue);
                 RefreshEncounterStepLog();
             };
 
         if (this.FindControl<Button>("EncounterBatchContinue") is { } continueTurns)
             continueTurns.Click += async (_, _) =>
             {
-                await _encounterBrowser.RunTurnsAsync(null);
+                await _encounterBrowser.RunJobAsync(null, new AdventureJob(
+                    0, null, _autoCombat.MaxRounds, _autoCombat.AbortHpPercent));
                 RefreshEncounterStepLog();
             };
 
@@ -112,6 +108,8 @@ public partial class MainWindow
             {
                 if (_encounterActionsGrid?.SelectedItem is EncounterBrowserActionRow row)
                     await _encounterBrowser.SubmitStepAsync(row);
+                else
+                    UpdateEncounterStatus("Pick an action in the Actions list first.");
                 RefreshEncounterStepLog();
             };
 
@@ -129,23 +127,252 @@ public partial class MainWindow
                 RefreshEncounterStepLog();
             };
 
+        if (_encounterActionsGrid is not null)
+            _encounterActionsGrid.SelectionChanged += (_, _) => UpdateEncounterActions();
+        UpdateEncounterActions();
+        WireDecisionPanel();
+        if (_adventuresView is not null)
+        {
+            _adventuresView.AdventureHere = (target, turns) => _ = AdventureAtAsync(target, turns);
+            _adventuresView.CurrentJob = () => ReadAdventureTurns() is { } turns
+                ? AdventureJob.TryCreate(turns, this.FindControl<TextBox>("EncounterBatchItem")?.Text, 0, 0, out _)
+                : null;
+        }
     }
+
+    private const string AdventureTurnsRequired = "Enter a whole number from 1 to 1,000.";
+    private const string SpecialRouteMessage = "This location cannot be started directly (special route).";
+
+    private int? ReadAdventureTurns()
+        => this.FindControl<NumericUpDown>("EncounterBatchTurns") is { } field
+            && int.TryParse(field.Text, field.ParsingNumberStyle, field.NumberFormat, out var turns)
+            && turns is >= 1 and <= 1000 ? turns : null;
+
+    /// <summary>
+    /// Starts one adventure (turns = 1, "Adventure here") or the form's job at a location. The
+    /// location menu and the Run turns button both end up here, so they run the same job.
+    /// </summary>
+    private async Task StartLocationAsync(EncounterBrowserLocationRow row, int turns)
+    {
+        if (row.Snarfblat <= 0)
+        {
+            UpdateEncounterStatus(SpecialRouteMessage);
+            return;
+        }
+        if (AdventureLoginProblem() is { } problem)
+        {
+            UpdateEncounterActions();
+            UpdateEncounterStatus(problem);
+            return;
+        }
+        if (_encounterBrowser is null) { UpdateEncounterStatus("The adventure catalog is not loaded."); return; }
+        if (_encounterBrowser.IsOperating || _encounterBrowser.Session is not { IsSessionActive: false } session)
+        {
+            UpdateEncounterStatus("Resolve the current adventure before starting another one.");
+            return;
+        }
+        session.AccessObserved = ObserveLocationAccess;
+        if (turns <= 1)
+        {
+            _locationPicker?.MarkUsed(row.LocationId);
+            _encounterBrowser.ApplyApprovalToken(Guid.NewGuid().ToString("N"));
+            await _encounterBrowser.StartAdventureAsync(row);
+            return;
+        }
+        if (ReadAdventureTurns() is not { } budget)
+        {
+            UpdateEncounterStatus(AdventureTurnsRequired);
+            return;
+        }
+        var job = AdventureJob.TryCreate(budget, this.FindControl<TextBox>("EncounterBatchItem")?.Text,
+            _autoCombat.MaxRounds, _autoCombat.AbortHpPercent, out var error);
+        if (job is null)
+        {
+            UpdateEncounterStatus(error ?? "The adventure settings are not valid.");
+            return;
+        }
+        await LoadCombatCatalogAsync(CancellationToken.None);
+        if (!_autoCombat.TryBuildFarmOptions(out var farm, out var farmError))
+        {
+            UpdateEncounterStatus($"Auto-combat farm settings (Settings → Combat): {farmError}");
+            return;
+        }
+        job = job with { CombatRules = _autoCombat.BuildBatchPolicy(), Farm = farm };
+        _locationPicker?.MarkUsed(row.LocationId);
+        _encounterBrowser.ApplyApprovalToken(Guid.NewGuid().ToString("N"));
+        await _encounterBrowser.RunJobAsync(row, job);
+    }
+
+    private async Task AdventureAtAsync(ContextMenus.LocationMenuTarget target, int turns)
+    {
+        var row = _locationPicker?.Find(target.LocationId);
+        if (row is null)
+        {
+            UpdateEncounterStatus($"{target.Name} is not in the location catalog.");
+            return;
+        }
+        _locationPicker!.Select(row.LocationId);
+        await StartLocationAsync(row, turns);
+        RefreshEncounterStepLog();
+    }
+
+    /// <summary>An access result a start already read: the picker grays the location out when it is locked.</summary>
+    private void ObserveLocationAccess(int snarfblat, bool accessible, string? reason)
+        => Dispatcher.UIThread.Post(() => _locationPicker?.SetAccess(snarfblat, accessible, reason));
+
+    /// <summary>Saves the picker's favorites and recent list into the desktop settings (fresh load, so other edits survive).</summary>
+    private void SaveLocationPickerLists()
+    {
+        if (_locationPicker is null) return;
+        try
+        {
+            var fresh = _settingsStore.Load();
+            fresh.FavoriteLocations = _locationPicker.Favorites.ToList();
+            fresh.RecentLocations = _locationPicker.Recent.ToList();
+            _settingsStore.Save(fresh);
+            _settings.FavoriteLocations = fresh.FavoriteLocations;
+            _settings.RecentLocations = fresh.RecentLocations;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            UpdateEncounterStatus($"Favorites could not be saved: {e.Message}");
+        }
+    }
+
+    /// <summary>Screenshot QA only: shows a choice in the decision panel without any request.</summary>
+    public void ShowDecisionForQa(NeedsDecisionInfo info)
+    {
+        _encounterBrowser?.Session?.Decisions.Show(info);
+        SyncDecisionPanel();
+    }
+
+    private AdventureDecisionController? _boundDecisions;
+
+    private void WireDecisionPanel()
+    {
+        if (this.FindControl<ItemsControl>("DecisionOptions") is { } options)
+            options.AddHandler(Button.ClickEvent, async (_, e) =>
+            {
+                if (e.Source is Button { Tag: int number } && _encounterBrowser is not null)
+                {
+                    await _encounterBrowser.SubmitDecisionAsync(number);
+                    RefreshEncounterStepLog();
+                    SyncDecisionPanel();
+                }
+            });
+        if (this.FindControl<Button>("DecisionApplyPolicy") is { } apply)
+            apply.Click += async (_, _) =>
+            {
+                if (_encounterBrowser is null) return;
+                await _encounterBrowser.ApplyPolicyAsync();
+                SyncDecisionPanel();
+            };
+        if (this.FindControl<Button>("DecisionRefresh") is { } refresh)
+            refresh.Click += async (_, _) =>
+            {
+                if (_encounterBrowser is null) return;
+                await _encounterBrowser.RefreshDecisionAsync();
+                SyncDecisionPanel();
+            };
+    }
+
+    /// <summary>Mirrors the session's open choice into the panel; re-binds when the account changed.</summary>
+    private void SyncDecisionPanel()
+    {
+        if (this.FindControl<Border>("DecisionPanel") is not { } panel) return;
+        var decisions = _encounterBrowser?.Session?.Decisions;
+        if (!ReferenceEquals(decisions, _boundDecisions))
+        {
+            if (_boundDecisions is not null) _boundDecisions.PropertyChanged -= OnDecisionChanged;
+            _boundDecisions = decisions;
+            if (decisions is not null) decisions.PropertyChanged += OnDecisionChanged;
+            if (this.FindControl<ItemsControl>("DecisionOptions") is { } list) list.ItemsSource = decisions?.Options;
+        }
+        panel.IsVisible = decisions?.IsVisible == true;
+        if (this.FindControl<Button>("DecisionRefresh") is { } refresh)
+            refresh.IsVisible = decisions is { IsChoiceOpen: true, IsFightOpen: false };
+        if (decisions is null) return;
+        if (this.FindControl<TextBlock>("DecisionTitle") is { } title)
+            title.Text = decisions.IsFightOpen ? "Open fight"
+                : decisions.ChoiceId is null ? "Open choice"
+                : $"Choice {decisions.ChoiceId}{(string.IsNullOrWhiteSpace(decisions.Title) ? "" : " · " + decisions.Title)}";
+        if (this.FindControl<TextBlock>("DecisionMessage") is { } message) message.Text = decisions.Message;
+        if (this.FindControl<Button>("DecisionApplyPolicy") is { } apply) apply.IsEnabled = decisions.ChoiceId is not null;
+    }
+
+    private void OnDecisionChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+        => Avalonia.Threading.Dispatcher.UIThread.Post(SyncDecisionPanel);
 
     private void UpdateEncounterStatus(string message)
     {
-        if (_encounterStatusText is null) return;
-        _encounterStatusText.Text = $"{DateTime.Now:HH:mm:ss} · {message}";
+        SyncDecisionPanel();
+        if (_encounterStatusText is not null)
+            _encounterStatusText.Text = $"{DateTime.Now:HH:mm:ss} · {message}";
+        SetStatus(message);
         _log.Adventure(message);
     }
 
+    private void UpdateEncounterActions()
+    {
+        SyncDecisionPanel();
+        var pane = _encounterBrowser;
+        var session = pane?.Session;
+        var idle = pane is { IsOperating: false };
+        var location = _locationPicker?.SelectedLocation;
+        var turns = ReadAdventureTurns();
+        var startProblem = location is { Snarfblat: <= 0 }
+            ? SpecialRouteMessage
+            : AdventureLoginProblem()
+            ?? (pane is null ? "The adventure catalog is not loaded."
+                : !idle ? "Wait for the current adventure operation to finish."
+                : session is not { IsSessionActive: false } ? "Resolve the current adventure before starting another one."
+                : location is null ? "Select an adventure location." : null);
+        var canFight = idle && session?.CanFight == true;
+        if (this.FindControl<TextBlock>("EncounterBatchStartLabel") is { } label)
+        {
+            var run = turns switch { 1 => "Run 1 turn", { } count => $"Run {count} turns", _ => "Run turns" };
+            label.Text = location is null ? run : $"{run} at {location.DisplayName}";
+        }
+        SetStartButton("EncounterBatchStart", startProblem ?? (turns is null ? AdventureTurnsRequired : null));
+        SetStartButton("EncounterStartButton", startProblem);
+        SetEnabled("EncounterBatchContinue", idle && session?.CanContinue == true);
+        SetEnabled("EncounterSubmitButton", idle && session?.CanSubmit == true && _encounterActionsGrid?.SelectedItem is EncounterBrowserActionRow);
+        SetEnabled("EncounterRecheckButton", idle && session?.CanRecheck == true);
+        SetEnabled("EncounterFightButton", canFight);
+        SetEnabled("CombatRunButton", canFight);
+        SetEnabled("EncounterEndButton", pane?.IsOperating == true || session is { IsSessionActive: true } or { HasRemainingTurns: true });
+
+        void SetEnabled(string name, bool enabled)
+        {
+            if (this.FindControl<Button>(name) is { } button) button.IsEnabled = enabled;
+        }
+
+        void SetStartButton(string name, string? problem)
+        {
+            if (this.FindControl<Button>(name) is not { } button) return;
+            button.IsEnabled = problem is null;
+            ToolTip.SetTip(button, problem);
+            Avalonia.Automation.AutomationProperties.SetHelpText(button, problem);
+        }
+    }
+
+    private string? AdventureLoginProblem() => _adventureLogin switch
+    {
+        { IsExpired: false } => null,
+        not null => "The KoL session has expired. Sign in again in Settings.",
+        _ => _adventureLoginProblem ?? $"Checking the {_selectedRole} session…"
+    };
+
     private void RefreshEncounterStepLog()
     {
+        UpdateEncounterActions();
         if (_encounterStepLogText is null || _encounterBrowser?.Session is not { } session) return;
         foreach (var entry in session.StepLog.OrderBy(entry => entry.At))
         {
             var line = $"{entry.Kind} {entry.Status} {entry.StopReason}";
             if (_loggedSteps.Add($"{entry.At:O}|{line}")) _log.Adventure(line);
         }
+        // Step entries also carry an internal correlation ID, which the activity panel omits.
         var lines = session.StepLog.Take(10).Select(entry =>
             $"{entry.At:HH:mm:ss} {entry.Kind} {entry.Status} {entry.StopReason}");
         _encounterStepLogText.Text = string.Join("\n",

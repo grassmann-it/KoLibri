@@ -16,6 +16,12 @@ public sealed class AdventureHttpTransportTests
             MaximumResponseBodyBytes = maximumBytes
         };
 
+    private static AdventureHttpTransportOptions ProbeOptions(params AdventureStateSnapshot[] states)
+    {
+        var queue = new Queue<AdventureStateSnapshot>(states);
+        return Options() with { StateProbe = _ => Task.FromResult(queue.Dequeue()) };
+    }
+
     private static AdventureTransportRequest Request(
         AdventureTransportOperation operation,
         AccountRole role = AccountRole.Main,
@@ -182,7 +188,8 @@ public sealed class AdventureHttpTransportTests
     {
         var handler = new RecordingHandler(Found("/main.php"), Response(Interstitial), Response(Html()));
         using var client = new HttpClient(handler);
-        using var transport = new HttpAdventureExecutionTransport(client, Options());
+        using var transport = new HttpAdventureExecutionTransport(client,
+            ProbeOptions(new AdventureStateSnapshot(50, false), new AdventureStateSnapshot(50, false)));
 
         var result = await transport.StartAdventureAsync(StartWithFields());
 
@@ -195,6 +202,134 @@ public sealed class AdventureHttpTransportTests
         Assert.Equal(handler.Bodies[0], handler.Bodies[2]);
         Assert.Contains("snarfblat=123", handler.Bodies[2]);
         Assert.Equal(2, handler.Requests.Count(r => r.Method == HttpMethod.Post));
+    }
+
+    [Fact]
+    public async Task InterstitialIsNotRetriedWithoutAStateProbe()
+    {
+        var handler = new RecordingHandler(Found("/main.php"), Response(Interstitial), Response(Html()));
+        using var client = new HttpClient(handler);
+        using var transport = new HttpAdventureExecutionTransport(client, Options());
+
+        await Assert.ThrowsAsync<AdventureHttpTransportException>(() => transport.StartAdventureAsync(StartWithFields()));
+        Assert.Single(handler.Requests.Where(r => r.Method == HttpMethod.Post));
+    }
+
+    [Fact]
+    public async Task InterstitialIsNotRetriedWhenATurnWasSpent()
+    {
+        var handler = new RecordingHandler(Found("/main.php"), Response(Interstitial), Response(Html()));
+        using var client = new HttpClient(handler);
+        using var transport = new HttpAdventureExecutionTransport(client,
+            ProbeOptions(new AdventureStateSnapshot(50, false), new AdventureStateSnapshot(49, false)));
+
+        // The turn was spent and nothing is open: the adventure is over (reported complete), never started again.
+        var result = await transport.StartAdventureAsync(StartWithFields());
+        Assert.Equal(AdventureEncounterKind.Complete, result.Observation?.Kind);
+        Assert.Contains("counter changed", result.Message);
+        Assert.Single(handler.Requests.Where(r => r.Method == HttpMethod.Post));
+    }
+
+    [Theory]
+    [InlineData("<html>ordinary main page</html>")]
+    [InlineData(Interstitial)]
+    public async Task RedirectToMainPhpWithOpenEncounterContinuesItWithoutASecondStart(string mainBody)
+    {
+        // POST -> 302 main.php; main.php; probe says a fight/choice is open; fight.php answers 200.
+        var handler = new RecordingHandler(Found("/main.php"), Response(mainBody), Response(Html()));
+        using var client = new HttpClient(handler);
+        using var transport = new HttpAdventureExecutionTransport(client,
+            ProbeOptions(new AdventureStateSnapshot(50, false), new AdventureStateSnapshot(50, true)));
+
+        var result = await transport.StartAdventureAsync(StartWithFields());
+
+        Assert.True(result.Accepted);
+        Assert.Single(handler.Requests.Where(r => r.Method == HttpMethod.Post));
+        Assert.Equal("/fight.php", handler.Requests[2].RequestUri!.AbsolutePath);
+    }
+
+    [Fact]
+    public async Task UnrecognisedMainPageWithUnchangedCounterRetriesOnce()
+    {
+        var handler = new RecordingHandler(Found("/main.php"), Response("<html>turtle notice</html>"), Response(Html()));
+        using var client = new HttpClient(handler);
+        using var transport = new HttpAdventureExecutionTransport(client,
+            ProbeOptions(new AdventureStateSnapshot(50, false), new AdventureStateSnapshot(50, false)));
+
+        var result = await transport.StartAdventureAsync(StartWithFields());
+
+        Assert.True(result.Accepted);
+        Assert.Equal(2, handler.Requests.Count(r => r.Method == HttpMethod.Post));
+    }
+
+    [Fact]
+    public async Task ResumedStartWithOpenEncounterAfterMainPhpRedirectContinuesIt()
+    {
+        var handler = new RecordingHandler(Found("/main.php"), Response("<html>main</html>"), Response(Html()));
+        using var client = new HttpClient(handler);
+        using var transport = new HttpAdventureExecutionTransport(client,
+            ProbeOptions(new AdventureStateSnapshot(50, true)));
+        var request = StartWithFields() with
+        {
+            Checkpoint = new AdventureCheckpoint
+            {
+                RunId = "run-1", AdventureId = "123", Phase = AdventureRunPhase.Ready,
+                PendingActionKind = AdventureKernelActionKind.Encounter, ResponseHashes = ["abc"]
+            }
+        };
+
+        var result = await transport.StartAdventureAsync(request);
+
+        Assert.True(result.Accepted);
+        Assert.Single(handler.Requests.Where(r => r.Method == HttpMethod.Post));
+    }
+
+    [Fact]
+    public async Task ResumedStartWithFreeStateAfterMainPhpRedirectStopsWithAPreciseMessageAndNoSecondPost()
+    {
+        var handler = new RecordingHandler(Found("/main.php"), Response("<html>main</html>"), Response(Html()));
+        using var client = new HttpClient(handler);
+        using var transport = new HttpAdventureExecutionTransport(client,
+            ProbeOptions(new AdventureStateSnapshot(50, false)));
+        var request = StartWithFields() with
+        {
+            Checkpoint = new AdventureCheckpoint
+            {
+                RunId = "run-1", AdventureId = "123", Phase = AdventureRunPhase.Ready, ResponseHashes = ["abc"]
+            }
+        };
+
+        var ex = await Assert.ThrowsAsync<AdventureHttpTransportException>(() => transport.StartAdventureAsync(request));
+        Assert.Contains("no fight or choice is open", ex.Message);
+        Assert.Single(handler.Requests.Where(r => r.Method == HttpMethod.Post));
+    }
+
+    [Fact]
+    public async Task StaleCounterAfterInterstitialStopsWithoutRetry()
+    {
+        var handler = new RecordingHandler(Found("/main.php"), Response(Interstitial), Response(Html()));
+        using var client = new HttpClient(handler);
+        using var transport = new HttpAdventureExecutionTransport(client,
+            ProbeOptions(new AdventureStateSnapshot(50, false), new AdventureStateSnapshot(50, false, Fresh: false)));
+
+        await Assert.ThrowsAsync<AdventureHttpTransportException>(() => transport.StartAdventureAsync(StartWithFields()));
+        Assert.Single(handler.Requests.Where(r => r.Method == HttpMethod.Post));
+    }
+
+    [Fact]
+    public async Task FailingStateProbeAfterInterstitialStopsWithoutRetry()
+    {
+        var calls = 0;
+        var options = Options() with
+        {
+            StateProbe = _ => ++calls == 1 ? Task.FromResult(new AdventureStateSnapshot(50, false)) : throw new HttpRequestException("down")
+        };
+        var handler = new RecordingHandler(Found("/main.php"), Response(Interstitial), Response(Html()));
+        using var client = new HttpClient(handler);
+        using var transport = new HttpAdventureExecutionTransport(client, options);
+
+        await Assert.ThrowsAsync<AdventureHttpTransportException>(() => transport.StartAdventureAsync(StartWithFields()));
+        Assert.Single(handler.Requests.Where(r => r.Method == HttpMethod.Post));
     }
 
     [Fact]
@@ -214,7 +349,8 @@ public sealed class AdventureHttpTransportTests
     {
         var handler = new RecordingHandler(Found("/main.php"), Response(Interstitial), Found("/main.php"), Response(Html()));
         using var client = new HttpClient(handler);
-        using var transport = new HttpAdventureExecutionTransport(client, Options());
+        using var transport = new HttpAdventureExecutionTransport(client,
+            ProbeOptions(new AdventureStateSnapshot(50, false), new AdventureStateSnapshot(50, false)));
 
         await Assert.ThrowsAsync<AdventureHttpTransportException>(() => transport.StartAdventureAsync(StartWithFields()));
         Assert.Equal(3, handler.Requests.Count);

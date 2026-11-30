@@ -1,10 +1,8 @@
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Globalization;
-using KoLibri.Cli.Repl;
-using KoLibri.Core.Basis;
-using KoLibri.Core.Markt;
-using KoLibri.Core.Spiel;
+using KoLibri;
 
 return await KolibriCli.RunAsync(args);
 
@@ -17,56 +15,71 @@ internal static partial class KolibriCli
 
     static KolibriCli() => JsonOptions.Converters.Add(new JsonStringEnumConverter());
 
-    public static async Task<int> RunAsync(string[] args)
+    /// <summary>Set per run: whether experimental commands are unlocked (also shown in the help).</summary>
+    private static bool _experimental;
+
+    public static Task<int> RunAsync(string[] args) => RunAsync(args, Environment.GetEnvironmentVariable);
+
+    internal static async Task<int> RunAsync(string[] args, Func<string, string?> env)
     {
+        _experimental = ExperimentalGate.Enabled(args, env);
+        args = ExperimentalGate.Strip(args);
         if (args.Length == 0 || IsHelp(args[0]))
         {
             PrintHelp();
             return 0;
         }
 
-        if (args[0].Equals("agent-mode", StringComparison.OrdinalIgnoreCase))
-            return AgentGuard.Command(args[1..]);
-        var blocked = AgentGuard.Check(args, Environment.GetEnvironmentVariable,
-            Console.IsInputRedirected, Console.IsOutputRedirected, AgentGuard.UnattendedAllowed(),
-            AgentGuard.ConfirmOnTerminal, Console.Error);
-        if (blocked is { } code) return code;
+        // Before the agent guard and before any session is read: a hidden command sends nothing.
+        if (ExperimentalGate.Check(args[0], _experimental, Console.Error) is { } hidden) return hidden;
 
         try
         {
-            return args[0].ToLowerInvariant() switch
+            int? CheckAgent() => AgentGuard.IsWrite(args) ? AgentGuard.Check(args, env,
+                Console.IsInputRedirected, Console.IsOutputRedirected, AgentGuard.UnattendedAllowed(AgentConfigPath()),
+                AgentGuard.ConfirmOnTerminal, Console.Error) : null;
+
+            var command = args[0].ToLowerInvariant();
+            if (command == "agent-mode") return AgentGuard.Command(args[1..], AgentConfigPath());
+            if (command == "adventure" && args.Length > 1 && IsAdventureRun(args[1]))
+                return await AdventureCommandAsync(args[1..], env, CheckAgent);
+            if (command != "inventory" && CheckAgent() is { } code) return code;
+
+            return command switch
             {
                 "login" => await LoginDispatchAsync(args[1..]),
                 "token" => await TokenDispatchAsync(args[1..]),
                 "status" => await StatusAsync(args[1..]),
                 "inventory" => await InventoryAsync(args[1..]),
-                "mafia-script" => await MafiaScriptAsync(args[1..]),
+                "mafia-script" => Removed(args[0], "status / inventory (JSON output)"),
                 "shop" => await ShopAsync(args[1..]),
                 "crm" => await CrmAsync(args[1..]),
                 "consume" => await ConsumeAsync(args[1..]),
+                "keys" => await KeysAsync(args[1..]),
                 "rest" => await RestAsync(args[1..]),
                 "cast" => await CastAsync(args[1..]),
                 "relay" => await RelayAsync(args[1..]),
                 "crm-block" => await CrmBlockAsync(args[1..]),
                 "mall" => await MallAsync(args[1..]),
+                "mall-reconcile" => await MallReconcileAsync(args[1..]),
+                "arbitrage" => await ArbitrageAsync(args[1..]),
                 "pricegun" => await PricegunAsync(args[1..]),
-                "compare" or "history" => await CompareAsync(args[1..]),
-                "bribe-rank" => await BribeRankAsync(args[1..]),
-                "bribe-plan" => await BribePlanAsync(args[1..]),
-                "workflow-plan" => await WorkflowPlanAsync(args[1..]),
-                "adventure-plan" => await AdventurePlanAsync(args[1..]),
-                "adventure" => await AdventureCommandAsync(args[1..]),
+                "compare" => await RepriceCommandAsync(args[1..], compareMode: true),
+                "history" => await PricegunAsync(args[1..]),
+                "bribe-rank" or "bribe-plan" or "workflow-plan" => Removed(args[0], "no replacement (the foreign-bribe workflow is gone)"),
+                "adventure-plan" => Removed(args[0], "'adventure run --max-turns N' (preview without --execute)"),
+                "adventure" => await AdventureCommandAsync(args[1..], env),
+                "choice" => await ChoiceCommandAsync(args[1..], env),
                 "daily" => await DailyCommandAsync(args[1..]),
-                "market-scan" or "market" => await MarketScanCommands.RunAsync(args[1..], JsonOptions),
-                "daily-audit" => await DailyAuditCommandAsync(args[1..]),
-                "combat" => await CombatCommandAsync(args[1..]),
-                "autocombat" or "auto-combat" => await AutoCombatCommandAsync(args[1..]),
-                "categorize" => await CategorizeAsync(args[1..]),
-                "reprice" => await RepriceAsync(args[1..]),
-                "batch" => await RepriceAsync(args[1..]),
-                "snatch-plan" => await SnatchPlanAsync(args[1..]),
-                "watchlist" or "scheduler" => await WatchlistSchedulerCommand.RunAsync(args[1..], ReadClientAsync, JsonOptions),
-                "repl" => await ReplMainAsync(args[1..]),
+                "market-scan" or "market" => Removed(args[0], "'arbitrage plan|buy' or 'keys ...'"),
+                "daily-audit" => Removed(args[0], "'daily audit'"),
+                "combat" => Removed(args[0], "'adventure inspect' or 'adventure run --fight-action ... --max-turns 1'"),
+                "autocombat" or "auto-combat" => Removed(args[0], "'adventure run --fight-action ...'"),
+                "categorize" => Removed(args[0], "'reprice' (its report carries an advice text per line)"),
+                "reprice" or "batch" => await RepriceCommandAsync(args[1..], compareMode: false),
+                "snatch-plan" => Removed(args[0], "'arbitrage plan'"),
+                "watchlist" or "scheduler" => Removed(args[0], "cron / Task Scheduler running 'daily run'"),
+                "repl" => Removed(args[0], "the one-shot CLI or MCP"),
                 "apply-prices" => await ApplyPricesAsync(args[1..]),
                 _ => Fail($"Unknown command: {args[0]}")
             };
@@ -75,6 +88,11 @@ internal static partial class KolibriCli
         {
             Console.Error.WriteLine("Abgebrochen.");
             return 130;
+        }
+        catch (ArgumentException exception)
+        {
+            Console.Error.WriteLine($"Error: {exception.Message}");
+            return 2;
         }
         catch (Exception exception)
         {
@@ -85,117 +103,81 @@ internal static partial class KolibriCli
         }
     }
 
+    /// <summary>Exit code for commands unavailable in KoLibri 0.5.</summary>
+    internal const int NotYetExitCode = 3;
+    internal const int RemovedExitCode = 2;
+
+    internal static int Removed(string command, string replacement)
+    {
+        Console.Error.WriteLine($"'{command}' was removed in KoLibri 0.5: use {replacement}. Nothing was sent.");
+        return RemovedExitCode;
+    }
+
+    internal static int NotYet(string command)
+    {
+        Console.Error.WriteLine($"'{command}' is not available in KoLibri 0.5; nothing was sent.");
+        return NotYetExitCode;
+    }
+
     private static async Task<int> StatusAsync(string[] args)
     {
-        var client = await ReadClientAsync(ParseRole(GetOption(args, "--role") ?? "main"));
-        var status = await client.Api.FetchStatusAsync(forceRefresh: HasFlag(args, "--refresh"));
-        WriteJson(status);
+        var (client, session) = await OpenAsync(ParseRole(GetOption(args, "--role") ?? "main"));
+        await using var _ = client;
+        await using var __ = session;
+        var status = await session.Character.GetStatusAsync(refresh: HasFlag(args, "--refresh"));
+        var equipment = await session.Inventory.GetEquipmentAsync();
+        WriteJson(StatusDocument(status, equipment, session.Account.PlayerId));
         return 0;
     }
+
+    /// <summary>The 0.4 status JSON (KoLStatusSnapshot field names), built from the 0.5 records.</summary>
+    internal static object StatusDocument(Status s, Equipment? equipment, int? playerId) => new
+    {
+        playerName = s.PlayerName,
+        adventures = s.Adventures,
+        meat = s.Meat,
+        level = s.Level,
+        fetchedAt = s.FetchedAt,
+        isStale = false,
+        adventuresKnown = true,
+        currentHp = s.Hp,
+        maximumHp = s.MaxHp,
+        currentMp = s.Mp,
+        maximumMp = s.MaxMp,
+        effects = s.Effects.Select(e => e.Name).ToArray(),
+        fullness = s.Fullness.Current,
+        inebriety = s.Inebriety.Current,
+        spleen = s.Spleen.Current,
+        storagePullsRemaining = s.StoragePullsRemaining,
+        pathName = s.PathName,
+        roninTurnsRemaining = s.RoninTurnsRemaining,
+        timedEffects = s.Effects.Select(e => new { name = e.Name, turnsRemaining = e.Turns, id = e.Id }).ToArray(),
+        playerId = playerId?.ToString(CultureInfo.InvariantCulture),
+        familiarId = s.FamiliarId?.ToString(CultureInfo.InvariantCulture),
+        fullnessLimit = s.Fullness.Limit,
+        inebrietyLimit = s.Inebriety.Limit,
+        spleenLimit = s.Spleen.Limit,
+        equipment = equipment?.Slots.Where(kv => kv.Value is not null)
+            .ToDictionary(kv => kv.Key.ToString(), kv => kv.Value!.Value.Id.ToString(CultureInfo.InvariantCulture))
+    };
+
+    internal static object InventoryDocument(Inventory inventory) => new
+    {
+        items = inventory.Items.Select(i => new { itemId = i.Item.Id.ToString(CultureInfo.InvariantCulture), name = i.Name, quantity = i.Quantity }).ToArray(),
+        fetchedAt = inventory.FetchedAt,
+        isStale = false
+    };
 
     private static async Task<int> InventoryAsync(string[] args)
     {
-        var role = ParseRole(GetOption(args, "--role") ?? "main");
-        var client = await ReadClientAsync(role);
-        if (HasFlag(args, "--probe"))
-        {
-            using var http = await ReadAuthenticatedHttpAsync(role);
-            foreach (var path in new[] {
-                "api.php?what=inventory",
-                "api.php?what=inventory&for=KoLibri",
-                "inventory.php",
-                "inventory.php?which=1",
-                "inventory.php?which=2",
-                "inventory.php?which=3",
-                "api.php?what=inv_easy",
-                "api.php?what=item&itemid=10881&for=KoLibri",
-                "api.php?what=item&itemid=42&for=KoLibri",
-                "api.php?what=item&itemid=9025&for=KoLibri",
-                "api.php?what=item&itemid=995&for=KoLibri",
-                "campground.php",
-                "campground.php?preaction=leaves",
-                "campground.php?preaction=leaves&whichchoice=1510&option=1&leaves=1",
-                "storage.php",
-                "campaway.php",
-                "place.php?whichplace=campaway",
-                "hermit.php",
-                "hermit.php?action=trade&whichitem=10881&quantity=1"
-            })
-            {
-                try
-                {
-                    var r = await http.GetAsync(path);
-                    var body = await r.Content.ReadAsStringAsync();
-                    Console.Error.WriteLine($"--- {path} [{r.StatusCode}] len={body.Length} ---");
-                    if (body.Length > 0)
-                        Console.Error.WriteLine(body.Substring(0, Math.Min(600, body.Length)));
-                    if (HasFlag(args, "--full"))
-                    {
-                        var outPath = Path.Combine(
-                            Path.GetTempPath(), $"kolprobe-{path.GetHashCode():X}.html");
-                        await File.WriteAllTextAsync(outPath, body);
-                        Console.Error.WriteLine($"[saved {outPath}]");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Console.Error.WriteLine($"{path}: {ex.Message}");
-                }
-            }
-            return 0;
-        }
-        var inventory = await client.Api.FetchInventoryAsync(forceRefresh: HasFlag(args, "--refresh"));
-        WriteJson(inventory);
+        StrictOptions.Only(args, ["--role"], ["--refresh"]);
+        var role = StrictOptions.Role(args);
+        var (client, session) = await OpenAsync(role);
+        await using var _ = client;
+        await using var __ = session;
+        var inventory = await session.Inventory.GetAsync(refresh: HasFlag(args, "--refresh"));
+        WriteJson(InventoryDocument(inventory));
         return 0;
-    }
-
-    private static async Task<(KoLAccountReadClient Api, KoLMallReadClient Mall)> ReadClientAsync(AccountRole role)
-    {
-        var http = await ReadAuthenticatedHttpAsync(role);
-        // Build an item-id → display-name resolver from the bundled Mafia
-        // vendor data so inventory snapshots show "seal tooth" instead of "44".
-        var resolver = BuildItemNameResolver();
-        return (new KoLAccountReadClient(http, itemNameResolver: resolver),
-                new KoLMallReadClient(http));
-    }
-
-    private static Func<string, string?>? BuildItemNameResolver()
-    {
-        try
-        {
-            var loader = new KoLibri.Core.Spiel.MafiaDataLoader();
-            var path = Path.Combine(
-                AppContext.BaseDirectory, "kolmafia-data");
-            if (!Directory.Exists(path))
-                path = Path.Combine(AppContext.BaseDirectory, "external", "kolmafia-data");
-            if (!Directory.Exists(path))
-                path = Path.Combine(Directory.GetCurrentDirectory(), "external", "kolmafia-data");
-            if (!Directory.Exists(path)) return null;
-            var catalog = loader.Load(path);
-            var dict = catalog.Items
-                .Where(i => !string.IsNullOrWhiteSpace(i.Id) && !string.IsNullOrWhiteSpace(i.Name))
-                .GroupBy(i => i.Id!, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.First().Name!, StringComparer.OrdinalIgnoreCase);
-            return id => dict.TryGetValue(id, out var n) ? n : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static async Task<HttpClient> ReadAuthenticatedHttpAsync(AccountRole role)
-    {
-        var accounts = AccountSessionManager.CreateDefault();
-        var session = await accounts.GetSessionAsync(role)
-            ?? throw new InvalidOperationException($"{role} is not logged in. Run 'login --role {role.ToString().ToLowerInvariant()}'.");
-        if (string.IsNullOrWhiteSpace(session.Credentials.CookieHeader))
-            throw new InvalidOperationException($"{role} has no valid KoL session. Log in again.");
-
-        var http = KoLLoginClient.CreateAuthenticatedClient(
-            session.Credentials,
-            new Uri("https://www.kingdomofloathing.com/"));
-        return http;
     }
 
     private static async Task<string> ReadPasswordAsync()
@@ -250,6 +232,8 @@ internal static partial class KolibriCli
         => args.Any(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
 
     private static bool IsHelp(string value) => value is "-h" or "--help" or "help";
+    private static void PrintHelp() => PrintHelp(Console.Out, _experimental);
+
     private static int Fail(string message)
     {
         Console.Error.WriteLine(message);
@@ -259,99 +243,60 @@ internal static partial class KolibriCli
 
     private static void WriteJson<T>(T value) => Console.WriteLine(JsonSerializer.Serialize(value, JsonOptions));
 
-    private static async Task<int> ReplMainAsync(string[] args)
+    internal static void PrintHelp(TextWriter w, bool experimental)
     {
-        var role = ParseRole(GetOption(args, "--role") ?? "main");
-        var dataDir = GetOption(args, "--data")
-            ?? Path.Combine(AppContext.BaseDirectory, "external", "kolmafia-data");
-        if (!Directory.Exists(dataDir))
+        var assembly = typeof(KolibriCli).Assembly;
+        var version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
+            ?? assembly.GetName().Version?.ToString(3);
+        w.WriteLine($"KoLibri CLI {version} (EARLY ALPHA) - previews by default; live actions need --execute and your approval.");
+        w.WriteLine("  Live use needs your own KoL account (one session per account), requests are rate limited (default 2 s), AI agents must get your confirmation.");
+        w.WriteLine("  cast --role main|mallbot --skill ID [--times N] [--execute]   cast a skill (Soul Food = 7185)");
+        w.WriteLine("  relay --role main|mallbot [--port 8766] [--browser-ua]   local proxy: browse KoL in your own browser via the stored session, logs requests");
+        w.WriteLine("  login main|mallbot [--username NAME] [--no-remember-password]");
+        w.WriteLine("  login status [--role main|mallbot|all]       shows stored sessions + cookies");
+        w.WriteLine("  login clear --role main|mallbot|all          deletes stored credentials");
+        w.WriteLine("  login refresh --role main|mallbot [--username NAME --password PWD]   (without flags: stored password; asks if none is stored; --no-remember-password keeps none)");
+        w.WriteLine("  login refresh --role main|mallbot             (asks for username/password when none is stored)");
+        w.WriteLine("  token mint [--label TXT]                       creates an approval token");
+        w.WriteLine("  token show                                      shows the current token");
+        w.WriteLine("  status --role main|mallbot [--refresh]");
+        w.WriteLine("  inventory --role main|mallbot [--refresh]");
+        w.WriteLine("  shop --role mallbot [--refresh]");
+        PrintKeysHelp(w);
+        w.WriteLine("  consume --role R --kind food|drink|spleen --item ID [--qty N] [--execute]   eat/drink/spleen (preview without --execute)");
+        w.WriteLine("  rest --role R [--times N] [--execute]            rest at the campground (free rests are free; other rests can cost adventures)");
+        w.WriteLine("  mall --role mallbot --item ITEM_ID [--refresh]");
+        w.WriteLine("  mall-reconcile --role mallbot [--settle|--release]   resolve unclear Mall purchase Meat (asks to confirm the amount)");
+        w.WriteLine("  adventure run --location ID [--role main] [--max-turns N] [--fight-action attack|skill:ID|item:ID|run]");
+        w.WriteLine("                [--choice-action CHOICE:OPTION] [--execute --approval-token TOKEN]");
+        w.WriteLine("  choice pending|submit|policy ...                 open choices; submit previews unless --execute");
+        w.WriteLine("  daily run [--role main|mallbot] [--hermit-clovers N] [--cargo-pocket auto|none|N[,M]] [--chess] [--skip campfire|hermit|internet-shop|toaster|vip|cargo|chess] [--execute --approval-token TOKEN]");
+        if (experimental)
         {
-            Console.Error.WriteLine($"Vendor directory '{dataDir}' is missing.");
-            return 1;
+            w.WriteLine();
+            w.WriteLine($"Experimental (--experimental or KOLIBRI_EXPERIMENTAL=1; hidden by default in {version}):");
+            w.WriteLine("  crm --role mallbot [--refresh]    own shop: buyer/sales analysis");
+            w.WriteLine("  crm-block --key BUYER_KEY [--blocked true|false] [--note TEXT]");
+            w.WriteLine("  pricegun --item ITEM_ID [--refresh]");
+            w.WriteLine("  reprice --role mallbot [--item ID ...]   price report; compare = reprice for given items");
+            w.WriteLine("  apply-prices --role mallbot --set ITEM_ID:EXPECTED:NEW [--set ...] [--commit]");
+            PrintArbitrageHelp(w);
+            w.WriteLine("  apply-prices is preview-only by default; only --commit sends the price change.");
         }
-        var loader = new MafiaDataLoader();
-        loader.Load(dataDir, out var diagnostics);
-        if (diagnostics.WarningCount > 0)
-            Console.Error.WriteLine($"Catalog loaded with {diagnostics.WarningCount} parse warnings.");
-
-        var context = new KoLibriReplContext(role, loader.Load(dataDir),
-            readClientFactory: r => new KoLAccountReadClient(BuildHttpForRole(r).GetAwaiter().GetResult()),
-            mallClientFactory: r => new KoLMallReadClient(BuildHttpForRole(r).GetAwaiter().GetResult()));
-        var session = new ReplSession(context);
-        return await session.RunAsync(CancellationToken.None);
-    }
-
-    private static async Task<HttpClient> BuildHttpForRole(AccountRole role)
-    {
-        var accounts = AccountSessionManager.CreateDefault();
-        var session = await accounts.GetSessionAsync(role)
-            ?? throw new InvalidOperationException($"{role} is not logged in. Run 'login --role {role.ToString().ToLowerInvariant()}'.");
-        if (string.IsNullOrWhiteSpace(session.Credentials.CookieHeader))
-            throw new InvalidOperationException($"{role} has no valid KoL session. Log in again.");
-        return KoLLoginClient.CreateAuthenticatedClient(
-            session.Credentials,
-            new Uri("https://www.kingdomofloathing.com/"));
-    }
-
-    private static void PrintHelp()
-    {
-        Console.WriteLine("KoLibri CLI (read-only plus explicitly approved shop price updates)");
-        Console.WriteLine("  cast --role main|mallbot --skill ID [--times N] [--execute]   cast a skill (Soul Food = 7185)");
-        Console.WriteLine("  relay --role main|mallbot [--port 8766] [--browser-ua]   local proxy: browse KoL in your own browser via the stored session, logs requests");
-        Console.WriteLine("  login main|mallbot [--username NAME] [--no-remember-password]");
-        Console.WriteLine("  login status [--role main|mallbot|all]       shows stored sessions + cookies");
-        Console.WriteLine("  login clear --role main|mallbot|all          deletes stored credentials");
-        Console.WriteLine("  login refresh --role main|mallbot [--username NAME --password PWD]   (without flags: stored password)");
-        Console.WriteLine("  login refresh --role main|mallbot             (interactive input)");
-        Console.WriteLine("  token mint [--label TXT]                       creates an approval token");
-        Console.WriteLine("  token show                                      shows the current token");
-        Console.WriteLine("  status --role main|mallbot [--refresh]");
-        Console.WriteLine("  inventory --role main|mallbot [--refresh]");
-        Console.WriteLine("  mafia-script FILE [--role main|mallbot]    runs supported KoLmafia read commands");
-        Console.WriteLine("  shop --role mallbot [--refresh]");
-        Console.WriteLine("  crm --role mallbot [--refresh]    own shop: buyer/sales analysis");
-        Console.WriteLine("  consume --role R --kind food|drink|spleen --item ID [--qty N] [--execute]   eat/drink/spleen (preview without --execute)");
-        Console.WriteLine("  rest --role R [--times N] [--execute]            rest at the campground (free rests are free; other rests can cost adventures)");
-        Console.WriteLine("  crm-block --key BUYER_KEY [--blocked true|false] [--note TEXT]");
-        Console.WriteLine("  mall --role mallbot --item ITEM_ID [--refresh]");
-        Console.WriteLine("  pricegun --item ITEM_ID [--refresh]");
-        Console.WriteLine("  compare --role mallbot --item ITEM_ID [--item ITEM_ID] [--refresh]");
-        Console.WriteLine("  bribe-rank --role mallbot --item 8691 [--currency-value CURRENCY:MEAT] [--refresh]");
-        Console.WriteLine("  bribe-plan --role mallbot [--quantity 40] [--reserve 1000000] [--refresh]");
-        Console.WriteLine("  workflow-plan [--refresh] [--offline --main-ready --mallbot-ready]");
-        Console.WriteLine("                [--meat N --bag-price N --bag-stock N --quantity N --reserve N]");
-        Console.WriteLine("  adventure-plan --role main [--target 100] [--yield 0.5] [--skeleton-available] [--refresh]");
-        Console.WriteLine("  adventure choice-chain --location ID --run-id RUN [--choice-action CHOICE:OPTION] [--execute --approval-token TOKEN]");
-        Console.WriteLine("                 [--periodic --iterations N --interval SEC --workers 1..20]  (read-only)");
-        Console.WriteLine("  adventure locations|start|inspect|step|stop ...                 (previews; only adventure run --execute and choice-chain --execute send requests)");
-        Console.WriteLine("  daily campfire [--leaves N] [--reserve N] [--knucklebones N] [--shortner-price N] [--meat N] [--not-useful]");
-        Console.WriteLine("  daily hermit   [--permits N] [--clovers N] [--adventure-value N] [--clover-floor N] [--reserve N]");
-        Console.WriteLine("                 [--clover-sale N] [--wishes N] [--wish-buy N] [--wish-price N]");
-        Console.WriteLine("  daily internet-shop [--already-claimed NAME] [--meat N]");
-        Console.WriteLine("  daily routine [--leaves N] [--permits N] [--clovers N] [--main-meat N] [--mallbot-meat N]");
-        Console.WriteLine("                 [--bag-price N] [--bag-stock N] [--already-claimed NAME]");
-        Console.WriteLine("                 [--mall-price N] [--bacon-median N] [--owned-machines N]");
-        Console.WriteLine("                 [--adventure-value N] [--clover-floor N] [--clover-sale N]");
-        Console.WriteLine("                 [--output PATH] [--execute --approval-token TOKEN --role main|mallbot]");
-        Console.WriteLine("  daily go [--role main|mallbot|all] [--main-leaves N] [--hermit-clovers N] [--mallbot-leaves N] [--main-meat N]");
-        Console.WriteLine("           [--mallbot-meat N] [--main-permits N] [--mallbot-permits N]");
-        Console.WriteLine("           [--bag-price N] [--bag-stock N] [--execute --approval-token TOKEN]");
-        Console.WriteLine("           [--already-claimed NAME] [--output PATH]");
-        Console.WriteLine("  combat preview|inspect|manual ...                              (preview-only)");
-        Console.WriteLine("  autocombat --dry-run [--max-rounds N] [--skill ID] [--item ID]");
-        Console.WriteLine("  categorize --role mallbot [--limit 20] [--refresh]");
-        Console.WriteLine("  reprice --role mallbot [--filter tiny|high|tiny-and-high|all] [--refresh]");
-        Console.WriteLine("  snatch-plan --role mallbot [--item ITEM_ID ...] [--limit 20] [--workers 8]");
-        Console.WriteLine("              [--budget N --reserve N --min-margin 0.10 --min-profit N --min-spread N]");
-        Console.WriteLine("  watchlist add|remove|list --store PATH --item ITEM_ID [--tradeable true --can-sell true]");
-        Console.WriteLine("  watchlist scan --role mallbot [--once|--periodic --interval SEC --iterations N] [--workers 8]");
-        Console.WriteLine("              [--store PATH --watchlist-id ID --budget N --reserve N --transfer-cost N]");
-        Console.WriteLine("              [--min-sales N --min-liquidity 0.05 --max-age-hours 6]");
-        Console.WriteLine("  apply-prices --role mallbot --set ITEM_ID:EXPECTED:NEW [--set ...] [--commit]");
-        Console.WriteLine("  repl [--role main|mallbot] [--data PATH]      starts the interactive read-only REPL");
-        Console.WriteLine();
-        Console.WriteLine("apply-prices is preview-only by default; only --commit sends the price change.");
-        Console.WriteLine("There are no purchase or transfer commands.");
-        Console.WriteLine("Adventure and combat commands send no live POSTs; they only produce previews.");
+        else
+        {
+            w.WriteLine();
+            w.WriteLine("Experimental market and shop commands are hidden; add --experimental to list them.");
+        }
+        w.WriteLine();
+        w.WriteLine("Removed in 0.5 (exit 2, nothing is sent):");
+        w.WriteLine("  mafia-script, repl            -> status / inventory (JSON), one-shot CLI or MCP");
+        w.WriteLine("  adventure-plan                -> adventure run --max-turns N");
+        w.WriteLine("  combat, autocombat            -> adventure inspect, adventure run --fight-action ...");
+        w.WriteLine("  daily-audit                   -> daily audit");
+        if (experimental)
+            w.WriteLine("  experimental: categorize -> reprice; snatch-plan, market-scan -> arbitrage plan|buy; history -> pricegun; watchlist/scheduler -> cron + daily run; bribe-rank, bribe-plan, workflow-plan (gone)");
+        w.WriteLine();
+        w.WriteLine("There are no transfer commands. Adventure, consume and daily commands only send requests with --execute.");
     }
 }

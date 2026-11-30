@@ -1,17 +1,16 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
-using KoLibri.Core.Basis;
-using KoLibri.Core.Spiel;
 
 namespace KoLibri.Desktop;
 
 public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, IInventoryViewHandlers,
-    IGearViewHandlers, ISkillsEffectsViewHandlers, IDailyViewHandlers
+    IGearViewHandlers, ISkillsEffectsViewHandlers, IDailyViewHandlers, IDailyStepHandlers
 {
     // The tab views own their own name scopes; the shell keeps looking controls up by name
     // (and the tests do too), so the lookup falls through to the views.
@@ -57,8 +56,11 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     private object _accountToken = new();
     private bool _combatCatalogLoaded;
     private bool _arbitrageLoaded;
+    /// <summary>Arbitrage, clan lounge and stash, farm figures: off unless KOLIBRI_EXPERIMENTAL=1 or the Settings box.</summary>
+    private bool _experimental;
     private bool _signInOffered;
     private Button? _navAdventure;
+    private readonly StackPanel? _headerActions;
     private ScrollViewer? _pageScroll;
     private readonly DesktopLiveDataProvider _live;
     private readonly KoLmafiaCatalog? _catalog;
@@ -77,15 +79,17 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     private ProgressBar? _busyIndicator;
     private Button? _cancelRefreshButton;
     private CancellationTokenSource? _refreshCancellation;
+    private readonly CancellationTokenSource _windowLifetime = new();
+    private readonly CancellationToken _windowToken;
     private string _activeSection = "Adventure";
     private AccountRole _selectedRole = AccountRole.Mallbot;
-    private readonly AccountSessionManager _accounts;
-    private readonly KoLLoginClient _loginClient = new();
+    private readonly DesktopAccounts _accounts;
     private EncounterBrowserPane? _encounterBrowser;
     private ListBox? _encounterLocationsGrid;
     private ListBox? _encounterMonstersGrid;
     private ListBox? _encounterActionsGrid;
     private TextBox? _encounterFilterBox;
+    private LocationPickerViewModel? _locationPicker;
     private Button? _encounterStartButton;
     private Button? _encounterSubmitButton;
     private Button? _encounterEndButton;
@@ -123,9 +127,10 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     private ListBox? _arbitrageRules;
     private TextBlock? _arbitragePlanText;
     private Control? _dailyPanel;
+    private BrowserView? _browserPanel;
+    private Grid? _browserPage;
+    private Button? _navBrowser;
     private ListBox? _dailyRows;
-    private TextBlock? _dailySnapshotText;
-    private TextBlock? _dailySummaryText;
     private TextBlock? _dailyStatusText;
 
     public MainWindow() : this(null)
@@ -133,22 +138,25 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     }
 
     public MainWindow(Func<Action<string>, EncounterBrowserPane>? createEncounterPane, string? tokenDirectory = null,
-        AccountSessionManager? accounts = null, Func<AccountSession, HttpClient>? createAccountHttp = null,
-        DesktopSettingsStore? settingsStore = null, bool applySettingsToLimiters = true)
+        DesktopAccounts? accounts = null, DesktopSettingsStore? settingsStore = null)
     {
-        _accounts = accounts ?? AccountSessionManager.CreateDefault();
         _settingsStore = settingsStore ?? new DesktopSettingsStore();
+        _windowToken = _windowLifetime.Token;
         _settings = _settingsStore.Load();
-        if (applySettingsToLimiters) _settings.ApplyToLimiters();
+        // One library client for the window. The limiter comes from the settings (and the 0.4 environment knobs);
+        // automatic log-in asks the saved setting before every attempt, so the Settings switch always wins.
+        _accounts = accounts ?? DesktopAccounts.CreateDefault(_settings.ToLimiterOptions(),
+            () => _settingsStore.Load().ReloginAutomatically);
         _log = new SessionLogViewModel(post: action =>
         {
             if (Dispatcher.UIThread.CheckAccess()) action(); else Dispatcher.UIThread.Post(action);
-        });
+        }, directory: Path.Combine(Path.GetDirectoryName(Path.GetFullPath(_settingsStore.Path))!, "logs"));
+        _log.RoleProvider = () => _selectedRole.ToString();
         _spendLedger = new MallSpendLedger(path: MallSpendLedger.PathNextTo(_settingsStore));
-        _live = new DesktopLiveDataProvider(_accounts, createAccountHttp, _settings,
-            () => _settingsStore.Load().ReloginAutomatically);
+        _live = new DesktopLiveDataProvider(_accounts);
         _catalog = TryLoadCatalog();
         InitializeComponent();
+        _headerActions = this.FindControl<StackPanel>("HeaderActions");
         _charpaneView = ControlExtensions.FindControl<CharpaneView>(this, "CharacterPane");
         _adventuresView = ControlExtensions.FindControl<AdventuresView>(this, "AdventurePanel");
         _inventoryView = ControlExtensions.FindControl<InventoryView>(this, "InventoryTab");
@@ -157,10 +165,15 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _dailyView = ControlExtensions.FindControl<DailyView>(this, "DailyPanel");
         _charpaneView?.Attach(this);
         _adventuresView?.Attach(this, this);
-        _inventoryView?.Attach(this, this);
+        _inventoryView?.Attach(this, this, this);
         _gearView?.Attach(this, this);
         _skillsEffectsView?.Attach(this, this);
-        _dailyView?.Attach(this, this);
+        AttachSkillsEffects();
+        if (_dailyView is not null)
+        {
+            _dailyView.Attach(this, this);
+            _dailyView.SaveItemSettings = SaveDailyItemSettings;
+        }
         ControlExtensions.FindControl<MallSearchView>(this, "MallSearch")?.AttachMenu(this);
         if (_inventoryView is not null)
             _inventoryView.SubViewChanged += view =>
@@ -178,12 +191,18 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _inventoryCategoryStrip = this.FindControl<StackPanel>("InventoryCategoryStrip");
         _inventoryDetailPanel = this.FindControl<StackPanel>("InventoryDetailPanel");
         if (this.FindControl<ComboBox>("CharacterSlotPicker") is { } slotPicker)
-            slotPicker.ItemsSource = Enum.GetValues<CharacterEquipmentSlot>();
+            slotPicker.ItemsSource = CharacterSlotChoices;
         _navInventory = this.FindControl<Button>("NavInventory");
         _navDaily = this.FindControl<Button>("NavDaily");
         _navMall = this.FindControl<Button>("NavMall");
         _navAdventure = this.FindControl<Button>("NavAdventure");
         _navCommunication = this.FindControl<Button>("NavCommunication");
+        _navBrowser = this.FindControl<Button>("NavBrowser");
+        _browserPanel = this.FindControl<BrowserView>("BrowserPanel");
+        _browserPage = this.FindControl<Grid>("BrowserPage");
+        _browserPanel?.Attach(_accounts, () => _selectedRole, message => SetStatus(message),
+            message => _log.Add(SessionLogKind.Info, message),
+            () => _ = StartSignInAsync(), () => _settings.ReloginAutomatically);
         _navSettings = this.FindControl<Button>("NavSettings");
         _communicationPanel = this.FindControl<StackPanel>("CommunicationPanel");
         _settingsPanel = this.FindControl<StackPanel>("SettingsPanel");
@@ -206,8 +225,6 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _combatPreviewText = this.FindControl<TextBlock>("CombatPreviewText");
         _combatRunStatusText = this.FindControl<TextBlock>("CombatRunStatusText");
         _dailyRows = this.FindControl<ListBox>("DailyRows");
-        _dailySnapshotText = this.FindControl<TextBlock>("DailySnapshotText");
-        _dailySummaryText = this.FindControl<TextBlock>("DailySummaryText");
         _dailyStatusText = this.FindControl<TextBlock>("DailyStatusText");
         _themeToggleButton = this.FindControl<Button>("ThemeToggleButton");
         _statusText = this.FindControl<TextBlock>("StatusText");
@@ -233,11 +250,16 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _globalRefreshButton = this.FindControl<Button>("GlobalRefreshButton");
         _busyIndicator = this.FindControl<ProgressBar>("BusyIndicator");
         _cancelRefreshButton = this.FindControl<Button>("CancelRefreshButton");
-        if (Enum.TryParse<AccountRole>(_settings.DefaultAccount, ignoreCase: true, out var defaultRole)
-            && _accountRoleSelector is not null)
-            _accountRoleSelector.SelectedIndex = defaultRole == AccountRole.Main ? 0 : 1;
-        _selectedRole = ReadSelectedRole();
+        _selectedRole = StartupRole.Resolve(_settings.DefaultAccount, StartupRole.ReadLast(_settingsStore), null);
+        if (_accountRoleSelector is not null)
+            _accountRoleSelector.SelectedIndex = _selectedRole == AccountRole.Main ? 0 : 1;
         _autoCombat = new AutoCombatViewModel(_catalog);
+        if (this.FindControl<Border>("CombatFarmCard") is { } farmCard) farmCard.DataContext = _autoCombat;
+        _autoCombat.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(AutoCombatViewModel.PreviewText) && _combatPreviewText is not null)
+                _combatPreviewText.Text = _autoCombat.PreviewText;
+        };
         InitializeShell();
         ResetAccountViews();
         WireEncounterBrowser(createEncounterPane, tokenDirectory);
@@ -245,81 +267,112 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         UpdatePageState(_activeSection);
         SizeChanged += WindowSizeChanged;
         UpdateResponsiveLayout(Bounds.Width > 0 ? Bounds.Width : Width);
+        var sessionTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        sessionTimer.Tick += (_, _) => CheckAdventureLoginExpiry();
         Opened += async (_, _) =>
         {
+            _accounts.SessionReplaced += AccountSessionReplaced;
+            sessionTimer.Start();
+            await ChooseSingleConfiguredRoleAsync();
+            if (_windowToken.IsCancellationRequested) return;
+            await StartupLoginAsync();
+            if (_windowToken.IsCancellationRequested) return;
             await OpenSectionAsync(_activeSection);
-            await OfferSignInIfNeededAsync();
+            if (!_windowToken.IsCancellationRequested) await OfferSignInIfNeededAsync();
         };
         Closed += (_, _) =>
         {
+            _windowLifetime.Cancel();
+            _windowLifetime.Dispose();
+            sessionTimer.Stop();
+            _accounts.SessionReplaced -= AccountSessionReplaced;
+            foreach (var session in _confirmedSessions.Values) session.Events.Request -= ConfirmedSessionRequest;
+            _confirmedSessions.Clear();
+            _sidebarVersion++;
             _navigationVersion++;
             _refreshCancellation?.Cancel();
             _encounterBrowser?.Dispose();
+            _browserPanel?.Dispose();
+            _mallSearchModel?.DetachQueue();
+            foreach (var queue in _mallQueues.Values) queue.Dispose();
             _live.Dispose();
         };
+    }
+
+    protected override void OnClosing(WindowClosingEventArgs e)
+    {
+        base.OnClosing(e);
+        if (!e.Cancel) _browserPanel?.Dispose();
     }
 
     private void InitializeComponent() => Avalonia.Markup.Xaml.AvaloniaXamlLoader.Load(this);
 
     private void WindowKeyDown(object? sender, KeyEventArgs e)
     {
-        // Let text editors keep ordinary typing and only consume the explicit
-        // application gestures defined by the shared UX catalog.
-        if (e.Key == Key.F1 && e.KeyModifiers == KeyModifiers.None)
+        var isMac = OperatingSystem.IsMacOS();
+        if (e.Key == Key.Escape && e.KeyModifiers == KeyModifiers.None && IsShortcutHelpOpen)
         {
-            ShowShortcutHelp();
+            CloseShortcutHelp();
             e.Handled = true;
             return;
         }
 
-        if (e.Key == Key.F5 && e.KeyModifiers == KeyModifiers.None)
+        // One catalog (DesktopShortcuts) drives the handler, the help panel and the tooltips. Plain typing
+        // stays with the focused editor: every entry is a function key or needs the command key.
+        if (DesktopShortcuts.Find(e.Key, e.KeyModifiers, isMac) is not { } shortcut) return;
+        if (shortcut.Command == DesktopCommand.ContextMenu) return;   // handled by the focused list itself
+        e.Handled = true;
+        switch (shortcut.Command)
         {
-            RefreshClick(sender, new RoutedEventArgs());
-            e.Handled = true;
-            return;
-        }
-
-        var command = ShortcutModifier;
-        if (e.Key == Key.OemPeriod && e.KeyModifiers == command)
-        {
-            CancelRefreshClick(sender, new RoutedEventArgs());
-            e.Handled = true;
-            return;
-        }
-
-        if (e.KeyModifiers == command && TryNavigateShortcut(e.Key))
-        {
-            e.Handled = true;
+            case DesktopCommand.Help: ShowShortcutHelp(); break;
+            case DesktopCommand.Refresh: RefreshClick(sender, new RoutedEventArgs()); break;
+            case DesktopCommand.CancelLoad: CancelRefreshClick(sender, new RoutedEventArgs()); break;
+            case DesktopCommand.OpenAdventures: _ = OpenSectionAsync("Adventure"); break;
+            case DesktopCommand.OpenInventory: _ = OpenSectionAsync("Inventory"); break;
+            case DesktopCommand.OpenMall: _ = OpenSectionAsync("Mall & Shop"); break;
+            case DesktopCommand.OpenDaily: _ = OpenSectionAsync("Daily"); break;
+            case DesktopCommand.OpenChat: _ = OpenSectionAsync("Communication"); break;
+            case DesktopCommand.OpenBrowser: _ = OpenSectionAsync("Browser"); break;
+            case DesktopCommand.OpenSettings: _ = OpenSectionAsync("Settings"); break;
         }
     }
 
-    /// <summary>Command on macOS, Control elsewhere: Ctrl+number is taken by the system on a Mac.</summary>
-    private static KeyModifiers ShortcutModifier
-        => OperatingSystem.IsMacOS() ? KeyModifiers.Meta : KeyModifiers.Control;
+    private bool IsShortcutHelpOpen => this.FindControl<Border>("ShortcutHelpOverlay")?.IsVisible == true;
 
-    private bool TryNavigateShortcut(Key key)
-    {
-        var section = key switch
-        {
-            Key.D1 or Key.NumPad1 => "Adventure",
-            Key.D2 or Key.NumPad2 => "Inventory",
-            Key.D3 or Key.NumPad3 => "Mall & Shop",
-            Key.D4 or Key.NumPad4 => "Daily",
-            Key.D5 or Key.NumPad5 => "Communication",
-            Key.OemComma => "Settings",
-            _ => null
-        };
-        if (section is null)
-            return false;
-
-        _ = OpenSectionAsync(section);
-        return true;
-    }
-
+    /// <summary>Opens the help panel with every shortcut of the catalog for this platform.</summary>
     private void ShowShortcutHelp()
     {
-        var key = OperatingSystem.IsMacOS() ? "Cmd" : "Ctrl";
-        SetStatus($"Keyboard: {key}+1–4 Adventures, Inventory, Mall, Daily · {key}+5 Chat & Mail · {key}+, Settings · F5 refresh · {key}+. cancel · F1 help.");
+        if (this.FindControl<Border>("ShortcutHelpOverlay") is not { } overlay) return;
+        var isMac = OperatingSystem.IsMacOS();
+        if (this.FindControl<ItemsControl>("ShortcutHelpList") is { } list)
+            list.ItemsSource = DesktopShortcuts.All.Select(s => new ShortcutHelpRow(s.Display(isMac), s.Label)).ToArray();
+        if (this.FindControl<TextBlock>("ShortcutHelpIntro") is { } intro)
+            intro.Text = isMac
+                ? "Cmd is the command key. Typing in a text field is never taken over. Escape closes this panel."
+                : "Ctrl is the control key. Typing in a text field is never taken over. Escape closes this panel.";
+        overlay.IsVisible = true;
+        this.FindControl<Button>("ShortcutHelpClose")?.Focus();
+    }
+
+    /// <summary>Lets the offline QA tool open the help panel without a key press.</summary>
+    public void ShowShortcutHelpForQa() => ShowShortcutHelp();
+
+    private void SettingsHeaderSaveClick(object? sender, RoutedEventArgs e)
+    {
+        _settingsModel?.Save.Execute(null);
+        if (_settingsModel is { } m) SetStatus(m.Status);
+    }
+
+    private void CloseShortcutHelp()
+    {
+        if (this.FindControl<Border>("ShortcutHelpOverlay") is { } overlay) overlay.IsVisible = false;
+    }
+
+    private void ShortcutHelpCloseClick(object? sender, RoutedEventArgs e) => CloseShortcutHelp();
+    private void ShortcutHelpButtonClick(object? sender, RoutedEventArgs e) => ShowShortcutHelp();
+    private void ShortcutHelpKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape) { CloseShortcutHelp(); e.Handled = true; }
     }
 
     private void WindowSizeChanged(object? sender, SizeChangedEventArgs e)
@@ -327,24 +380,50 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
 
     private void UpdateResponsiveLayout(double width)
     {
-        // The menu bar stays in one row; only the content margin shrinks on
-        // narrow windows so the item list keeps as much width as possible.
+        if (_headerActions is not null)
+        {
+            var stackHeader = width < 980;
+            Grid.SetRow(_headerActions, stackHeader ? 1 : 0);
+            Grid.SetColumn(_headerActions, stackHeader ? 0 : 1);
+        }
         var compact = width > 0 && width < 1080;
-        if (_contentRoot is not null)
-            _contentRoot.Margin = compact ? new Thickness(14, 12) : new Thickness(24, 16);
+        var margin = compact ? new Thickness(14, 12) : new Thickness(24, 16);
+        if (_contentRoot is not null) _contentRoot.Margin = margin;
+        if (_browserPage is not null) _browserPage.Margin = margin;
     }
 
     private void ThemeToggleClick(object? sender, RoutedEventArgs e)
     {
         _isOpsDark = !_isOpsDark;
+        var name = _isOpsDark ? "Dark" : "Light";
         if (Application.Current is not null)
             Application.Current.RequestedThemeVariant = _isOpsDark ? ThemeVariant.Dark : ThemeVariant.Light;
+        // The shown theme and the saved theme are one value: save it now, and keep the Settings page in step.
+        try
+        {
+            var stored = _settingsStore.Load();
+            stored.Theme = name;
+            _settingsStore.Save(stored);
+            _settings.Theme = name;
+            _settingsModel?.SetTheme(name);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            SetStatus($"{name} theme shown, but it could not be saved: {exception.Message}");
+            UpdateThemeButton();
+            return;
+        }
+        UpdateThemeButton();
+        SetStatus($"{name} theme saved.");
+    }
 
-        var themeName = _isOpsDark ? "Ops Dark" : "Stickman Standard";
-        var buttonText = _isOpsDark ? "☀" : "☾";
-        if (_themeToggleButton is not null)
-            _themeToggleButton.Content = buttonText;
-        SetStatus($"Theme “{themeName}” activated.");
+    /// <summary>The button shows what a click switches to (sun while dark, moon while light).</summary>
+    private void UpdateThemeButton()
+    {
+        if (_themeToggleButton is null) return;
+        _themeToggleButton.Content = _isOpsDark ? "☀" : "☾";
+        ToolTip.SetTip(_themeToggleButton, _isOpsDark ? "Dark theme is on. Click for the light theme (saved)." : "Light theme is on. Click for the dark theme (saved).");
+        AutomationProperties.SetName(_themeToggleButton, _isOpsDark ? "Switch to the light theme" : "Switch to the dark theme");
     }
 
     private void Navigate(string section)
@@ -367,6 +446,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             (_navInventory, "Inventory"),
             (_navMall, "Mall & Shop"),
             (_navDaily, "Daily"),
+            (_navBrowser, "Browser"),
             (_navCommunication, "Communication"),
             (_navSettings, "Settings")
         };
@@ -413,7 +493,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
                 case "Daily":
                     await _daily.LoadAsync(forceRefresh, cancellationToken);
                     ShowLoadResult(section, _daily);
-                    if (_arbitrageExpander is { IsExpanded: true } && (forceRefresh || !_arbitrageLoaded))
+                    if (_experimental && _arbitrageExpander is { IsExpanded: true } && (forceRefresh || !_arbitrageLoaded))
                         await LoadArbitrageAsync(forceRefresh, cancellationToken);
                     break;
                 case "Mall & Shop":
@@ -422,12 +502,17 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
                     {
                         if (forceRefresh) await _mallSearch.RefreshAsync();
                         else _mallSearch.FocusSearch();
+                        SetStatus(_mallSearchModel.StatusText);
                     }
                     break;
                 case "Settings":
                     await LoadSettingsSectionAsync(cancellationToken);
                     break;
                 case "Communication":
+                    SetStatus("Chat & Mail ready.");
+                    break;
+                case "Browser":
+                    if (_browserPanel is not null) await _browserPanel.OpenAsync(forceRefresh);
                     break;
                 case "Adventure":
                     await RefreshAdventureAsync(forceRefresh, cancellationToken);
@@ -449,26 +534,43 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             return;
 
         _selectedRole = ReadSelectedRole();
+        StartupRole.WriteLast(_settingsStore, _selectedRole);
         ResetAccountViews();
+        _browserPanel?.ResetForRoleChange();
         await OpenSectionAsync(_activeSection);
     }
 
-    private Task RunBusyOperationAsync(string operation, Func<CancellationToken, Task> action)
+    /// <summary>True while another operation runs; says so in the status bar and the session log, so a click is never silently ignored.</summary>
+    private bool BusyBlocked()
     {
-        if (_refreshCancellation is not null)
-            return _busyTask;
+        if (_refreshCancellation is null) return false;
+        const string message = "Another operation is still running; wait for it to finish or press Cancel, then try again.";
+        SetStatus(message);
+        _log.Add(SessionLogKind.Info, message);
+        return true;
+    }
 
-        _busyTask = ExecuteBusyOperationAsync(operation, action);
+    private Task RunBusyOperationAsync(string operation, Func<CancellationToken, Task> action,
+        bool refreshSidebar = true, bool forceSidebarRefresh = false)
+    {
+        // A second request while one runs is refused (BusyBlocked says so in the status bar and the log);
+        // it must never share the running task, or its action would silently be dropped as "done".
+        if (BusyBlocked())
+            return Task.CompletedTask;
+
+        _busyTask = ExecuteBusyOperationAsync(operation, action, refreshSidebar, forceSidebarRefresh);
         return _busyTask;
     }
 
     private async Task ExecuteBusyOperationAsync(
         string operation,
-        Func<CancellationToken, Task> action)
+        Func<CancellationToken, Task> action,
+        bool refreshSidebar, bool forceSidebarRefresh)
     {
         using var cancellation = new CancellationTokenSource();
         _refreshCancellation = cancellation;
-        SetBusy(true, $"{operation}…");
+        var loading = $"{operation}…";
+        SetBusy(true, loading);
         try
         {
             // Yield once so the disabled refresh button, progress indicator,
@@ -488,10 +590,18 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         }
         finally
         {
+            if (forceSidebarRefresh)
+            {
+                await RefreshSidebarAsync(forceRefresh: true, cancellation.Token);
+                if (cancellation.IsCancellationRequested && string.Equals(_statusText?.Text, "Cancelling…", StringComparison.Ordinal))
+                    SetStatus("Character pane refresh cancelled.");
+            }
             if (ReferenceEquals(_refreshCancellation, cancellation))
                 _refreshCancellation = null;
             SetBusy(false);
-            _ = RefreshSidebarAsync();
+            if (string.Equals(_statusText?.Text, loading, StringComparison.Ordinal))
+                SetStatus(cancellation.IsCancellationRequested ? $"{operation} cancelled." : "Ready.");
+            if (refreshSidebar && !forceSidebarRefresh) _ = RefreshSidebarAsync();
         }
     }
 
@@ -527,17 +637,16 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         if (_adventureAccountLabel is null || _adventureTurnsLabel is null
             || _adventureKnucklebonesLabel is null || _adventurePlanSummary is null
             || _adventurePlanAdvisories is null) return;
-        await _accounts.InitializeAsync(cancellationToken);
         var role = _selectedRole;
         _adventureAccountLabel.Text = role.ToString();
-        var session = await _accounts.GetSessionAsync(role, cancellationToken: cancellationToken);
-        if (session is null || string.IsNullOrWhiteSpace(session.Credentials.CookieHeader))
+        var session = await _accounts.TryOpenAsync(role, cancellationToken);
+        if (session is null)
         {
             _adventureTurnsLabel.Text = "—";
-            _adventureKnucklebonesLabel.Text = "— / 100";
+            _adventureKnucklebonesLabel.Text = $"— / {(int)_settings.Get("dailyKnucklebonesTarget"):N0}";
             _adventurePlanSummary.Text = $"Sign {role} in under Settings → Accounts first.";
             _adventurePlanAdvisories.Text = "No session snapshot available.";
-            SetStatus($"Sign in as {role} under Settings → Accounts to load the farm plan.");
+            SetStatus($"Sign in as {role} under Settings → Accounts to start an adventure.");
             return;
         }
 
@@ -546,8 +655,9 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         var inventory = await _live.LoadInventoryAsync(role, forceRefresh, null, cancellationToken);
         if (status is null) return;
         if (role != _selectedRole) return;
-        if (!status.IsStale && _encounterBrowser?.ObserveAscension(role, session.Profile.Id, status.Ascensions) == true)
+        if (_encounterBrowser?.ObserveAscension(role, session.Account.Id.Value, status.Ascensions) == true)
         {
+            _locationPicker?.ClearAccess();
             UpdateEncounterStatus("New ascension detected. The previous adventure was closed.");
             RefreshEncounterStepLog();
         }
@@ -561,31 +671,33 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         var knucklebones = inventory.Items
             .Where(item => item.ItemId == "12051")
             .Sum(item => item.Quantity);
-        _adventureTurnsLabel.Text = status.IsStale ? $"{status.Adventures:N0} (stale)" : status.Adventures.ToString("N0");
-        _adventureKnucklebonesLabel.Text = $"{knucklebones:N0} / 100";
-        var state = new KoLibri.Core.Spiel.AdventureState
+        _adventureTurnsLabel.Text = status.Adventures.ToString("N0");
+        _adventureKnucklebonesLabel.Text = $"{knucklebones:N0} / {(int)_settings.Get("dailyKnucklebonesTarget"):N0}";
+        var state = new AdventureState
         {
-            IsStale = status.IsStale || inventory.IsStale,
+            IsStale = inventory.IsStale,
             Knucklebones = Math.Max(0, knucklebones),
             AdventureTurnsRemaining = Math.Max(0, status.Adventures),
             SkeletonOfCrimbosPastAvailable = true
         };
-        var plan = new KoLibri.Core.Spiel.DailyAdventurePlanner().Plan(state);
+        var plan = new DailyAdventurePlanner().Plan(
+            state, DailyStepBoard.KolToday(), DailyStepBoard.PlannerOptions(_settings));
         _adventurePlanSummary.Text = $"{plan.Status}: {plan.Steps.Count} step(s), projected {plan.ProjectedKnucklebones:N1} knucklebones.";
         _adventurePlanAdvisories.Text = plan.Advisories.Count == 0
             ? "No warnings. Every execution stays bound to approval and verification."
             : string.Join(Environment.NewLine, plan.Advisories);
-        SetStatus("Adventure plan refreshed. No adventure or combat action was sent.");
+        SetStatus("Adventure status refreshed.");
     }
 
     private readonly List<KoLChatMessage> _chatMessages = new();
     private long _chatCursor;
 
+    private readonly Dictionary<AccountRole, Account> _savedAccounts = new();
+
     private async Task LoadSavedAccountsAsync(CancellationToken cancellationToken = default)
     {
         try
         {
-            await _accounts.InitializeAsync(cancellationToken);
             await LoadSavedAccountAsync(AccountRole.Main, cancellationToken);
             await LoadSavedAccountAsync(AccountRole.Mallbot, cancellationToken);
             SetStatus("Account profiles loaded.");
@@ -602,31 +714,61 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
 
     private async Task LoadSavedAccountAsync(AccountRole role, CancellationToken cancellationToken = default)
     {
-        var session = await _accounts.GetSessionAsync(
-            role,
-            includeExpired: true,
-            cancellationToken: cancellationToken);
-        if (session is null)
-            return;
+        var account = await _accounts.FindAsync(role, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        UpdateSavedAccount(role, account);
+        if (account is null) return;
 
-        var username = session.Credentials.Username ?? session.Profile.DisplayName;
         var usernameBox = this.FindControl<TextBox>(role == AccountRole.Main ? "MainUsername" : "MallbotUsername");
         var passwordBox = this.FindControl<TextBox>(role == AccountRole.Main ? "MainPassword" : "MallbotPassword");
         var rememberBox = this.FindControl<CheckBox>(role == AccountRole.Main ? "MainRememberPassword" : "MallbotRememberPassword");
+        if (usernameBox is not null) usernameBox.Text = account.PlayerName;
+        if (passwordBox is not null) passwordBox.Text = string.Empty;
+        if (rememberBox is not null) rememberBox.IsChecked = account.HasPassword;
+    }
+
+    private void UpdateSavedAccount(AccountRole role, Account? account)
+    {
+        if (account is null) _savedAccounts.Remove(role);
+        else _savedAccounts[role] = account;
+        UpdateSettingsAccountStatus(role);
+    }
+
+    private void UpdateSettingsAccountStatus(AccountRole role)
+    {
         var status = this.FindControl<TextBlock>(role == AccountRole.Main ? "MainAccountStatus" : "MallbotAccountStatus");
-        if (usernameBox is null || passwordBox is null || rememberBox is null || status is null)
-            return;
-        usernameBox.Text = username;
-        passwordBox.Text = string.Empty;
-        rememberBox.IsChecked = !string.IsNullOrEmpty(session.Credentials.Password);
-        status.Text = rememberBox.IsChecked == true ? "Password saved · Sign in to reconnect" : "Session saved";
-        status.Foreground = ThemeBrush("WarningBrush", Brushes.DarkGoldenrod);
+        if (status is null) return;
+        var account = _savedAccounts.GetValueOrDefault(role);
+        var hasPassword = account?.HasPassword == true;
+        var connected = account is { HasSession: true }
+            && _confirmedSessions.GetValueOrDefault(role) is { IsExpired: false };
+        status.Text = connected
+            ? hasPassword ? "Connected · Password saved" : "Connected"
+            : account is null ? "Signed out"
+            : hasPassword ? "Password saved · Sign in to reconnect" : "Session saved";
+        if (account is null) status.ClearValue(TextBlock.ForegroundProperty);
+        else status.Foreground = connected ? ThemeBrush("SuccessBrush", Brushes.Green) : ThemeBrush("WarningBrush", Brushes.DarkGoldenrod);
+    }
+
+    /// <summary>Enter in a user name or password field signs in that role, like the button.</summary>
+    private async void AccountFieldKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Enter or Key.Return) || e.KeyModifiers != KeyModifiers.None) return;
+        if (sender is not TextBox { Tag: string tag } || !Enum.TryParse<AccountRole>(tag, out var role)) return;
+        e.Handled = true;
+        if (this.FindControl<Button>(role == AccountRole.Main ? "MainSignInButton" : "MallbotSignInButton") is { IsEnabled: true } button)
+            await SignInRoleAsync(role, button);
     }
 
     private async void SaveAccountClick(object? sender, RoutedEventArgs e)
     {
         if (sender is not Button button || !Enum.TryParse<AccountRole>(button.Tag?.ToString(), out var role))
             return;
+        await SignInRoleAsync(role, button);
+    }
+
+    private async Task SignInRoleAsync(AccountRole role, Button button)
+    {
 
         var usernameBox = this.FindControl<TextBox>(role == AccountRole.Main ? "MainUsername" : "MallbotUsername");
         var passwordBox = this.FindControl<TextBox>(role == AccountRole.Main ? "MainPassword" : "MallbotPassword");
@@ -640,15 +782,15 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         button.IsEnabled = false;
         try
         {
+            // Empty password with "remember" ticked: log in again with the stored password of the same player.
+            var reuseStored = false;
             if (string.IsNullOrEmpty(password) && rememberBox.IsChecked == true)
             {
-                var saved = await _accounts.GetSessionAsync(role, includeExpired: true);
-                var savedUsername = saved?.Credentials.Username ?? saved?.Profile.DisplayName;
-                if (string.Equals(username, savedUsername, StringComparison.OrdinalIgnoreCase))
-                    password = saved?.Credentials.Password;
+                var saved = await _accounts.FindAsync(role);
+                reuseStored = saved is { HasPassword: true } && string.Equals(username, saved.PlayerName, StringComparison.OrdinalIgnoreCase);
             }
 
-            if (string.IsNullOrWhiteSpace(username) || string.IsNullOrEmpty(password))
+            if (string.IsNullOrWhiteSpace(username) || (string.IsNullOrEmpty(password) && !reuseStored))
             {
                 status.Text = "Enter a username and password.";
                 status.Foreground = ThemeBrush("ErrorBrush", Brushes.IndianRed);
@@ -657,28 +799,31 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
 
             status.Text = "Logging in…";
             status.Foreground = ThemeBrush("WarningBrush", Brushes.DarkGoldenrod);
-            var login = await _loginClient.LoginAsync(username, password, rememberPassword: rememberBox.IsChecked == true);
-            var id = role == AccountRole.Main ? "main" : "mallbot";
-            await _accounts.SetProfileAsync(new AccountProfile
+            _browserPanel?.StopForLogin(); // the old relay host still holds the previous login's cookie
+            if (reuseStored)
             {
-                Id = id,
-                DisplayName = username,
-                Role = role,
-                Enabled = true
-            });
-            await _accounts.SetCredentialsAsync(role, login.Credentials);
+                if (await _accounts.ReconnectAsync(role, _windowToken) is null)
+                    throw new KolibriException("Login failed: no stored password.");
+            }
+            else
+            {
+                await _accounts.LoginAsync(role, username, password!, rememberPassword: rememberBox.IsChecked == true,
+                    cancellationToken: _windowToken);
+            }
+            if (_windowToken.IsCancellationRequested) return;
             passwordBox.Text = string.Empty;
             ResetAccountViews();
-            status.Text = "Connected";
-            status.Foreground = ThemeBrush("SuccessBrush", Brushes.LightGreen);
+            _ = RefreshSidebarAsync();
             SetStatus($"{role} is logged in at KoL. Read-only data can be loaded now.");
+            await ReturnAfterSignInAsync(role);
         }
-        catch (KoLLoginException exception)
+        catch (OperationCanceledException) when (_windowToken.IsCancellationRequested) { }
+        catch (KolibriException exception) when (exception.Message.StartsWith("Login failed", StringComparison.Ordinal))
         {
             passwordBox.Text = string.Empty;
             status.Text = "Login failed";
             status.Foreground = ThemeBrush("ErrorBrush", Brushes.IndianRed);
-            SetStatus($"{role}: KoL login failed [{exception.Reason}] ({exception.Message}).");
+            SetStatus($"{role}: KoL login failed ({exception.InnerException?.Message ?? exception.Message}).");
         }
         catch (Exception exception)
         {
@@ -701,7 +846,10 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         if (_mallSection is not null) _mallSection.IsVisible = section == "Mall & Shop";
         if (_adventurePanel is not null) _adventurePanel.IsVisible = section == "Adventure";
         if (_communicationPanel is not null) _communicationPanel.IsVisible = section == "Communication";
+        if (_pageScroll is not null) _pageScroll.IsVisible = section != "Browser";
+        if (_browserPage is not null) _browserPage.IsVisible = section == "Browser";
         if (_settingsPanel is not null) _settingsPanel.IsVisible = section == "Settings";
+        if (this.FindControl<Button>("SettingsHeaderSave") is { } headerSave) headerSave.IsVisible = section == "Settings";
         if (_shellPageTitle is not null)
             _shellPageTitle.Text = section switch
             {
@@ -738,7 +886,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             _statusBar.IsVisible = true;
     }
     private IBrush ThemeBrush(string key, IBrush fallback)
-        => this.FindResource(key) as IBrush ?? fallback;
+        => Application.Current?.FindResource(ActualThemeVariant, key) as IBrush ?? fallback;
     /// <summary>
     /// Wires the inventory browser: the list, the search box, the category
     /// strip and the detail pane all read from one view model so the
@@ -746,7 +894,10 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     /// </summary>
     private void ResetAccountViews()
     {
+        if (_skillsEffectsModel is not null) _skillsEffectsModel.Role = _selectedRole.ToString();
+        InvalidateAdventureLogin();
         _encounterBrowser?.SelectAccount(_selectedRole);
+        _locationPicker?.ClearAccess();
         _chatCursor = 0;
         _chatMessages.Clear();
         if (this.FindControl<ComboBox>("KoLChatContacts") is { } chatContacts) chatContacts.ItemsSource = null;
@@ -776,8 +927,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         if (this.FindControl<TextBox>("ClanStashQuantity") is { } stashQuantity) stashQuantity.Text = string.Empty;
         if (this.FindControl<ComboBox>("ClanStashDepositItems") is { } depositItems) depositItems.ItemsSource = null;
         if (this.FindControl<TextBox>("ClanStashDepositQuantity") is { } depositQuantity) depositQuantity.Text = string.Empty;
-        _koLmailFolder = KoLMailFolder.Inbox;
-        SetKoLmailDeleteConfirmation(false);
+        _koLmailFolder = MailFolder.Inbox;
         SetKoLmailNavigation(1, false);
         if (this.FindControl<TextBox>("KoLmailRecipient") is { } recipient) recipient.Text = string.Empty;
         if (this.FindControl<TextBox>("KoLmailMessage") is { } message) message.Text = string.Empty;
@@ -785,6 +935,7 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         if (this.FindControl<TextBox>("KoLmailMeat") is { } meat) meat.Text = string.Empty;
         if (this.FindControl<TextBlock>("KoLmailSendStatus") is { } sendStatus) sendStatus.Text = string.Empty;
         if (this.FindControl<ListBox>("KoLmailInboxRows") is { } inbox) inbox.ItemsSource = null;
+        UpdateKoLmailSelection();
         if (this.FindControl<TextBlock>("KoLmailInboxStatus") is { } mail) mail.Text = string.Empty;
         RefreshEncounterStepLog();
         _inventory = new InventoryViewModel(_selectedRole, _live, _catalog);
@@ -792,21 +943,25 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
         _arbitrage = new LiveArbitrageViewModel(_selectedRole, _live, catalog: _catalog);
         _arbitrage.LoadRules();
         _mall = new LiveMallViewModel(_selectedRole, _live);
+        _mallSearchModel?.DetachQueue();
         _mallSearchModel = new MallSearchViewModel(
             new LiveMallSearchBackend(_live, _selectedRole), LookupCatalogItems);
         _mallSearchModel.PurchaseRequest = CreatePurchaseCoordinator();
+        var otherRole = _selectedRole == AccountRole.Main ? AccountRole.Mallbot : AccountRole.Main;
+        if (_mallQueues.TryGetValue(otherRole, out var otherQueue))
+            _mallSearchModel.WatchOtherQueue(otherRole, otherQueue);
+        _mallSearchModel.CloverThreshold = () => (long)_settings.Get("cloverThreshold");
         WatchMallSearch(_mallSearchModel);
         _mallSearch?.Attach(_mallSearchModel, _mall);
         _accountToken = new object();
         _arbitrageLoaded = false;
-        _daily = new DailyBriefingViewModel(_selectedRole, _live);
+        _daily = new DailyBriefingViewModel(_selectedRole, _live, () => _settings);
+        _dailyView?.Bind(_daily);
 
         if (_arbitrageRows is not null) _arbitrageRows.ItemsSource = _arbitrage.Rows;
         if (_arbitrageRules is not null) _arbitrageRules.ItemsSource = _arbitrage.Rules;
-        if (_dailyRows is not null) _dailyRows.ItemsSource = _daily.Rows;
 
         _arbitrage.PropertyChanged += (_, _) => RenderAccountSummaries();
-        _daily.PropertyChanged += (_, _) => RenderAccountSummaries();
         RenderAccountSummaries();
         WireInventoryBrowser();
     }
@@ -821,8 +976,6 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
     {
         if (_arbitrageSummaryText is not null) _arbitrageSummaryText.Text = _arbitrage.SummaryText;
         if (_arbitragePlanText is not null) _arbitragePlanText.Text = _arbitrage.PlanText;
-        if (_dailySnapshotText is not null) _dailySnapshotText.Text = _daily.SnapshotText;
-        if (_dailySummaryText is not null) _dailySummaryText.Text = _daily.SummaryText;
     }
 
     private void WireInventoryBrowser()
@@ -863,57 +1016,114 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
             {
                 case nameof(InventoryViewModel.SummaryText):
                     if (_inventorySummaryText is not null) _inventorySummaryText.Text = _inventory.SummaryText;
+                    RenderInventoryEmptyState();
                     break;
                 case nameof(InventoryViewModel.LoadedAtText):
                     if (_inventoryLoadedText is not null) _inventoryLoadedText.Text = _inventory.LoadedAtText;
                     break;
+                case nameof(InventoryViewModel.SelectedItem):
+                    if (_inventoryList is not null && !ReferenceEquals(_inventoryList.SelectedItem, _inventory.SelectedItem))
+                        _inventoryList.SelectedItem = _inventory.SelectedItem;
+                    break;
                 case nameof(InventoryViewModel.Detail):
+                    RenderInventoryDetail();
+                    break;
+                case nameof(InventoryViewModel.ActionResult):
+                    if (_inventoryView?.FindControl<TextBlock>("InventoryActionResult") is { } result)
+                    {
+                        result.Text = _inventory.ActionResult;
+                        if (_inventory.ActionResult.Length == 0) result.Classes.Set("error", false);
+                    }
+                    break;
+                case nameof(InventoryViewModel.OrganSummary):
                     RenderInventoryDetail();
                     break;
             }
         };
         if (_inventorySummaryText is not null) _inventorySummaryText.Text = _inventory.SummaryText;
         if (_inventoryLoadedText is not null) _inventoryLoadedText.Text = _inventory.LoadedAtText;
+        WireInventorySortButtons();
+        RenderInventoryEmptyState();
         RenderInventoryDetail();
+    }
+
+    /// <summary>With nothing to list the tab shows one compact notice instead of an empty list and detail pane.</summary>
+    private void RenderInventoryEmptyState()
+    {
+        if (_inventoryView is null) return;
+        var empty = _inventory.IsEmptyState && _inventory.TotalCount == 0;
+        _inventoryView.FindControl<Border>("InventoryEmptyState")!.IsVisible = empty;
+        _inventoryView.FindControl<StackPanel>("InventoryBrowse")!.IsVisible = !empty;
+        _inventoryView.FindControl<TextBlock>("InventoryEmptyTitle")!.Text = _inventory.EmptyTitle;
+        _inventoryView.FindControl<TextBlock>("InventoryEmptyText")!.Text = _inventory.SummaryText;
+    }
+
+    private object? _sortWiredView;
+
+    private void WireInventorySortButtons()
+    {
+        var map = new (string Name, InventorySortKey Key, string Label)[]
+        {
+            ("InvSortName", InventorySortKey.Name, "Name"), ("InvSortType", InventorySortKey.Type, "Type"), ("InvSortCount", InventorySortKey.Count, "Count")
+        };
+        void Refresh()
+        {
+            foreach (var (name, key, label) in map)
+            {
+                if (_inventoryView?.FindControl<Button>(name) is not { } button) continue;
+                var active = _inventory.SortKey == key;
+                button.Content = active ? $"{label} {(_inventory.SortDescending ? "▼" : "▲")}" : label;
+                button.Classes.Set("active", active);
+            }
+        }
+        // Handlers read the current view model, so they are registered once per view, not on every account switch.
+        if (!ReferenceEquals(_sortWiredView, _inventoryView))
+        {
+            _sortWiredView = _inventoryView;
+            foreach (var (name, key, _) in map)
+                if (_inventoryView?.FindControl<Button>(name) is { } button)
+                    button.Click += (_, _) => { _inventory.SortBy(key); Refresh(); };
+        }
+        Refresh();
     }
 
     private void RenderInventoryDetail()
     {
         if (_inventoryDetailPanel is null) return;
+        var header = _inventoryView?.FindControl<StackPanel>("InventoryHeaderPanel");
+        var info = _inventoryView?.FindControl<StackPanel>("InventoryInfoPanel");
+        var quantityRow = _inventoryView?.FindControl<StackPanel>("InventoryQuantityRow");
         _inventoryDetailPanel.Children.Clear();
+        header?.Children.Clear();
+        info?.Children.Clear();
+        if (quantityRow is not null) quantityRow.IsVisible = false;
         var detail = _inventory.Detail;
         if (detail is null)
         {
-            _inventoryDetailPanel.Children.Add(new TextBlock
-            {
-                Text = "No item selected",
-                Classes = { "muted" }
-            });
+            header?.Children.Add(new TextBlock { Text = "No item selected", FontSize = 15, FontWeight = Avalonia.Media.FontWeight.SemiBold });
+            header?.Children.Add(new TextBlock { Text = "Select an item on the left to eat, drink, use or equip it.", Classes = { "muted" }, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
             return;
         }
-        _inventoryDetailPanel.Children.Add(new TextBlock
+        var kind = _inventory.SelectedItem?.KindLabel;
+        header?.Children.Add(new TextBlock { Text = detail.Name, FontSize = 18, FontWeight = Avalonia.Media.FontWeight.SemiBold, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
+        header?.Children.Add(new TextBlock
         {
-            Text = detail.Name,
-            Classes = { "h3" }
-        });
-        _inventoryDetailPanel.Children.Add(new TextBlock
-        {
-            Text = $"ID {detail.ItemId} · {detail.Quantity} pcs",
-            Classes = { "muted" },
-            FontSize = 12
-        });
-        _inventoryDetailPanel.Children.Add(new TextBlock
-        {
-            Text = $"Uses: {detail.UsesText}",
-            FontSize = 12,
-            Margin = new Avalonia.Thickness(0, 8, 0, 0)
-        });
-        _inventoryDetailPanel.Children.Add(new TextBlock
-        {
-            Text = $"Cheapest mall price: {detail.MallPriceText}",
-            FontSize = 12
+            Text = $"{(string.IsNullOrEmpty(kind) ? "Item" : kind)} · ID {detail.ItemId} · you have {detail.Quantity:N0}",
+            Classes = { "muted" }, FontSize = 12
         });
         RenderInventoryActions(detail);
+        if (info is null) return;
+        void Row(string label, string value)
+        {
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("110,*") };
+            row.Children.Add(new TextBlock { Text = label, Classes = { "muted" }, FontSize = 12 });
+            var v = new TextBlock { Text = value, FontSize = 12, TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+            Grid.SetColumn(v, 1);
+            row.Children.Add(v);
+            info.Children.Add(row);
+        }
+        Row("Uses", detail.UsesText);
+        Row("Cheapest mall", detail.MallPriceText);
     }
 
     public void InventorySearchChanged(object? sender, TextChangedEventArgs e)
@@ -924,8 +1134,9 @@ public partial class MainWindow : Window, IShellHost, IAdventuresViewHandlers, I
 
     public void InventorySelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (_inventoryList?.SelectedItem is DesktopInventoryItem item)
-            _inventory.SelectedItem = item;
+        // A cleared list selection (filtered out, refreshed away) clears the model too, so the detail pane and
+        // its buttons never keep acting on the id of a row that is no longer shown.
+        _inventory.SelectedItem = _inventoryList?.SelectedItem as DesktopInventoryItem;
     }
 
 }
