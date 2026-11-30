@@ -74,21 +74,25 @@ public static partial class KoLMailbox
                 AttachedMeat = attachedMeat
             });
         }
-        // Only a page without any message row may short-circuit: a message quoting this sentence
-        // (parsed or not) must not hide real rows or pass an unreadable page off as empty.
-        if (rows.Count == 0 && !sawMessageCheckbox
+        var heading = FolderHeading().Matches(html).FirstOrDefault(match =>
+            match.Groups["folder"].Value.Equals(folder.ToString(), StringComparison.OrdinalIgnoreCase));
+        var headingReportsMessages = heading is not null
+            && ((int.TryParse(heading.Groups["count"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var headingCount) && headingCount > 0)
+                || (int.TryParse(heading.Groups["total"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var headingTotal) && headingTotal > 0));
+
+        // Only a page without any message row or positive message count may short-circuit: a message quoting
+        // this sentence (parsed or not) must not hide real rows or pass an unreadable page off as empty.
+        if (rows.Count == 0 && !sawMessageCheckbox && !headingReportsMessages && !Checkbox().IsMatch(html)
             && html.Contains("There are no messages in this mailbox.", StringComparison.OrdinalIgnoreCase))
             return new(true, Array.Empty<KoLMailEntry>());
 
-        var heading = FolderHeading().Matches(html).FirstOrDefault(match =>
-            match.Groups["folder"].Value.Equals(folder.ToString(), StringComparison.OrdinalIgnoreCase));
         if (heading is null && folder != KoLMailFolder.Inbox)
             return new(false, Array.Empty<KoLMailEntry>());
         var page = int.TryParse(heading?.Groups["page"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var number)
             && number > 0 ? number : 1;
 
         // "Messages: Inbox, page 1 (0 messages)" is an empty folder even without the notice sentence.
-        if (rows.Count == 0 && !sawMessageCheckbox && heading is not null
+        if (rows.Count == 0 && !sawMessageCheckbox && !Checkbox().IsMatch(html) && heading is not null
             && int.TryParse(heading.Groups["count"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var count) && count == 0)
             return new(true, Array.Empty<KoLMailEntry>()) { Page = page };
 
@@ -217,8 +221,8 @@ public static partial class KoLMailbox
     }
 
     // Live KoL: <center><table><tr><td><img src=".../itemimages/meat.gif" ...></td><td valign=center>You gain 3,000,000 Meat.</td></tr></table></center>
-    // The src value must end right after meat.gif (matching quotes or an unquoted value), so meat.gif.png is no attachment.
-    [GeneratedRegex("""(?:<center>\s*<table\b[^>]*>\s*<tr>\s*<td\b[^>]*>\s*)?<img\b[^>]*?\ssrc\s*=\s*(?:"(?:https?://(?:[a-z0-9-]+\.cloudfront\.net|images\.kingdomofloathing\.com|s3\.amazonaws\.com/images\.kingdomofloathing\.com)|/images)/itemimages/meat\.gif"|'(?:https?://(?:[a-z0-9-]+\.cloudfront\.net|images\.kingdomofloathing\.com|s3\.amazonaws\.com/images\.kingdomofloathing\.com)|/images)/itemimages/meat\.gif'|(?:https?://(?:[a-z0-9-]+\.cloudfront\.net|images\.kingdomofloathing\.com|s3\.amazonaws\.com/images\.kingdomofloathing\.com)|/images)/itemimages/meat\.gif(?=[\s/>]))[^>]*>(?:\s*</td>\s*<td\b[^>]*>)?\s*You gain (?<amount>[0-9,]+) Meat\b\.?(?:\s*</td>\s*</tr>\s*</table>\s*</center>)?""",
+    // The src value must end right after meat.gif (matching quotes or an unquoted value followed by whitespace or tag close), so meat.gif.png and meat.gif/preview.png are not attachments.
+    [GeneratedRegex("""(?:<center>\s*<table\b[^>]*>\s*<tr>\s*<td\b[^>]*>\s*)?<img\b(?:\s+(?!src\s*=)[a-z0-9_:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s+src\s*=\s*(?:"(?:https?://(?:[a-z0-9-]+\.cloudfront\.net|images\.kingdomofloathing\.com|s3\.amazonaws\.com/images\.kingdomofloathing\.com)|/images)/itemimages/meat\.gif"|'(?:https?://(?:[a-z0-9-]+\.cloudfront\.net|images\.kingdomofloathing\.com|s3\.amazonaws\.com/images\.kingdomofloathing\.com)|/images)/itemimages/meat\.gif'|(?:https?://(?:[a-z0-9-]+\.cloudfront\.net|images\.kingdomofloathing\.com|s3\.amazonaws\.com/images\.kingdomofloathing\.com)|/images)/itemimages/meat\.gif(?=\s|/?>))[^>]*>(?:\s*</td>\s*<td\b[^>]*>)?\s*You gain (?<amount>[0-9,]+) Meat\b\.?(?:\s*</td>\s*</tr>\s*</table>\s*</center>)?""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
     private static partial Regex MeatAttachment();
 
@@ -233,9 +237,9 @@ public static partial class KoLMailbox
         => WebUtility.HtmlDecode(Tags().Replace(LineBreak().Replace(html, "\n"), "")).Trim();
 
     /// <summary>
-    /// Slices the HTML after each checkbox cell (<c>&lt;td valign=top&gt;</c>) up to the next checkbox cell or the mailbox footer.
-    /// The toggle-all footer link always ends a row; a bare <c>&lt;b&gt;X&lt;/b&gt;</c> footer only ends it outside the
-    /// message's own <c>&lt;blockquote&gt;</c>/<c>&lt;table&gt;</c> nesting, so an X inside a quoted table stays message text.
+    /// Slices the HTML after each checkbox cell (<c>&lt;td ... valign=top&gt;</c>) up to the next top-level checkbox cell or the mailbox footer.
+    /// The toggle-all footer link always ends a row; another <c>valign=top</c> cell or bare <c>&lt;b&gt;X&lt;/b&gt;</c> footer only ends it outside the
+    /// message's own <c>&lt;blockquote&gt;</c>/<c>&lt;table&gt;</c> nesting, so nested tables inside a message stay message text.
     /// </summary>
     private static IEnumerable<string> MessageCells(string html)
     {
@@ -246,8 +250,8 @@ public static partial class KoLMailbox
             var depth = 0;
             for (var token = CellToken().Match(html, bodyStart); token.Success; token = token.NextMatch())
             {
-                if (token.Groups["row"].Success || token.Groups["footer"].Success
-                    || (token.Groups["bare"].Success && depth == 0))
+                if (((token.Groups["row"].Success || token.Groups["bare"].Success) && depth == 0)
+                    || token.Groups["footer"].Success)
                 {
                     end = token.Index;
                     break;
@@ -260,16 +264,17 @@ public static partial class KoLMailbox
         }
     }
 
-    [GeneratedRegex("""<td\s+valign\s*=\s*["']?top\b[^>]*>""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    [GeneratedRegex("""<td\b(?:\s+(?!valign\s*=)[a-z0-9_:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s+valign\s*=\s*(?:"top"|'top'|top(?=\s|/?>))[^>]*>""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
     private static partial Regex RowStart();
 
     // row: next checkbox cell; footer: KoL's toggle-all cell; bare: synthetic "<td><b>X</b>" footer; nest: blockquote/table tags.
-    [GeneratedRegex("""(?<row><td\s+valign\s*=\s*["']?top\b)|(?<footer>(?:<td\b[^>]*>\s*)?<a\b[^>]*javascript:toggleall\(\)[^>]*>\s*<b>X</b>\s*</a>)|(?<bare></td>\s*(?:</tr>\s*<tr\b[^>]*>\s*<td\b[^>]*>\s*)?<b>X</b>)|<(?<close>/)?(?<nest>blockquote|table)\b[^>]*>""",
+    [GeneratedRegex("""(?<row><td\b(?:\s+(?!valign\s*=)[a-z0-9_:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s+valign\s*=\s*(?:"top"|'top'|top(?=\s|/?>))[^>]*>)|(?<footer>(?:<td\b[^>]*>\s*)?<a\b[^>]*javascript:toggleall\(\)[^>]*>\s*<b>X</b>\s*</a>)|(?<bare></td>\s*(?:</tr>\s*<tr\b[^>]*>\s*<td\b[^>]*>\s*)?<b>X</b>)|<(?<close>/)?(?<nest>blockquote|table)\b[^>]*>""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
     private static partial Regex CellToken();
 
-    // Live KoL names the checkbox sel<id>; only the ASCII digits of a real name attribute become the entry ID.
-    [GeneratedRegex("""<input\b[^>]*?\sname\s*=\s*(?:"(?:sel)?(?<id>[0-9]+)"|'(?:sel)?(?<id>[0-9]+)'|(?:sel)?(?<id>[0-9]+)(?=[\s/>]))[^>]*>""",
+    // Live KoL names the checkbox sel<id>; only the ASCII digits of a real name attribute (never inside another attribute's value) become the entry ID.
+    [GeneratedRegex("""<input\b(?:\s+(?!name\s*=)[a-z0-9_:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s+name\s*=\s*(?:"(?:sel)?(?<id>[0-9]+)"|'(?:sel)?(?<id>[0-9]+)'|(?:sel)?(?<id>[0-9]+)(?=\s|/?>))[^>]*>""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
     private static partial Regex Checkbox();
 

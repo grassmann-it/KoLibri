@@ -153,6 +153,7 @@ public sealed class KoLMailboxTests
     [Theory]
     [InlineData("<input type=checkbox name=sel123 data-name=sel456>")]
     [InlineData("<input data-name=sel456 name=\"sel123\">")]
+    [InlineData("<input type=checkbox title='example name=sel456 here' name=sel123>")]
     [InlineData("<input type=checkbox name='123'>")]
     public void Checkbox_id_comes_only_from_the_real_name_attribute(string checkbox)
     {
@@ -179,14 +180,14 @@ public sealed class KoLMailboxTests
     }
 
     [Fact]
-    public void Bold_x_inside_a_nested_table_in_the_message_body_does_not_end_the_row()
+    public void Bold_x_or_valign_top_inside_a_nested_table_in_the_message_body_does_not_end_the_row()
     {
         var inbox = KoLMailbox.ParseInbox($"""
             <b>Messages: Inbox, page 1 (2 messages)</b>
             <tr><td align=center valign=bottom><a href="javascript:toggleall();"><b>X</b></a></td></tr>
-            <tr><td valign=top><input type=checkbox name="sel21"></td><td class=small><b>From</b> Player<br><b>Date:</b> Monday<br><blockquote>vorher<table><tr><td><b>X</b></td></tr></table>nachher</blockquote></td></tr>
+            <tr><td class=small valign=top><input type=checkbox name="sel21"></td><td class=small><b>From</b> Player<br><b>Date:</b> Monday<br><blockquote>vorher<table><tr><td valign=top><b>X</b></td></tr></table>nachher</blockquote></td></tr>
             <tr><td valign=top><input type=checkbox name="sel22"></td><td>
-            <b>From:</b> System<br><b>Date:</b> Tuesday<br>plain<table><tr><td><b>X</b></td></tr></table>tail
+            <b>From:</b> System<br><b>Date:</b> Tuesday<br>plain<table><tr><td valign=top><b>X</b></td></tr></table>tail
             </td></tr><tr><td><b>X</b></td></tr></table>
             """);
 
@@ -212,26 +213,30 @@ public sealed class KoLMailboxTests
     }
 
     [Theory]
-    [InlineData("<b>Messages: Inbox, page 1 (0 messages)</b>")]
-    [InlineData("<b>Messages: Inbox, page 1 (1 message)</b>")]
-    [InlineData("")]
-    public void Unparsed_message_row_quoting_the_empty_notice_is_not_an_empty_folder(string heading)
+    [InlineData("<b>Messages: Inbox, page 1 (0 messages)</b>", "<td valign=top>")]
+    [InlineData("<b>Messages: Inbox, page 1 (1 message)</b>", "<td valign=top>")]
+    [InlineData("<b>Messages: Inbox, page 1 (1 message)</b>", "<td class=small valign=top>")]
+    [InlineData("<b>Messages: Inbox, page 1 (1 message)</b>", "<td>")]
+    [InlineData("", "<td valign=top>")]
+    public void Unparsed_message_row_quoting_the_empty_notice_is_not_an_empty_folder(string heading, string cellOpen)
     {
         var inbox = KoLMailbox.ParseInbox($"""
             {heading}
-            <tr><td valign=top><input type=checkbox name="sel31"></td><td class=small>unexpected layout: There are no messages in this mailbox.</td></tr>
+            <tr>{cellOpen}<input type=checkbox name="sel31"></td><td class=small>unexpected layout: There are no messages in this mailbox.</td></tr>
             """);
 
         Assert.False(inbox.Recognized);
         Assert.Empty(inbox.Entries);
     }
 
-    [Fact]
-    public void Meat_image_with_a_longer_path_is_not_an_attachment()
+    [Theory]
+    [InlineData("<img src='/images/itemimages/meat.gif.png'>")]
+    [InlineData("<img src=/images/itemimages/meat.gif/preview.png>")]
+    public void Meat_image_with_a_longer_path_is_not_an_attachment(string image)
     {
-        var inbox = KoLMailbox.ParseInbox("""
+        var inbox = KoLMailbox.ParseInbox($"""
             <td valign=top><input name="101"><b>From:</b> Player<br>
-            <b>Date:</b> Friday<br><img src='/images/itemimages/meat.gif.png'>You gain 9 Meat.
+            <b>Date:</b> Friday<br>{image}You gain 9 Meat.
             </td><b>X</b>
             """);
 
