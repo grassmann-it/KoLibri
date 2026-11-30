@@ -71,6 +71,10 @@ auto-combat loop, and write your own tools with `using KoLibri;`. Usable, not st
 - Meme Shop reports include refused steps and their messages (#123).
 - The desktop location picker focuses on playable areas and hides archived locations. The desktop fits at 820px, shows the character's own skills, forces charpane refreshes after actions, and improves dark-theme button contrast. Loot parsing handles plurals and digits, and the Daily briefing follows CLI plans and daily markers (#125–#128).
 
+### Fixes on 30 November 2026
+
+- KoLmail reads live Inbox, Saved and Outbox pages (`sel<id>` checkboxes, `[quoted]` links, Meat attachment tables, `01:59AM` dates). Save and delete post `sel<id>=on`, and `Mail.GetAsync` throws `KolibriException` instead of showing an unrecognized page as an empty folder.
+
 ### Known issues in 0.5.0
 
 - MCP BACON top-ups can exceed their reservation if shop income arrives before the fresh quote (audit #1).

@@ -488,12 +488,15 @@ public sealed class CliMailAndTransferTests : IDisposable
                 var parsed = HttpUtility.ParseQueryString(form);
                 var action = parsed["the_action"];
                 var box = parsed["box"];
-                foreach (var key in parsed.AllKeys.OfType<string>().Where(k => k.All(char.IsAsciiDigit)))
+                foreach (var key in parsed.AllKeys.OfType<string>())
                 {
-                    if (action == "save" && box == "Inbox" && inboxIds.Remove(key))
-                        savedIds.Add(key);
+                    if (!key.StartsWith("sel", StringComparison.OrdinalIgnoreCase)) continue;
+                    var id = key[3..];
+                    if (id.Length == 0 || !id.All(char.IsAsciiDigit)) continue;
+                    if (action == "save" && box == "Inbox" && inboxIds.Remove(id))
+                        savedIds.Add(id);
                     else if (action == "delete" && box == "Saved")
-                        savedIds.Remove(key);
+                        savedIds.Remove(id);
                 }
             }
             return FakeKol.Html("<html>ok</html>");
