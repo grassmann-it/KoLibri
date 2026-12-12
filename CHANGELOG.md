@@ -24,6 +24,9 @@ gained internal hooks the CLI uses: a redirect check for single requests, readin
   turn, so they no longer trip the "adventure counter did not change" rule); `--stop-on-turtle` still stops at them.
 - `outfit --list` works on the real page (`<select name=whichoutfit>` and `<option value=33>Name` without quotes or
   closing tags). The "Automatic Outfits" group (Your Previous Outfit) is no longer listed as a custom outfit.
+- `outfit --list` and `familiar --list` (`Character.GetOutfitsAsync`/`GetFamiliarsAsync`) read the page once more when KoL
+  answers a plain GET with a page that is neither the gear page, a login page nor empty (seen once live); if the second answer
+  is still foreign, the error names its title.
 - `choice pending`, `choice submit` (`next`) and `adventure run` (`needsDecision`) show `text`, the plain text of the choice page.
 - `adventure fight --until-end` with no open fight reports `No fight is open (already finished?)` (outcome `NoFight`, exit 0
   like `adventure inspect`) instead of `Unknown`.
