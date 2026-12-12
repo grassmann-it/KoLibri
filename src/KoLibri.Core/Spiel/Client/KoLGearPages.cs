@@ -88,10 +88,30 @@ public static partial class KoLGearPageParser
 
         var body = selectMatch.Groups["body"].Value;
         var byId = new Dictionary<int, KoLAvailableOutfit>();
+        var group = "";
 
-        foreach (Match option in OptionRegex().Matches(body))
+        // KoL writes <select name=whichoutfit> and <option value=33>Name without quotes or closing tags: walk the tags in order
+        // (optgroup / option) and take an option's text up to the next tag instead of waiting for </option>.
+        foreach (Match token in OutfitTokenRegex().Matches(body))
         {
-            var attrs = option.Groups["attrs"].Value;
+            if (token.Groups["og"].Success)
+            {
+                var groupLabel = OptgroupLabelRegex().Match(token.Groups["ogattrs"].Value);
+                group = CleanText(groupLabel.Success
+                    ? (groupLabel.Groups["dq"].Success ? groupLabel.Groups["dq"].Value : groupLabel.Groups["sq"].Success ? groupLabel.Groups["sq"].Value : groupLabel.Groups["bare"].Value)
+                    : "");
+                continue;
+            }
+            if (token.Groups["ogend"].Success)
+            {
+                group = "";
+                continue;
+            }
+
+            // "Automatic Outfits" (Your Previous Outfit, ...) are no owned outfits; their ids would collide with custom ones.
+            if (group.Contains("Automatic", StringComparison.OrdinalIgnoreCase)) continue;
+
+            var attrs = token.Groups["attrs"].Value;
             var valueMatch = ValueAttrRegex().Match(attrs);
             if (!valueMatch.Success) continue;
 
@@ -103,7 +123,7 @@ public static partial class KoLGearPageParser
                 continue;
 
             var isCustom = id < 0;
-            var label = CleanText(option.Groups["text"].Value);
+            var label = CleanText(token.Groups["text"].Value);
             var catalogName = !isCustom ? outfitNameById?.Invoke(id) : null;
             var name = !string.IsNullOrWhiteSpace(label)
                 ? label
@@ -463,11 +483,16 @@ public static partial class KoLGearPageParser
     [GeneratedRegex(@"(?is)<td\b[^>]*>(?<name>(?:(?!</?td\b|<a\b).){1,160}?)\s*(?:<font\b[^>]*>\s*)?[\(\[]?\s*<a\b[^>]*[?&]action=unequip\b", RegexOptions.CultureInvariant)]
     private static partial Regex EquippedTdTextBeforeUnequipRegex();
 
-    [GeneratedRegex(@"(?is)<select\b[^>]*\bname\s*=\s*(?:""whichoutfit""|'whichoutfit'|whichoutfit(?=[\s>]))[^>]*>(?<body>.*?)</select>", RegexOptions.CultureInvariant)]
+    // The select ends at </select>, or (a page cut short) at </form> or the end of the document.
+    [GeneratedRegex(@"(?is)<select\b[^>]*\bname\s*=\s*(?:""whichoutfit""|'whichoutfit'|whichoutfit(?=[\s>/]))[^>]*>(?<body>.*?)(?:</select\s*>|</form\s*>|\z)", RegexOptions.CultureInvariant)]
     private static partial Regex OutfitSelectRegex();
 
-    [GeneratedRegex(@"(?is)<option\b(?<attrs>[^>]*)>(?<text>.*?)</option>", RegexOptions.CultureInvariant)]
-    private static partial Regex OptionRegex();
+    // One token per <optgroup ...>, </optgroup> or <option ...>; an option's text runs up to the next tag of that kind (closing tag optional).
+    [GeneratedRegex(@"(?is)<optgroup\b(?<ogattrs>[^>]*)>(?<og>)|(?<ogend></optgroup\s*>)|<option\b(?<attrs>[^>]*)>(?<text>.*?)(?=</option\s*>|<option\b|<optgroup\b|</optgroup\s*>|\z)", RegexOptions.CultureInvariant)]
+    private static partial Regex OutfitTokenRegex();
+
+    [GeneratedRegex(@"(?i)\blabel\s*=\s*(?:""(?<dq>[^""]*)""|'(?<sq>[^']*)'|(?<bare>[^\s>]+))", RegexOptions.CultureInvariant)]
+    private static partial Regex OptgroupLabelRegex();
 
     [GeneratedRegex(@"(?i)\bvalue\s*=\s*(?:""(?<dq>[^""]*)""|'(?<sq>[^']*)'|(?<bare>[^\s>]+))", RegexOptions.CultureInvariant)]
     private static partial Regex ValueAttrRegex();
