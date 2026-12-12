@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using KoLibri.Internal;
+using CoreBasis = KoLibri.Core.Basis;
 using CoreSpiel = KoLibri.Core.Spiel;
 
 namespace KoLibri
@@ -189,28 +190,63 @@ namespace KoLibri
 
         public async Task<IReadOnlyList<OwnedFamiliar>> GetFamiliarsAsync(CancellationToken cancellationToken = default)
         {
-            var page = await _session.GetPageAsync("familiar.php", cancellationToken: cancellationToken).ConfigureAwait(false);
             var data = _session.Client.Data;
-            var parsed = CoreSpiel.KoLGearPageParser.ParseFamiliars(
-                page.Html,
-                speciesById: id => data.FamiliarSpecies(id),
-                itemIdByName: name => data.FindItem(name)?.Item.Id,
-                itemByDescId: descId => data.FindItemByDescId(descId));
+            var parsed = await ReadGearPageAsync(
+                () => _session.GetPageAsync("familiar.php", cancellationToken: cancellationToken),
+                html => CoreSpiel.KoLGearPageParser.ParseFamiliars(
+                    html,
+                    speciesById: id => data.FamiliarSpecies(id),
+                    itemIdByName: name => data.FindItem(name)?.Item.Id,
+                    itemByDescId: descId => data.FindItemByDescId(descId))).ConfigureAwait(false);
             return parsed.Select(f => new OwnedFamiliar(
                 f.FamiliarId, f.Species, f.CustomName, f.Weight, f.EquippedItemId, f.EquippedItemName, f.IsActive)).ToArray();
         }
 
         public async Task<IReadOnlyList<AvailableOutfit>> GetOutfitsAsync(CancellationToken cancellationToken = default)
         {
-            var page = await _session.GetPageAsync(
-                "inventory.php",
-                new Dictionary<string, string>(StringComparer.Ordinal) { ["which"] = "2" },
-                cancellationToken: cancellationToken).ConfigureAwait(false);
             var data = _session.Client.Data;
-            var parsed = CoreSpiel.KoLGearPageParser.ParseOutfits(
-                page.Html,
-                outfitNameById: id => data.OutfitName(id));
+            var parsed = await ReadGearPageAsync(
+                () => _session.GetPageAsync(
+                    "inventory.php",
+                    new Dictionary<string, string>(StringComparer.Ordinal) { ["which"] = "2" },
+                    cancellationToken: cancellationToken),
+                html => CoreSpiel.KoLGearPageParser.ParseOutfits(html, outfitNameById: id => data.OutfitName(id))).ConfigureAwait(false);
             return parsed.Select(o => new AvailableOutfit(o.OutfitId, o.Name, o.IsCustom)).ToArray();
+        }
+
+        /// <summary>
+        /// Reads a gear page and parses it. KoL sometimes answers a plain GET with another page (seen live once for
+        /// inventory.php?which=2 while the next read was fine), so a page that is neither login nor empty but not
+        /// recognizable is fetched once more. If the second answer is still foreign, the error names its title.
+        /// </summary>
+        private static async Task<T> ReadGearPageAsync<T>(Func<Task<Page>> read, Func<string, T> parse)
+        {
+            var first = await read().ConfigureAwait(false);
+            try
+            {
+                return parse(first.Html);
+            }
+            catch (CoreBasis.KoLHtmlResponseException exception) when (exception.Kind == CoreBasis.KoLHtmlResponseKind.Content)
+            {
+                var second = await read().ConfigureAwait(false);
+                try
+                {
+                    return parse(second.Html);
+                }
+                catch (CoreBasis.KoLHtmlResponseException again) when (again.Kind == CoreBasis.KoLHtmlResponseKind.Content)
+                {
+                    throw new CoreBasis.KoLHtmlResponseException(again.Kind,
+                        $"{again.Message} Read twice; the second answer was {DescribePage(second.Html)}.");
+                }
+            }
+        }
+
+        private static string DescribePage(string html)
+        {
+            var title = Regex.Match(html ?? "", @"(?is)<title\b[^>]*>(?<t>.*?)</title>");
+            var text = title.Success ? System.Net.WebUtility.HtmlDecode(title.Groups["t"].Value).Trim() : "";
+            if (text.Length > 80) text = text[..80];
+            return text.Length > 0 ? $"a page titled '{text}' ({(html ?? "").Length} chars)" : $"an untitled page ({(html ?? "").Length} chars)";
         }
 
         // ------------------------------------------------------------------ helpers

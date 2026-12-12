@@ -389,6 +389,59 @@ public sealed class ModifierMaximizerTests
         Assert.Contains(kol.Requests, r => r.Method == "POST" && r.Form.Contains("whichoutfit=-1"));
     }
 
+    private const string ForeignPage = "<html><head><title>Server Busy</title></head><body>Please wait a moment.</body></html>";
+    private const string OutfitsPage = "<html><body><select name=whichoutfit><option value=0>(select)<option value=-1>Farm Set</select></body></html>";
+
+    [Fact]
+    public async Task GetOutfitsAsync_reads_once_more_when_kol_answers_with_a_foreign_page()
+    {
+        var kol = new FakeKol()
+            .On("GET inventory.php", ForeignPage)
+            .On("GET inventory.php", OutfitsPage);
+        await using var client = TestClient.Create(kol);
+        await using var session = await client.OpenAsync("main");
+
+        var outfits = await session.Character.GetOutfitsAsync();
+
+        Assert.Equal(-1, Assert.Single(outfits).OutfitId);
+        Assert.Equal(2, kol.Count("GET", "inventory.php"));
+        Assert.DoesNotContain(kol.Requests, r => r.Method == "POST");
+    }
+
+    [Fact]
+    public async Task GetOutfitsAsync_reads_at_most_twice_and_names_the_foreign_page()
+    {
+        var kol = new FakeKol().On("GET inventory.php", ForeignPage);
+        await using var client = TestClient.Create(kol);
+        await using var session = await client.OpenAsync("main");
+
+        var error = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => session.Character.GetOutfitsAsync());
+
+        Assert.Contains("recognizable equipment/outfits page", error.Message);
+        Assert.Contains("'Server Busy'", error.Message);
+        Assert.Equal(2, kol.Count("GET", "inventory.php"));
+    }
+
+    [Fact]
+    public async Task GetFamiliarsAsync_reads_once_more_when_kol_answers_with_a_foreign_page()
+    {
+        var kol = new FakeKol()
+            .On("GET familiar.php", ForeignPage)
+            .On("GET familiar.php", """
+                <html><body><b>Current Familiar:</b><table><tr>
+                <td><img onClick='fam(15)'></td>
+                <td><b>Sparkles</b>, the 20-pound Baby Gravy Fairy (<a href="familiar.php?action=putback&pwd=abc">put back in terrarium</a>)</td>
+                </tr></table></body></html>
+                """);
+        await using var client = TestClient.Create(kol);
+        await using var session = await client.OpenAsync("main");
+
+        var familiars = await session.Character.GetFamiliarsAsync();
+
+        Assert.Equal(15, Assert.Single(familiars).FamiliarId);
+        Assert.Equal(2, kol.Count("GET", "familiar.php"));
+    }
+
     [Fact]
     public async Task Save_equip_and_unequip_return_unclear_on_empty_http_200_rejected_on_refusal_and_done_on_confirmation()
     {
