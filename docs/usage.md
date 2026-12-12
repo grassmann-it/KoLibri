@@ -46,6 +46,36 @@ the choice policy (below). Farm runs support `--combat-rules` or `--combat-rules
 clicked through by default. `--max-recovery-adventures N` sets the paid-rest budget, which defaults to zero.
 See `kolibri adventure run --help` for flag syntax.
 
+A location can be used up (for example a finished Island War battlefield): KoL then answers `adventure.php` with a page that
+uses no turn and shows no fight or choice. `adventure run` stops with `stopReason: NoProgress` (exit 4, `detail` names the
+page) instead of `Complete`, and `turnsDone` counts only real turns, so a script can tell "done" from "nothing to do". Free
+Turtle Tamer choices (329 *Don't Be Alarmed, Now*, 942 *Even Tamer Than Usual*, ...) use no turn: they are clicked through and
+do not count as turns (`--stop-on-turtle` still stops at them).
+`adventure fight --until-end` with no open fight (KoL already ended it) says `No fight is open (already finished?)`,
+sends nothing and exits 0, like `adventure inspect`.
+
+### Quest steps (`quest`)
+
+```bash
+kolibri quest council --role mallbot --execute --approval-token TOKEN        # council.php: take/hand in quests, shows text and items
+kolibri quest boss --role mallbot --kind island-war --execute --approval-token TOKEN
+kolibri quest boss --role main --kind goblin-king --execute --approval-token TOKEN
+kolibri quest tiles --role mallbot --execute --approval-token TOKEN          # Hidden Temple tile puzzle (BANANAS)
+```
+
+Every `quest` command previews without `--execute` (sends nothing; the `goblin-king` preview only reads the status and the
+worn items and warns when the Harem Girl Disguise or Elite Guard Uniform is missing or the Knob Goblin Perfume is not active).
+Live they need `--execute --approval-token`; the requests are a fixed list (`council.php`, `bigisland.php?action=bossfight`,
+`cobbsknob.php?action=throneroom`, `tiles.php` and `tiles.php?action=jump&whichtile=N`) and nothing else can be sent.
+
+- `quest boss` reads KoL's end markers on the page it gets (KoL's auto-attack often wins on the first request) and reports
+  `Won`, `Lost`, `Open`, `OpenChoice`, `Ended` or `NoFight`. An open fight is fought to the end with `--fight-action` (default
+  `attack`), `--max-fight-rounds` (30) and `--min-hp-percent` (20); if it stays open the JSON names the command to finish it.
+  Exit 0 won, 3 lost / nothing started / goblin-king refused (no outfit, nothing sent), 4 fight or choice still open.
+- `quest tiles` reads `tiles.php`, takes the active row (`<td class='cell'>`, not `cell greyed`), clicks the tile whose letter
+  is `BANANAS[6 - row]` (bottom row first) and repeats up to 8 times. It stops at once on `Squish!` (exit 3). On *No Visible
+  Means of Support* it succeeds and names `choice submit --choice 125 --option 3` as the next step.
+
 ### Moods (multi-effect buff upkeep)
 
 ```bash
@@ -270,10 +300,12 @@ See [src/KoLibri/README.md](../src/KoLibri/README.md), [lib-api-0.5.md](lib-api-
 If a choice adventure appears during `adventure run`, the run answers it only when the
 choice policy has an answer; otherwise it stops with `stopReason: NeedsDecision` and exit code 4 (not an error). The
 JSON `needsDecision` lists the choice id, title, options and the exact commands to resume. A choice left open
-blocks every page of the game, so always resolve it:
+blocks every page of the game, so always resolve it. `choice pending`, `choice submit` (field `next`) and `needsDecision`
+carry `text`, the plain text of the choice page (scripts, markup and the session hash removed, at most 1,500 characters), for
+riddles such as the Hidden Temple door (choice 580):
 
 ```bash
-kolibri choice pending --role mallbot                  # read only: id, title, options (exit 4 if one is open)
+kolibri choice pending --role mallbot                  # read only: id, title, page text, options (exit 4 if one is open)
 kolibri choice submit --role mallbot --choice ID --option N                       # preview
 kolibri choice submit --role mallbot --choice ID --option N --execute --approval-token TOKEN
 kolibri choice policy list

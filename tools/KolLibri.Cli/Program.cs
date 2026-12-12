@@ -81,6 +81,7 @@ internal static partial class KolibriCli
                 "adventure-plan" => Removed(args[0], "'adventure run --max-turns N' (preview without --execute)"),
                 "adventure" => await AdventureCommandAsync(args[1..], env),
                 "choice" => await ChoiceCommandAsync(args[1..], env),
+                "quest" => await QuestCommandAsync(args[1..]),
                 "daily" => await DailyCommandAsync(args[1..]),
                 "market-scan" or "market" => Removed(args[0], "'arbitrage plan|buy' or 'keys ...'"),
                 "daily-audit" => Removed(args[0], "'daily audit'"),
@@ -298,7 +299,8 @@ internal static partial class KolibriCli
         w.WriteLine("  mall-reconcile --role mallbot [--settle|--release]   resolve unclear Mall purchase Meat (asks to confirm the amount)");
         w.WriteLine("  adventure run --location ID [--role main] [--max-turns N] [--fight-action attack|skill:ID|item:ID|run]");
         w.WriteLine("                [--mood [PROFILE] | --mood-profile PROFILE] [--choice-action CHOICE:OPTION] [--execute --approval-token TOKEN]");
-        w.WriteLine("  choice pending|submit|policy ...                 open choices; submit previews unless --execute");
+        w.WriteLine("  choice pending|submit|policy ...                 open choices (with the page text); submit previews unless --execute");
+        PrintQuestHelp(w);
         w.WriteLine("  daily run [--role main|mallbot] [--hermit-clovers N] [--cargo-pocket auto|none|N[,M]] [--chess] [--skip campfire|hermit|internet-shop|toaster|vip|cargo|chess] [--execute --approval-token TOKEN]");
         w.WriteLine("  mail|kmail inbox|saved|outbox|list|send|save|delete ...   read/send/save/delete KMails (writes preview unless --execute)");
         w.WriteLine("  transfer --from main|mallbot --to main|mallbot [--item ID_OR_NAME[:QTY|all]]... [--all-tiny-plastics] [--meat N] [--reserve N] [--execute --approval-token TOKEN]");

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+Quest-CLI hardening after the first live story run (2026-12-12). CLI only; the public library API is unchanged.
+
+- `kolibri quest council|boss|tiles`: visit the Council, start the Island War or Goblin King boss and fight it to the end,
+  and solve the Hidden Temple tile puzzle (BANANAS). Previews send nothing; live needs `--execute --approval-token`; the
+  requests are a fixed allowlist and `tiles` stops at once on `Squish!`.
+- `adventure run`: a page that uses no turn and shows no fight or choice is `stopReason: NoProgress` (exit 4), not
+  `Complete`; `turnsDone` counts real turns only.
+- Turtle choices 329 *Don't Be Alarmed, Now* and 942 *Even Tamer Than Usual* are clicked through by default (they use no
+  turn, so they no longer trip the "adventure counter did not change" rule); `--stop-on-turtle` still stops at them.
+- `outfit --list` works on the real page (`<select name=whichoutfit>` and `<option value=33>Name` without quotes or
+  closing tags). The "Automatic Outfits" group (Your Previous Outfit) is no longer listed as a custom outfit.
+- `choice pending`, `choice submit` (`next`) and `adventure run` (`needsDecision`) show `text`, the plain text of the choice page.
+- `adventure fight --until-end` with no open fight reports `No fight is open (already finished?)` (outcome `NoFight`, exit 0
+  like `adventure inspect`) instead of `Unknown`.
+
 ## 0.5.0 - Early Alpha
 
 First public release. (0.4.0 was an internal milestone and was never published.)
