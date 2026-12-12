@@ -305,7 +305,8 @@ namespace KoLibri
                     if (TurnStop(request.StopWhen, encounters, chainStart) is { } seen)
                         return Finish(RunStopReason.Condition, seen);
                     if (turnsStarted > 0 && last.Adventures == previous.Adventures && encounters.Count > 0
-                        && encounters[^1] is not ChoiceEncounter && !IsFreeEncounter(encounters[^1]))
+                        && encounters[^1] is not ChoiceEncounter && !IsFreeEncounter(encounters[^1])
+                        && !HasTurtleChoice(encounters, chainStart))
                     {
                         // Same rule as the 0.4 CLI loop: an adventure that did not move the counter is not guessed at.
                         if (turnsStarted < request.MaxTurns)
@@ -804,6 +805,14 @@ namespace KoLibri
 
         private static bool IsFreeEncounter(Encounter encounter) => encounter is BlockedEncounter;
 
+        /// <summary>A turtle choice (Turtle Tamer, e.g. 329/942) is free: the chain of such a turn legitimately leaves the counter alone.</summary>
+        private static bool HasTurtleChoice(IReadOnlyList<Encounter> encounters, int from)
+        {
+            for (var i = from; i < encounters.Count; i++)
+                if (encounters[i] is ChoiceEncounter choice && Encounters.IsTurtleChoice(choice)) return true;
+            return false;
+        }
+
         private static string? FirstTitle(string html)
         {
             var match = Title.Match(html);
@@ -970,7 +979,8 @@ namespace KoLibri
                         case StopConditionKind.TurtleEncounter:
                             if (MonsterOf(encounter) is { } turtleMonster
                                     ? CoreSpiel.TurtleTamerEncounters.IsTurtleMonster(turtleMonster) || CoreSpiel.TurtleTamerEncounters.IsTurtleEncounter(encounter.Title)
-                                    : CoreSpiel.TurtleTamerEncounters.IsTurtleEncounter(encounter.Title))
+                                    : CoreSpiel.TurtleTamerEncounters.IsTurtleEncounter(encounter.Title)
+                                        || (encounter is ChoiceEncounter byId && Encounters.IsTurtleChoice(byId)))
                                 return $"Turtle Tamer encounter: {MonsterOf(encounter) ?? encounter.Title}"
                                     + (encounter is ChoiceEncounter turtleChoice ? $" (choice {turtleChoice.ChoiceId})." : ".");
                             break;

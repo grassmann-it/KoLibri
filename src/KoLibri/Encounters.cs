@@ -19,6 +19,17 @@ public static class Encounters
         };
     }
 
+    /// <summary>
+    /// True, wenn die Choice eine Turtle-Choice ist: Titel passt auf das Turtle-Muster oder die Choice-Tabelle markiert sie
+    /// als <c>turtle</c> (z.B. 329 und 942, deren Titel kein Turtle-Wort tragen). Rein, ohne Requests.
+    /// </summary>
+    internal static bool IsTurtleChoice(ChoiceEncounter choice)
+    {
+        ArgumentNullException.ThrowIfNull(choice);
+        return IsTurtleEncounterTitle(choice.Title)
+            || (ChoiceDefaults.Embedded.TryGet(choice.ChoiceId, out var entry) && entry.Turtle);
+    }
+
     /// <summary>True, wenn der Titel einer Choice/eines Nichtkampfs auf eine Turtle-Begegnung passt.</summary>
     internal static bool IsTurtleEncounterTitle(string? title)
         => CoreSpiel.TurtleTamerEncounters.IsTurtleEncounter(title);
