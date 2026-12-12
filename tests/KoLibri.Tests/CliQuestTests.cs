@@ -49,8 +49,9 @@ public sealed class CliQuestTests : IDisposable
         return json.GetProperty("token").GetString()!;
     }
 
-    /// <summary>Requests that are not plain status reads (api.php, charsheet.php): what the quest command really sent.</summary>
-    private string[] Sent() => _kol.Requests.Where(r => !r.Path.StartsWith("/api.php", StringComparison.Ordinal) && !r.Path.StartsWith("/charsheet.php", StringComparison.Ordinal))
+    /// <summary>Requests that are not plain state reads (api.php, charsheet.php, main.php): what the quest command really sent.</summary>
+    private string[] Sent() => _kol.Requests.Where(r => !r.Path.StartsWith("/api.php", StringComparison.Ordinal) && !r.Path.StartsWith("/charsheet.php", StringComparison.Ordinal)
+            && !r.Path.StartsWith("/main.php", StringComparison.Ordinal))
         .Select(r => $"{r.Method} {r.Path}").ToArray();
 
     // ---- allowlist ----
@@ -128,7 +129,7 @@ public sealed class CliQuestTests : IDisposable
     public async Task Council_execute_visits_council_php_once_and_reports_text_and_items()
     {
         var token = await MintTokenAsync();
-        _kol.On("GET council.php", """<html><head><title>Council of Loathing</title></head><body><p>Good work, adventurer!</p><p>You acquire an item: <b>bridge troll badge</b></p><p>You acquire <b>fancy hat</b> (3)</p></body></html>""");
+        _kol.On("GET council.php", """<html><head><title>Council of Loathing</title></head><body><p>Good work, adventurer!</p><p>You acquire an item: <b>bridge troll badge</b></p><p>You acquire <b>fancy hat</b> (3)</p><p>You acquire <b>2 inflammable leaves</b></p><p>You acquire <b>1,000 grains of sand</b></p></body></html>""");
 
         var (code, json, _) = await RunAsync("quest", "council", "--role", "main", "--execute", "--approval-token", token);
 
@@ -136,10 +137,12 @@ public sealed class CliQuestTests : IDisposable
         Assert.Equal(["GET /council.php"], Sent());
         Assert.Contains("Good work, adventurer!", json.GetProperty("text").GetString());
         var acquired = json.GetProperty("acquired").EnumerateArray().ToArray();
-        Assert.Equal(2, acquired.Length);
+        Assert.Equal(4, acquired.Length);
         Assert.Equal("bridge troll badge", acquired[0].GetProperty("name").GetString());
         Assert.Equal(1, acquired[0].GetProperty("quantity").GetInt32());
         Assert.Equal(3, acquired[1].GetProperty("quantity").GetInt32());
+        Assert.Equal(("inflammable leaves", 2), (acquired[2].GetProperty("name").GetString(), acquired[2].GetProperty("quantity").GetInt32()));
+        Assert.Equal(("grains of sand", 1000), (acquired[3].GetProperty("name").GetString(), acquired[3].GetProperty("quantity").GetInt32()));
     }
 
     // ---- bosses ----
@@ -174,14 +177,15 @@ public sealed class CliQuestTests : IDisposable
         Assert.Equal("Lost", json.GetProperty("outcome").GetString());
     }
 
+    private static readonly string BossRound = ActionTests.FightRound1.Replace("Skeleton", "The Big Wisniewski", StringComparison.Ordinal);
+    private const string FightUrl = "https://www.kingdomofloathing.com/fight.php";
+    private const string OpenChoicePage = """<html><body><b>Door</b><p>A door.</p><form action="choice.php" method="post"><input type="hidden" name="whichchoice" value="580"><input type="submit" name="option" value="1"></form></body></html>""";
+
     [Fact]
     public async Task An_open_boss_fight_is_fought_to_the_end_with_the_fight_action()
     {
         var token = await MintTokenAsync();
-        _kol.On("GET bigisland.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/fight.php"))
-            .On("GET main.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/fight.php"))
-            .On("GET fight.php", ActionTests.FightRound1)
-            .On("POST fight.php", ActionTests.FightWon);
+        _kol.On("GET bigisland.php", (_, _) => FakeKol.Redirect(FightUrl)).On("GET fight.php", BossRound).On("POST fight.php", ActionTests.FightWon);
 
         var (code, json, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--fight-action", "attack", "--execute", "--approval-token", token);
 
@@ -189,16 +193,14 @@ public sealed class CliQuestTests : IDisposable
         Assert.Equal("Won", json.GetProperty("outcome").GetString());
         Assert.Equal(1, _kol.Count("POST", "fight.php"));
         Assert.Equal(1, json.GetProperty("rounds").GetArrayLength());
+        Assert.False(json.GetProperty("openFight").GetBoolean());
     }
 
     [Fact]
     public async Task A_boss_fight_that_stays_open_names_the_command_to_finish_it()
     {
         var token = await MintTokenAsync();
-        _kol.On("GET bigisland.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/fight.php"))
-            .On("GET main.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/fight.php"))
-            .On("GET fight.php", ActionTests.FightRound1)
-            .On("POST fight.php", ActionTests.FightRound1);
+        _kol.On("GET bigisland.php", (_, _) => FakeKol.Redirect(FightUrl)).On("GET fight.php", BossRound).On("POST fight.php", BossRound);
 
         var (code, json, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--max-fight-rounds", "2", "--execute", "--approval-token", token);
 
@@ -207,6 +209,168 @@ public sealed class CliQuestTests : IDisposable
         Assert.True(json.GetProperty("openFight").GetBoolean());
         Assert.Contains("adventure fight", json.GetProperty("nextCommand").GetString());
         Assert.Equal(2, _kol.Count("POST", "fight.php"));
+    }
+
+    [Fact]
+    public async Task A_fight_that_was_already_open_is_never_played_and_the_boss_is_not_started()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET main.php", (_, _) => FakeKol.Redirect(FightUrl)).On("GET fight.php", ActionTests.FightRound1)
+            .On("GET bigisland.php", (_, _) => FakeKol.Redirect(FightUrl)).On("POST fight.php", ActionTests.FightWon);
+
+        var (code, json, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--execute", "--approval-token", token);
+
+        Assert.Equal(4, code);
+        Assert.Equal("AlreadyOpen", json.GetProperty("outcome").GetString());
+        Assert.False(json.GetProperty("executed").GetBoolean());
+        Assert.True(json.GetProperty("openFight").GetBoolean());
+        Assert.Equal(0, _kol.Count("POST", "fight.php"));
+        Assert.Equal(0, _kol.Count("GET", "bigisland.php"));
+    }
+
+    [Fact]
+    public async Task A_choice_that_was_already_open_stops_the_boss_with_exit_4()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET main.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/choice.php")).On("GET choice.php", OpenChoicePage);
+
+        var (code, json, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--execute", "--approval-token", token);
+
+        Assert.Equal(4, code);
+        Assert.Equal("AlreadyOpen", json.GetProperty("outcome").GetString());
+        Assert.Equal("580", json.GetProperty("openChoice").GetProperty("choiceId").GetString());
+        Assert.Empty(_kol.Requests.Where(r => r.Method == "POST" || r.Path.StartsWith("/bigisland.php", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task An_unreadable_state_before_the_start_is_unclear_not_free()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET main.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/login.php"));
+
+        var (code, json, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--execute", "--approval-token", token);
+
+        Assert.Equal(4, code);
+        Assert.Equal("Unclear", json.GetProperty("outcome").GetString());
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("openFight").ValueKind);
+        Assert.Equal(0, _kol.Count("GET", "bigisland.php"));
+    }
+
+    [Fact]
+    public async Task A_fight_against_another_monster_than_the_boss_is_not_played()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET bigisland.php", (_, _) => FakeKol.Redirect(FightUrl)).On("GET fight.php", ActionTests.FightRound1).On("POST fight.php", ActionTests.FightWon);
+
+        var (code, json, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--execute", "--approval-token", token);
+
+        Assert.Equal(4, code);
+        Assert.Equal("UnexpectedMonster", json.GetProperty("outcome").GetString());
+        Assert.True(json.GetProperty("openFight").GetBoolean());
+        Assert.Equal(0, _kol.Count("POST", "fight.php"));
+
+        // The name can be given explicitly when the expected default is wrong.
+        var (code2, json2, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--expect-monster", "skeleton", "--execute", "--approval-token", token);
+        Assert.Equal(0, code2);
+        Assert.Equal("Won", json2.GetProperty("outcome").GetString());
+    }
+
+    [Fact]
+    public async Task A_won_page_without_the_end_comment_is_won_by_the_fight_parser_not_nofight()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET bigisland.php", (_, _) => FakeKol.Redirect(FightUrl))
+            .On("GET fight.php", "<html><body><span id=\"monname\">The Big Wisniewski</span><p>You win the fight!</p><p>You acquire an item: <b>Wartorn Medal</b></p></body></html>");
+
+        var (code, json, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--execute", "--approval-token", token);
+
+        Assert.Equal(0, code);
+        Assert.Equal("Won", json.GetProperty("outcome").GetString());
+        Assert.False(json.GetProperty("openFight").GetBoolean());
+    }
+
+    [Fact]
+    public async Task A_win_that_leaves_a_choice_open_exits_4_with_the_choice_command()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET main.php", "<html><body>quiet</body></html>")
+            .On("GET main.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/choice.php"))
+            .On("GET choice.php", OpenChoicePage)
+            .On("GET bigisland.php", (_, _) => FakeKol.Redirect(FightUrl)).On("GET fight.php", Won);
+
+        var (code, json, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--execute", "--approval-token", token);
+
+        Assert.Equal(4, code);
+        Assert.Equal("Won", json.GetProperty("outcome").GetString());
+        Assert.Equal("580", json.GetProperty("openChoice").GetProperty("choiceId").GetString());
+        Assert.Contains("choice submit --role main --choice 580", json.GetProperty("nextCommand").GetString());
+    }
+
+    [Fact]
+    public async Task A_win_with_an_unreadable_follow_up_state_reports_open_fight_null_and_exits_4()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET main.php", "<html><body>quiet</body></html>")
+            .On("GET main.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/login.php"))
+            .On("GET bigisland.php", (_, _) => FakeKol.Redirect(FightUrl)).On("GET fight.php", Won);
+
+        var (code, json, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--execute", "--approval-token", token);
+
+        Assert.Equal(4, code);
+        Assert.Equal("Won", json.GetProperty("outcome").GetString());
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("openFight").ValueKind);
+        Assert.Contains("adventure inspect", json.GetProperty("nextCommand").GetString());
+    }
+
+    // ---- redirects ----
+
+    [Fact]
+    public async Task A_redirect_outside_the_step_is_refused_before_the_second_request()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET bigisland.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/inv_use.php?whichitem=1&pwd=0123456789abcdef"))
+            .On("GET inv_use.php", "<html><body>used</body></html>");
+
+        var (code, json, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--execute", "--approval-token", token);
+
+        Assert.Equal(3, code);
+        Assert.Equal("RedirectRefused", json.GetProperty("outcome").GetString());
+        Assert.Equal("inv_use.php", json.GetProperty("redirectTo").GetString());
+        Assert.Equal(0, _kol.Count("GET", "inv_use.php"));
+        Assert.Equal(0, _kol.Count("POST", "fight.php"));
+    }
+
+    [Theory]
+    [InlineData("fight.php?ireallymeanit=1234", true)]
+    [InlineData("fight.php?action=attack", false)]                       // a fight page may not carry an action
+    [InlineData("fight.php?ireallymeanit=1&action=attack", false)]
+    [InlineData("council.php", false)]
+    public void Only_the_fight_page_may_follow_a_boss_start(string target, bool allowed)
+    {
+        var uri = new Uri("https://www.kingdomofloathing.com/" + target);
+        if (allowed) KolibriCli.QuestRequests.EnsureRedirect(KolibriCli.QuestRequests.IslandWarBoss, uri);
+        else Assert.Throws<KolibriCli.QuestRedirectRefusedException>(() => KolibriCli.QuestRequests.EnsureRedirect(KolibriCli.QuestRequests.IslandWarBoss, uri));
+    }
+
+    [Fact]
+    public async Task The_council_and_a_tile_jump_follow_no_foreign_redirect()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET council.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/fight.php")).On("GET fight.php", Won);
+
+        var (code, json, _) = await RunAsync("quest", "council", "--execute", "--approval-token", token);
+
+        Assert.Equal(3, code);
+        Assert.Equal("RedirectRefused", json.GetProperty("outcome").GetString());
+        Assert.Equal(0, _kol.Count("GET", "fight.php"));
+
+        var pages = new Queue<string>([TilesPage(6)]);
+        _kol.On("GET tiles.php", (_, _) => pages.Count > 0 ? FakeKol.Html(pages.Dequeue()) : FakeKol.Redirect("https://www.kingdomofloathing.com/inv_use.php?whichitem=2"))
+            .On("GET inv_use.php", "<html><body>used</body></html>");
+        var (code2, json2, _) = await RunAsync("quest", "tiles", "--execute", "--approval-token", token);
+        Assert.Equal(3, code2);
+        Assert.Equal("RedirectRefused", json2.GetProperty("outcome").GetString());
+        Assert.Equal(0, _kol.Count("GET", "inv_use.php"));
     }
 
     private void Wearing(string equipment, string effects = "{}")
@@ -234,6 +398,36 @@ public sealed class CliQuestTests : IDisposable
         Assert.Equal(0, code);
         Assert.True(ready.GetProperty("prerequisites").GetProperty("ready").GetBoolean());
         Assert.Empty(Sent());                                                           // only status reads
+    }
+
+    [Fact]
+    public async Task The_elite_guard_uniform_needs_a_knob_cake_not_the_perfume()
+    {
+        Wearing("""{"hat":"308","weapon":"310","pants":"309"}""", """{"abc":["Knob Goblin Perfume",20]}""");
+        var (_, noCake, _) = await RunAsync("quest", "boss", "--kind", "goblin-king");
+        var missing = noCake.GetProperty("prerequisites");
+        Assert.Equal("Knob Goblin Elite Guard Uniform", missing.GetProperty("outfit").GetString());
+        Assert.False(missing.GetProperty("ready").GetBoolean());                              // the perfume does not open the elite way
+        Assert.Equal(0, missing.GetProperty("knobCakes").GetInt32());
+        Assert.Contains("Knob cake", missing.GetProperty("warnings")[0].GetString());
+
+        _kol.On("GET api.php?what=inventory", "{\"4942\":1}");
+        var (_, withCake, _) = await RunAsync("quest", "boss", "--kind", "goblin-king");
+        var ready = withCake.GetProperty("prerequisites");
+        Assert.True(ready.GetProperty("ready").GetBoolean());
+        Assert.Equal(1, ready.GetProperty("knobCakes").GetInt32());
+        Assert.Equal(0, ready.GetProperty("warnings").GetArrayLength());
+    }
+
+    [Fact]
+    public void The_prerequisites_name_the_unverified_cake_when_the_inventory_is_unknown()
+    {
+        var elite = KolibriCli.GoblinKingPrerequisites([308, 310, 309], [], knobCakes: null, out var worn);
+        Assert.True(worn);
+        var json = JsonSerializer.SerializeToElement(elite);
+        Assert.False(json.GetProperty("ready").GetBoolean());
+        Assert.Contains("unverified", json.GetProperty("warnings")[0].GetString());
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("knobCakes").ValueKind);
     }
 
     [Fact]
@@ -354,6 +548,65 @@ public sealed class CliQuestTests : IDisposable
         Assert.Equal(2, json.GetProperty("jumps").GetInt32());
         Assert.Equal(3, Sent().Length);                                    // the page and two jumps; the third jump never happens
         Assert.Single(pages);
+    }
+
+    [Fact]
+    public void A_board_needs_one_fully_active_row_and_greyed_rows_elsewhere()
+    {
+        var good = TilesPage(active: 3);
+        Assert.NotNull(KolibriCli.ParseTiles(good));
+
+        // 63 cells, but the one "active" row has a single active cell: not a board to click on.
+        var firstActive = good.IndexOf("<td class='cell'>", StringComparison.Ordinal);
+        var secondActive = good.IndexOf("<td class='cell'>", firstActive + 5, StringComparison.Ordinal);
+        var mixed = good.Remove(secondActive, "<td class='cell'>".Length).Insert(secondActive, "<td class='cell greyed'>");
+        Assert.Null(KolibriCli.ParseTiles(mixed));
+
+        // a greyed cell hidden in a row of active ones, and a second row with one active cell
+        Assert.Null(KolibriCli.ParseTiles(TilesPage(active: 99)));                                         // no active row at all
+        var twoRows = TilesPage(active: 3).Replace("<td class='cell greyed'>", "<td class='cell'>", StringComparison.Ordinal);
+        Assert.Null(KolibriCli.ParseTiles(twoRows));
+    }
+
+    [Fact]
+    public async Task A_contradictory_board_is_not_clicked()
+    {
+        var token = await MintTokenAsync();
+        var good = TilesPage(active: 6);
+        var firstActive = good.IndexOf("<td class='cell'>", StringComparison.Ordinal);
+        _kol.On("GET tiles.php", good.Remove(firstActive, "<td class='cell'>".Length).Insert(firstActive, "<td class='cell greyed'>"));
+
+        var (code, json, _) = await RunAsync("quest", "tiles", "--execute", "--approval-token", token);
+
+        Assert.Equal(4, code);
+        Assert.Equal("Unparsed", json.GetProperty("outcome").GetString());
+        Assert.Equal(["GET /tiles.php"], Sent());                                                         // no jump
+    }
+
+    [Fact]
+    public async Task Squish_beats_a_success_title_on_the_same_page()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET tiles.php", """<html><body><b>No Visible Means of Support</b><p><b>Squish!</b></p><input type="hidden" name="whichchoice" value="125"></body></html>""");
+
+        var (code, json, _) = await RunAsync("quest", "tiles", "--execute", "--approval-token", token);
+
+        Assert.Equal(3, code);
+        Assert.Equal("Squish", json.GetProperty("outcome").GetString());
+        Assert.Equal(["GET /tiles.php"], Sent());
+    }
+
+    [Fact]
+    public async Task The_success_title_alone_does_not_claim_that_choice_125_is_open()
+    {
+        var token = await MintTokenAsync();
+        _kol.On("GET tiles.php", "<html><body><b>No Visible Means of Support</b><p>Some other page.</p></body></html>");
+
+        var (code, json, _) = await RunAsync("quest", "tiles", "--execute", "--approval-token", token);
+
+        Assert.Equal(4, code);
+        Assert.Equal("Unparsed", json.GetProperty("outcome").GetString());
+        Assert.DoesNotContain("--choice 125", json.GetProperty("nextCommand").GetString());
     }
 
     [Fact]

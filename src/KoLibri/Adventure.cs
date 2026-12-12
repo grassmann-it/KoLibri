@@ -27,6 +27,26 @@ namespace KoLibri
             return _session.GuardAsync(action, () => AdventureCoreAsync(location, cancellationToken), e => e is not BlockedEncounter, cancellationToken);
         }
 
+        /// <summary>
+        /// Reads a page the caller fetched itself (the answer to a CLI quest start) like the adventure parser: an open fight is
+        /// remembered, so the next fight action belongs to that very page; an ended fight without a monster name still counts as ended.
+        /// </summary>
+        internal Encounter Interpret(Page page)
+        {
+            var encounter = ToEncounter(page, null);
+            if (encounter is NonCombatEncounter or BlockedEncounter && page.Url.AbsolutePath.EndsWith("fight.php", StringComparison.OrdinalIgnoreCase))
+            {
+                var observation = Observe(page);
+                if (FinishedOutcome(page.Html, observation) is { } ended)
+                {
+                    var name = observation.MonsterName ?? observation.Monster ?? "unknown monster";
+                    var (loot, gained) = Loot(page.Html);
+                    encounter = new FinishedFightEncounter(page, null, name, name, null, new FightResult(ended, name, Array.Empty<FightRound>()) { Items = loot, Meat = gained });
+                }
+            }
+            return Remember(encounter);
+        }
+
         /// <summary>Offene Begegnung (Kampf oder Choice), sonst null. Für Wiederaufnahme nach Browser-Klicks.</summary>
         public async Task<Encounter?> GetOpenEncounterAsync(CancellationToken cancellationToken = default)
         {
@@ -107,6 +127,7 @@ namespace KoLibri
             var recoveryAdventures = 0;
             Inventory? baseline = null;
             var postsLeft = request.MaxGatewayPosts;
+            int? startedAt = null; // index in encounters where the chain of the adventure this run itself started begins
 
             RunResult Finish(RunStopReason reason, string? detail, Encounter? open = null, bool gatewayLimitReached = false)
             {
@@ -116,6 +137,7 @@ namespace KoLibri
                 {
                     Open = open,
                     GatewayLimitReached = gatewayLimitReached,
+                    StartedAt = startedAt,
                     RecoverySteps = recoverySteps.ToArray(),
                     RecoveryAdventuresSpent = recoveryAdventures,
                     Items = Merge(items),
@@ -177,6 +199,7 @@ namespace KoLibri
                             return Finish(RunStopReason.Blocked, "No adventures left.");
                         var before = last;
                         encounter = await StartAdventureAsync().ConfigureAwait(false);
+                        startedAt ??= chainStart;
                         turnsStarted++;
                         if (encounter is BlockedEncounter { Reason: BlockReason.Other } empty
                             && empty.Title is InterstitialTitle or NothingOpenTitle)
@@ -1150,6 +1173,9 @@ namespace KoLibri
     public sealed record RunResult(RunStopReason StopReason, int TurnsSpent, IReadOnlyList<Encounter> Encounters, string? Detail)
     {
         internal bool GatewayLimitReached { get; init; }
+
+        /// <summary>Where in <see cref="Encounters"/> the chain of the adventure this run started begins (earlier ones finished an encounter left open); null if none was started.</summary>
+        internal int? StartedAt { get; init; }
         /// <summary>Offene Begegnung bei NeedsChoice/NeedsCombat: dort kann ein Mensch weitermachen.</summary>
         public Encounter? Open { get; init; }
         public IReadOnlyList<InventoryItem> Items { get; init; } = Array.Empty<InventoryItem>();
