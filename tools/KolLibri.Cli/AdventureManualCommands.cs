@@ -181,10 +181,24 @@ internal static partial class KolibriCli
         }
 
         var open = await DetectOpenAsync(session);
+        if (open.Kind != "Fight")
+        {
+            // Nothing to fight (KoL already ended it, e.g. auto-attack on the boss start): say so, send nothing, exit like `adventure inspect`.
+            WriteJson(new
+            {
+                command = "adventure fight", readOnly = true, executed = false, role = role.ToString(), action = actionText, untilEnd = true,
+                outcome = open.IsUnavailable ? "Unavailable" : "NoFight",
+                message = open.IsUnavailable ? open.Message : open.Kind == "Choice"
+                    ? "No fight is open (already finished?). A choice is open instead."
+                    : "No fight is open (already finished?). Nothing was sent.",
+                openFight = open.IsUnavailable ? (bool?)null : false,
+                openChoice = open.Kind == "Choice" ? OpenChoiceDocument(open, role) : null,
+                nextCommand = open.Kind == "Choice" ? SubmitCommandOf(open, role) : $"kolibri adventure inspect --role {RoleName(role)}"
+            });
+            return open.IsUnavailable ? 5 : open.Kind == "Choice" ? 4 : 0;
+        }
         var strategy = new CliCombatStrategy(action, minHp);
-        var result = open.Kind == "Fight"
-            ? await session.Adventure.FightToEndAsync(strategy, maxRounds, CancellationToken.None)
-            : new FightResult(FightOutcome.Unknown, "", Array.Empty<FightRound>());
+        var result = await session.Adventure.FightToEndAsync(strategy, maxRounds, CancellationToken.None);
         var stopped = result.Outcome == FightOutcome.Stopped;
         var unknown = result.Outcome == FightOutcome.Unknown;
         var stopReason = stopped ? strategy.StopReason ?? "FightRoundLimitReached" : null;
