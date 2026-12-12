@@ -27,6 +27,26 @@ namespace KoLibri
             return _session.GuardAsync(action, () => AdventureCoreAsync(location, cancellationToken), e => e is not BlockedEncounter, cancellationToken);
         }
 
+        /// <summary>
+        /// Reads a page the caller fetched itself (the answer to a CLI quest start) like the adventure parser: an open fight is
+        /// remembered, so the next fight action belongs to that very page; an ended fight without a monster name still counts as ended.
+        /// </summary>
+        internal Encounter Interpret(Page page)
+        {
+            var encounter = ToEncounter(page, null);
+            if (encounter is NonCombatEncounter or BlockedEncounter && page.Url.AbsolutePath.EndsWith("fight.php", StringComparison.OrdinalIgnoreCase))
+            {
+                var observation = Observe(page);
+                if (FinishedOutcome(page.Html, observation) is { } ended)
+                {
+                    var name = observation.MonsterName ?? observation.Monster ?? "unknown monster";
+                    var (loot, gained) = Loot(page.Html);
+                    encounter = new FinishedFightEncounter(page, null, name, name, null, new FightResult(ended, name, Array.Empty<FightRound>()) { Items = loot, Meat = gained });
+                }
+            }
+            return Remember(encounter);
+        }
+
         /// <summary>Offene Begegnung (Kampf oder Choice), sonst null. Für Wiederaufnahme nach Browser-Klicks.</summary>
         public async Task<Encounter?> GetOpenEncounterAsync(CancellationToken cancellationToken = default)
         {
@@ -107,6 +127,7 @@ namespace KoLibri
             var recoveryAdventures = 0;
             Inventory? baseline = null;
             var postsLeft = request.MaxGatewayPosts;
+            int? startedAt = null; // index in encounters where the chain of the adventure this run itself started begins
 
             RunResult Finish(RunStopReason reason, string? detail, Encounter? open = null, bool gatewayLimitReached = false)
             {
@@ -116,6 +137,7 @@ namespace KoLibri
                 {
                     Open = open,
                     GatewayLimitReached = gatewayLimitReached,
+                    StartedAt = startedAt,
                     RecoverySteps = recoverySteps.ToArray(),
                     RecoveryAdventuresSpent = recoveryAdventures,
                     Items = Merge(items),
@@ -177,6 +199,7 @@ namespace KoLibri
                             return Finish(RunStopReason.Blocked, "No adventures left.");
                         var before = last;
                         encounter = await StartAdventureAsync().ConfigureAwait(false);
+                        startedAt ??= chainStart;
                         turnsStarted++;
                         if (encounter is BlockedEncounter { Reason: BlockReason.Other } empty
                             && empty.Title is InterstitialTitle or NothingOpenTitle)
@@ -305,7 +328,8 @@ namespace KoLibri
                     if (TurnStop(request.StopWhen, encounters, chainStart) is { } seen)
                         return Finish(RunStopReason.Condition, seen);
                     if (turnsStarted > 0 && last.Adventures == previous.Adventures && encounters.Count > 0
-                        && encounters[^1] is not ChoiceEncounter && !IsFreeEncounter(encounters[^1]))
+                        && encounters[^1] is not ChoiceEncounter && !IsFreeEncounter(encounters[^1])
+                        && !HasTurtleChoice(encounters, chainStart))
                     {
                         // Same rule as the 0.4 CLI loop: an adventure that did not move the counter is not guessed at.
                         if (turnsStarted < request.MaxTurns)
@@ -804,6 +828,14 @@ namespace KoLibri
 
         private static bool IsFreeEncounter(Encounter encounter) => encounter is BlockedEncounter;
 
+        /// <summary>A turtle choice (Turtle Tamer, e.g. 329/942) is free: the chain of such a turn legitimately leaves the counter alone.</summary>
+        private static bool HasTurtleChoice(IReadOnlyList<Encounter> encounters, int from)
+        {
+            for (var i = from; i < encounters.Count; i++)
+                if (encounters[i] is ChoiceEncounter choice && Encounters.IsTurtleChoice(choice)) return true;
+            return false;
+        }
+
         private static string? FirstTitle(string html)
         {
             var match = Title.Match(html);
@@ -970,7 +1002,8 @@ namespace KoLibri
                         case StopConditionKind.TurtleEncounter:
                             if (MonsterOf(encounter) is { } turtleMonster
                                     ? CoreSpiel.TurtleTamerEncounters.IsTurtleMonster(turtleMonster) || CoreSpiel.TurtleTamerEncounters.IsTurtleEncounter(encounter.Title)
-                                    : CoreSpiel.TurtleTamerEncounters.IsTurtleEncounter(encounter.Title))
+                                    : CoreSpiel.TurtleTamerEncounters.IsTurtleEncounter(encounter.Title)
+                                        || (encounter is ChoiceEncounter byId && Encounters.IsTurtleChoice(byId)))
                                 return $"Turtle Tamer encounter: {MonsterOf(encounter) ?? encounter.Title}"
                                     + (encounter is ChoiceEncounter turtleChoice ? $" (choice {turtleChoice.ChoiceId})." : ".");
                             break;
@@ -1140,6 +1173,9 @@ namespace KoLibri
     public sealed record RunResult(RunStopReason StopReason, int TurnsSpent, IReadOnlyList<Encounter> Encounters, string? Detail)
     {
         internal bool GatewayLimitReached { get; init; }
+
+        /// <summary>Where in <see cref="Encounters"/> the chain of the adventure this run started begins (earlier ones finished an encounter left open); null if none was started.</summary>
+        internal int? StartedAt { get; init; }
         /// <summary>Offene Begegnung bei NeedsChoice/NeedsCombat: dort kann ein Mensch weitermachen.</summary>
         public Encounter? Open { get; init; }
         public IReadOnlyList<InventoryItem> Items { get; init; } = Array.Empty<InventoryItem>();

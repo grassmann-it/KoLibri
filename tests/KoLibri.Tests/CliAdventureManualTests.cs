@@ -254,20 +254,33 @@ public sealed class CliAdventureManualTests : IDisposable
         Assert.Equal(limit, json.GetProperty("rounds").GetArrayLength());
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Fight_until_end_with_no_open_fight_or_an_unreadable_answer_exits_3(bool startsOpen)
+    [Fact]
+    public async Task Fight_until_end_with_no_open_fight_says_so_sends_nothing_and_exits_like_inspect()
     {
         var token = await MintTokenAsync();
-        if (startsOpen) OpenFight().On("POST fight.php", "<html><body>Not in a Fight</body></html>");
+
+        var (code, json, _) = await Run("fight", "--action", "attack", "--until-end", "--execute", "--approval-token", token);
+
+        Assert.Equal(0, code);
+        Assert.Equal("NoFight", json.GetProperty("outcome").GetString());
+        Assert.Contains("No fight is open (already finished?)", json.GetProperty("message").GetString());
+        Assert.False(json.GetProperty("executed").GetBoolean());
+        Assert.False(json.GetProperty("openFight").GetBoolean());
+        Assert.Equal(0, _kol.Count("POST", "fight.php"));
+    }
+
+    [Fact]
+    public async Task Fight_until_end_with_an_unreadable_answer_exits_3()
+    {
+        var token = await MintTokenAsync();
+        OpenFight().On("POST fight.php", "<html><body>Not in a Fight</body></html>");
 
         var (code, json, _) = await Run("fight", "--action", "attack", "--until-end", "--execute", "--approval-token", token);
 
         Assert.Equal(3, code);
         Assert.Equal("Unknown", json.GetProperty("outcome").GetString());
-        Assert.Equal(startsOpen, json.GetProperty("executed").GetBoolean());
-        Assert.Equal(startsOpen ? 1 : 0, _kol.Count("POST", "fight.php"));
+        Assert.True(json.GetProperty("executed").GetBoolean());
+        Assert.Equal(1, _kol.Count("POST", "fight.php"));
     }
 
     [Fact]

@@ -470,7 +470,12 @@ internal static partial class KolibriCli
         string? fightStop = null;
         var currentRunId = runId;
         var before = await session.Character.GetStatusAsync(refresh: true);
-        for (var turn = 1; turn <= turnsWanted; turn++)
+        // The budget is real turns (RunResult.TurnsSpent: the adventure counter minus recovery rests), not loop passes. A pass that
+        // spent none (a free fight, a free turtle choice) is bounded on its own: MaxFreeRuns in a row.
+        var turnsSpent = 0;
+        var freeRuns = 0;
+        string? noProgressDetail = null;
+        for (var turn = 1; turnsSpent < turnsWanted; turn++)
         {
             if (turn > 1) currentRunId = $"{runId}-{turn}";
             var strategy = new CliCombatStrategy(fightAction, minHpPercent, rules, stopOnTurtle);
@@ -487,6 +492,7 @@ internal static partial class KolibriCli
             });
             recoverySteps.AddRange(result.RecoverySteps);
             recoveryAdventures += result.RecoveryAdventuresSpent;
+            turnsSpent += result.TurnsSpent;
             stopReason = StopReasonName(result, strategy);
             if (result.StopReason == RunStopReason.NeedsCombat) fightStop = stopReason;
             foreach (var encounter in result.Encounters)
@@ -503,6 +509,18 @@ internal static partial class KolibriCli
                 steps.Add(StepDocument(encounter, archived));
             }
             var after = await session.Character.GetStatusAsync(refresh: true);
+            // Idle = the adventure this run started (not an encounter it finished from before) was no fight and no choice, and the counter,
+            // corrected for recovery rests, did not move at all (a risen counter is not idle).
+            var counterUnchanged = before.Adventures - after.Adventures - result.RecoveryAdventuresSpent == 0;
+            var startedChain = result.StartedAt is { } startedAt ? result.Encounters.Skip(startedAt) : Enumerable.Empty<Encounter>();
+            var chainHadEncounter = startedChain.Any(e => e is FightEncounter or FinishedFightEncounter or ChoiceEncounter);
+            if (result.StopReason == RunStopReason.TurnsDone && result.StartedAt is not null && counterUnchanged && !chainHadEncounter)
+            {
+                // adventure.php answered with a page but no turn was used and no fight/choice happened (for example a finished
+                // battlefield): that is not "Complete". The loop stops here instead of repeating forever.
+                stopReason = "NoProgress";
+                noProgressDetail = NoProgressDetail(result);
+            }
             turns.Add(new
             {
                 turn,
@@ -513,14 +531,41 @@ internal static partial class KolibriCli
                 recoveryAdventuresSpent = result.RecoveryAdventuresSpent,
                 adventuresBefore = before.Adventures,
                 adventuresAfter = after.Adventures,
+                turnsSpent = result.TurnsSpent,
                 hp = after.MaxHp > 0 ? $"{after.Hp}/{after.MaxHp}" : null
             });
             if (result.StopReason != RunStopReason.TurnsDone) break;
-            if (turn == turnsWanted) break;
-            if (after.Adventures == before.Adventures)
-            { loopStop = "The adventure counter did not change after a completed adventure; stopping instead of guessing."; break; }
+            if (noProgressDetail is not null) break;
+            if (result.TurnsSpent == 0 && result.StartedAt is not null && !chainHadEncounter)
+            {
+                // No turn counted, but also no fight or choice that could have been free: the counter rose (adventures gained, or
+                // spent elsewhere at the same time) or was misread. Counting this as a free run could start many paid adventures.
+                stopReason = "CounterNotMoving";
+                loopStop = "The adventure counter did not go down although no fight or choice happened; stopping instead of guessing.";
+                break;
+            }
+            if (turnsSpent >= turnsWanted) break;
+            if (turn >= turnsWanted + MaxFreeRuns)
+            {
+                // Hard cap on adventure.php starts per call, independent of how turns were counted.
+                stopReason = "RunLimit";
+                loopStop = $"Started {turn} adventures for {turnsWanted} requested turns; stopping instead of looping.";
+                break;
+            }
+            freeRuns = result.TurnsSpent == 0 ? freeRuns + 1 : 0;
+            if (freeRuns >= MaxFreeRuns)
+            {
+                stopReason = "FreeEncounterLimit";
+                loopStop = $"{MaxFreeRuns} encounters in a row without a turn (free fights or free turtle choices); stopping instead of looping.";
+                break;
+            }
             if (after.Adventures <= 0) { loopStop = "No adventures left."; break; }
-            if (DateTimeOffset.UtcNow - loopStarted >= loopDeadline) { loopStop = "The run's time limit was reached."; break; }
+            if (DateTimeOffset.UtcNow - loopStarted >= loopDeadline)
+            {
+                stopReason = "DeadlineReached";
+                loopStop = "The run's time limit was reached.";
+                break;
+            }
             before = after;
         }
 
@@ -546,7 +591,7 @@ internal static partial class KolibriCli
             location,
             role = role.ToString(),
             turnsRequested = turnsWanted,
-            turnsDone = turns.Count,
+            turnsDone = turnsSpent,
             recoverySteps = RecoveryDocument(recoverySteps),
             recoveryAdventuresSpent = recoveryAdventures,
             maxRecoveryAdventures,
@@ -561,13 +606,30 @@ internal static partial class KolibriCli
             mood = moodDocument,
             turns,
             steps = steps.ToArray(),
-            detail = result?.Detail,
+            detail = noProgressDetail ?? result?.Detail,
             unknownPagePath,
             auditPath = (string?)null
         });
         if (needs is not null || leftover is not null || fightOpen is not null) return 4; // a choice or fight is open: needs the user, not an error
-        if (loopStop is not null && loopStop.StartsWith("The adventure counter", StringComparison.Ordinal)) return 3;
-        return stopReason is "GatewayStopped" ? 3 : 0;
+        if (noProgressDetail is not null) return 4; // idle: KoL gave a page but no turn; the script must not keep looping
+        return stopReason is "GatewayStopped" or "FreeEncounterLimit" or "DeadlineReached" or "CounterNotMoving" or "RunLimit" ? 3 : 0;
+    }
+
+    private const int MaxFreeRuns = 10;
+
+    /// <summary>A turtle choice (title pattern or marked in the choice table): free for Turtle Tamers, clicked through by default.</summary>
+    internal static bool IsTurtleChoice(ChoiceEncounter choice)
+        => Encounters.IsTurtleEncounter(choice) || (ChoiceDefaults.Embedded.TryGet(choice.ChoiceId, out var entry) && entry.Turtle);
+
+    /// <summary>Why a run is called idle: the page KoL answered with, in a few words.</summary>
+    private static string NoProgressDetail(RunResult result)
+    {
+        var last = result.Encounters.LastOrDefault();
+        var title = (last?.Title is { Length: > 0 } t ? PageText.Redact(t) : PageText.Title(last?.Page.Html)) is { Length: > 0 } name ? $"'{name}'" : "an untitled page";
+        var snippet = last is null ? "" : PageText.Plain(last.Page.Html, 160);
+        return $"adventure.php answered with {title} but no turn was used (the adventure counter did not change) and no fight or choice happened"
+            + (snippet.Length > 0 ? $": {snippet}" : ".")
+            + " The location is probably finished or unavailable; the run stopped instead of repeating it.";
     }
 
     /// <summary>The 0.4 stop reason names (BoundedAdventureRunStopReason) for a 0.5 run result.</summary>
@@ -608,7 +670,7 @@ internal static partial class KolibriCli
             requestId = (string?)null,
             responseHash = (string?)null,
             abortReason = encounter is BlockedEncounter blocked ? blocked.Reason.ToString() : null,
-            messages = encounter.Title is { } title ? new[] { title } : Array.Empty<string>(),
+            messages = encounter.Title is { } title ? new[] { PageText.Redact(title) } : Array.Empty<string>(),
             requiresRefresh = false,
             complete = encounter is NonCombatEncounter or FinishedFightEncounter,
             monster,
@@ -639,6 +701,7 @@ internal static partial class KolibriCli
             adventureId = location,
             choiceId = choice.ChoiceId.ToString(CultureInfo.InvariantCulture),
             title = choice.Title,
+            text = PageText.Plain(choice.Page.Html),
             options = choice.Options.Select(o => new { number = o.Option, text = o.Text }).ToArray(),
             reason,
             instruction = "A choice adventure is open and needs the user's decision. Show the options to the user and ask which one to take; do not guess.",
@@ -770,6 +833,7 @@ internal static partial class KolibriCli
         Console.WriteLine("      --max-recovery-adventures N (0): paid-rest budget on top of --max-turns. With no budget left, only rests shown as free are sent.");
         Console.WriteLine("      --stop-item ID|NAME:N --stop-monster NAME --stop-title REGEX (repeatable), --stop-on-turtle (Turtle Tamer encounters are clicked through by default),");
         Console.WriteLine("      --no-choice-defaults (built-in farm choices such as 1060 -> 2 are on by default)");
+        Console.WriteLine("      a page that used no turn and showed no fight or choice stops the run with stopReason NoProgress (exit 4); free turtle choices (329, 942, ...) are clicked through and do not count as turns");
         Console.WriteLine("      farm recipe: kolibri adventure run --location 439 --max-turns 50 --combat-rules \"attack\" --recover-hp 40:rest --stop-item knucklebone:200 --execute --approval-token TOKEN");
         Console.WriteLine("  choice pending|submit|policy                         see `choice --help`");
         Console.WriteLine("      start|begin are aliases of `adventure run`; bounded-preview|run-preview only accept preview options");

@@ -46,6 +46,53 @@ the choice policy (below). Farm runs support `--combat-rules` or `--combat-rules
 clicked through by default. `--max-recovery-adventures N` sets the paid-rest budget, which defaults to zero.
 See `kolibri adventure run --help` for flag syntax.
 
+A location can be used up (for example a finished Island War battlefield): KoL then answers `adventure.php` with a page that
+uses no turn and shows no fight or choice. `adventure run` stops with `stopReason: NoProgress` (exit 4, `detail` names the
+page) instead of `Complete`, and `turnsDone` is the number of adventures really spent (the adventure counter, without paid
+rests), which is also what `--max-turns` limits, so a script can tell "done" from "nothing to do". Idle means the adventure
+the run itself started was no fight and no choice and the counter did not move; an old choice the run resolved first does not
+count as that. Free encounters (free fights, Turtle Tamer choices such as 329 *Don't Be Alarmed, Now* and 942 *Even Tamer Than
+Usual*) use no turn: they are clicked through and not counted (`--stop-on-turtle` still stops at the turtle choices), but at
+most 10 in a row are played; then the run stops with `stopReason: FreeEncounterLimit`. `--max-duration-seconds` is checked
+before every further start, free ones included; reaching it ends the run with `stopReason: DeadlineReached`. A pass with no turn and no fight or choice (the counter rose or
+could not be read) stops at once with `stopReason: CounterNotMoving`, and no call starts more than `--max-turns` + 10
+adventures (`stopReason: RunLimit`). All of these exit 3.
+`adventure fight --until-end` with no open fight (KoL already ended it) says `No fight is open (already finished?)`,
+sends nothing and exits 0, like `adventure inspect`.
+
+### Quest steps (`quest`)
+
+```bash
+kolibri quest council --role mallbot --execute --approval-token TOKEN        # council.php: take/hand in quests, shows text and items
+kolibri quest boss --role mallbot --kind island-war --execute --approval-token TOKEN
+kolibri quest boss --role main --kind goblin-king --execute --approval-token TOKEN
+kolibri quest tiles --role mallbot --execute --approval-token TOKEN          # Hidden Temple tile puzzle (BANANAS)
+```
+
+Every `quest` command previews without `--execute` (sends nothing; the `goblin-king` preview only reads the status and the
+worn items and warns when the way in is not open: the Harem Girl Disguise needs the Knob Goblin Perfume effect, the Elite Guard
+Uniform needs a Knob cake in the inventory; `ready` is true only then).
+Live they need `--execute --approval-token`; the requests are a fixed list (`council.php`, `bigisland.php?action=bossfight`,
+`cobbsknob.php?action=throneroom`, `tiles.php` and `tiles.php?action=jump&whichtile=N`) and nothing else can be sent. KoL's
+redirects are checked too: a boss start may only be followed to `fight.php`, a tile jump to `tiles.php` or `choice.php`, the
+Council nowhere. Anything else ends with `outcome: RedirectRefused` (exit 4: the first request was sent, inspect the account) before a request to that target is sent.
+
+- `quest boss` first reads whether a fight or choice is already open (or the state is unreadable): then it starts nothing and
+  sends no fight action (`outcome: AlreadyOpen` / `Unclear`, exit 4). The answer of the boss start is read with the same fight
+  parser as `adventure` (KoL's auto-attack often wins on the first request) and reports `Won`, `Lost`, `Open`, `OpenChoice`,
+  `UnexpectedMonster` (an open fight against someone other than the boss is not played; `--expect-monster TEXT` overrides the
+  built-in name, `Wisniewski` / `The Man` / `Goblin King`), `Unclear` or `NoFight`. An open fight on that answer is fought to the
+  end with `--fight-action` (default `attack`), `--max-fight-rounds` (30) and `--min-hp-percent` (20); if it stays open the JSON
+  names the command to finish it. After the fight the state is read again: a win that leaves a choice or fight open exits 4 and
+  names it, an unreadable state gives `openFight: null`. Exit 0 won (nothing open), 3 lost / nothing started / goblin-king
+  refused (no outfit, nothing sent), 4 fight or choice open or unclear.
+- `quest tiles` reads `tiles.php`: seven rows of nine tiles, exactly one row fully active (`<td class='cell'>`, the others
+  `cell greyed`); any other board is not clicked (`Unparsed`, exit 4). It clicks the tile whose letter is `BANANAS[6 - row]`
+  (bottom row first) and repeats up to 8 times. `Squish!` is checked first and stops at once (exit 3). Only a page with the
+  title *No Visible Means of Support* and the open choice 125 counts as solved; it names `choice submit --choice 125 --option 3`
+  as the next step.
+- `quest council` lists items as `acquired` with their stack size (`You acquire <b>2 inflammable leaves</b>` is 2 x `inflammable leaves`).
+
 ### Moods (multi-effect buff upkeep)
 
 ```bash
@@ -270,10 +317,12 @@ See [src/KoLibri/README.md](../src/KoLibri/README.md), [lib-api-0.5.md](lib-api-
 If a choice adventure appears during `adventure run`, the run answers it only when the
 choice policy has an answer; otherwise it stops with `stopReason: NeedsDecision` and exit code 4 (not an error). The
 JSON `needsDecision` lists the choice id, title, options and the exact commands to resume. A choice left open
-blocks every page of the game, so always resolve it:
+blocks every page of the game, so always resolve it. `choice pending`, `choice submit` (field `next`) and `needsDecision`
+carry `text`, the plain text of the choice page (scripts, markup and the session hash removed, at most 1,500 characters), for
+riddles such as the Hidden Temple door (choice 580):
 
 ```bash
-kolibri choice pending --role mallbot                  # read only: id, title, options (exit 4 if one is open)
+kolibri choice pending --role mallbot                  # read only: id, title, page text, options (exit 4 if one is open)
 kolibri choice submit --role mallbot --choice ID --option N                       # preview
 kolibri choice submit --role mallbot --choice ID --option N --execute --approval-token TOKEN
 kolibri choice policy list

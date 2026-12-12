@@ -315,8 +315,9 @@ public sealed class CliAdventureFarmTests : IDisposable
 
         Assert.True(code == 0, error + json);
         Assert.Equal("ConditionsSatisfied", json.GetProperty("stopReason").GetString());
-        // fight, choice 1060, fight, fight (3rd bone); the 5th run only notices the goal (the library checks stops after recovery) and spends no adventure.
-        Assert.Equal(5, json.GetProperty("turnsDone").GetInt32());
+        // fight, choice 1060, fight, fight (3rd bone); the 5th pass only notices the goal (the library checks stops after recovery) and spends no
+        // adventure. turnsDone counts the adventures really spent (RunResult.TurnsSpent), not the passes: four, as the counter shows (50 -> 46).
+        Assert.Equal(4, json.GetProperty("turnsDone").GetInt32());
         Assert.Equal(46, farm.Adventures);
         Assert.Equal(3, farm.Bones);
         Assert.Single(farm.Choices);

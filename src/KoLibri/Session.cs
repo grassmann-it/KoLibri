@@ -93,7 +93,15 @@ namespace KoLibri
         /// Read-Lane; alles andere ist eine Aktion und geht durch den <see cref="IActionGuard"/>. Ein erzwungenes
         /// <see cref="RequestLane.Read"/> macht aus einer Aktion keinen Lesezugriff.
         /// </summary>
-        public async Task<Page> GetPageAsync(string path, IReadOnlyDictionary<string, string>? query = null, RequestLane lane = RequestLane.Auto, CancellationToken cancellationToken = default)
+        public Task<Page> GetPageAsync(string path, IReadOnlyDictionary<string, string>? query = null, RequestLane lane = RequestLane.Auto, CancellationToken cancellationToken = default)
+            => GetPageAsync(path, query, lane, cancellationToken, beforeRedirect: null);
+
+        /// <summary>
+        /// Like the public overload; <paramref name="beforeRedirect"/> sees every redirect destination before it is requested and
+        /// throws to refuse it (nothing is sent to that destination). Used by CLI commands that may only reach fixed pages.
+        /// </summary>
+        internal async Task<Page> GetPageAsync(string path, IReadOnlyDictionary<string, string>? query, RequestLane lane,
+            CancellationToken cancellationToken, Action<Uri>? beforeRedirect)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(path);
             var uri = BuildUri(path, query);
@@ -106,10 +114,10 @@ namespace KoLibri
                     Path = target,
                     Binding = BindRequest(HttpMethod.Get, uri)
                 };
-                return await GuardAsync(action, () => SendAsync(HttpMethod.Get, uri, null, lane, cancellationToken), _ => true, cancellationToken)
+                return await GuardAsync(action, () => SendAsync(HttpMethod.Get, uri, null, lane, cancellationToken, beforeRedirect: beforeRedirect), _ => true, cancellationToken)
                     .ConfigureAwait(false);
             }
-            return await SendAsync(HttpMethod.Get, uri, null, lane, cancellationToken).ConfigureAwait(false);
+            return await SendAsync(HttpMethod.Get, uri, null, lane, cancellationToken, beforeRedirect: beforeRedirect).ConfigureAwait(false);
         }
 
         /// <summary>POST; fügt "pwd" automatisch hinzu, wenn es fehlt.</summary>
@@ -402,18 +410,18 @@ namespace KoLibri
         /// reconnect with the stored password, but only read-lane requests are repeated afterwards.
         /// </summary>
         internal async Task<Page> SendAsync(HttpMethod method, Uri uri, IReadOnlyList<KeyValuePair<string, string>>? form, RequestLane lane,
-            CancellationToken cancellationToken, Action? beforeDispatch = null)
+            CancellationToken cancellationToken, Action? beforeDispatch = null, Action<Uri>? beforeRedirect = null)
         {
             ThrowIfDisposed();
             var effective = EffectiveLane(method, uri, lane);
-            var page = await ActAsync(() => SendOnceAsync(method, uri, form, lane, cancellationToken, beforeDispatch)).ConfigureAwait(false);
+            var page = await ActAsync(() => SendOnceAsync(method, uri, form, lane, cancellationToken, beforeDispatch, beforeRedirect)).ConfigureAwait(false);
             if (page.Kind == PageKind.LoginRequired)
             {
                 var expired = Expire();
                 if (effective == RequestLane.Read && Client.Options.MayAutoReconnect && !string.IsNullOrEmpty(_record.Password ?? (await Client.FindRecordAsync(_record.Account.Id.Value, true, cancellationToken).ConfigureAwait(false))?.Password))
                 {
                     await ReconnectAsync(cancellationToken).ConfigureAwait(false);
-                    page = await ActAsync(() => SendOnceAsync(method, uri, form, lane, cancellationToken)).ConfigureAwait(false);
+                    page = await ActAsync(() => SendOnceAsync(method, uri, form, lane, cancellationToken, null, beforeRedirect)).ConfigureAwait(false);
                     if (page.Kind != PageKind.LoginRequired) return Check(page);
                     expired = Expire();
                 }
@@ -431,7 +439,7 @@ namespace KoLibri
         };
 
         private async Task<Page> SendOnceAsync(HttpMethod method, Uri uri, IReadOnlyList<KeyValuePair<string, string>>? form, RequestLane lane,
-            CancellationToken cancellationToken, Action? beforeDispatch = null)
+            CancellationToken cancellationToken, Action? beforeDispatch = null, Action<Uri>? beforeRedirect = null)
         {
             var http = Http; // keep all redirects on one cookie/User-Agent pair
             var current = uri;
@@ -452,6 +460,7 @@ namespace KoLibri
                         return new Page(current, status, string.Empty, PageKind.LoginRequired, DateTimeOffset.UtcNow);
                     if (redirect >= MaxRedirects)
                         throw new KolibriException("KoL exceeded the redirect limit.");
+                    beforeRedirect?.Invoke(destination);
                     current = destination;
                     // A redirect after a POST is followed with GET, like a browser does.
                     currentMethod = HttpMethod.Get;

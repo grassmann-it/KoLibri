@@ -60,7 +60,8 @@ internal static partial class KolibriCli
             kind = state.Kind,
             message = state.Message,
             choiceId = state.Choice?.ChoiceId.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            title = state.Choice?.Title,
+            title = state.Choice?.Title is { } choiceTitle ? PageText.Redact(choiceTitle) : null,
+            text = state.Choice is { } page ? PageText.Plain(page.Page.Html) : null,
             options = state.Choice?.Options.Select(o => new { number = o.Option, text = o.Text }).ToArray(),
             submitCommand = state.Choice is { } c
                 ? $"kolibri choice submit --role {role.ToString().ToLowerInvariant()} --choice {c.ChoiceId} --option <N> --execute --approval-token <token>"

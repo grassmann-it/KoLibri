@@ -103,6 +103,27 @@ public sealed class ChoiceDefaultsTests
         Assert.Contains("555", d.Reason);
     }
 
+    [Theory]
+    [InlineData(329, "Don't Be Alarmed, Now", "Fortune favors the bold -- tame it")]
+    [InlineData(942, "Even Tamer Than Usual", "Tame it!")]
+    public void Free_turtle_choices_from_the_live_run_click_through_by_default_and_stop_on_opt_in(int id, string title, string label)
+    {
+        Assert.True(ChoiceDefaults.Embedded.TryGet(id, out var entry));
+        Assert.True(entry.Turtle);
+        Assert.True(entry.IsLive);
+        Assert.Null(entry.Default);
+        Assert.Equal(label, entry.Options[1].Label);
+
+        var d = ChoiceDefaults.Resolver().Resolve(Ctx(id, title, 1));
+        Assert.Equal(1, d.Option);
+        Assert.Equal(ChoiceDecisionSource.BuiltIn, d.Source);
+        Assert.Contains("turtle", d.Reason);
+
+        var stop = ChoiceDefaults.Resolver(stopOnTurtle: true).Resolve(Ctx(id, title, 1));
+        Assert.Null(stop.Option);
+        Assert.Contains(id.ToString(), stop.Reason);
+    }
+
     [Fact]
     public void Verified_turtle_default_beats_the_first_option()
     {
@@ -291,7 +312,7 @@ public sealed class ChoiceDefaultsTests
         {
             if (o.CostsMeat || o.CostsItem || o.StartsFight || o.Hurts) Assert.False(o.Safe);
         });
-        Assert.Equal(new[] { 1060 }, table.Entries.Where(e => e.IsLive).Select(e => e.Id).ToArray());
+        Assert.Equal(new[] { 329, 942, 1060 }, table.Entries.Where(e => e.IsLive).Select(e => e.Id).ToArray());
     }
 
     [Theory]
