@@ -470,11 +470,12 @@ internal static partial class KolibriCli
         string? fightStop = null;
         var currentRunId = runId;
         var before = await session.Character.GetStatusAsync(refresh: true);
-        // Turns that moved nothing and do not count as turns: free turtle choices (clicked through) and idle runs (NoProgress).
-        var uncountedTurns = 0;
-        var freeTurtleStreak = 0;
+        // The budget is real turns (RunResult.TurnsSpent: the adventure counter minus recovery rests), not loop passes. A pass that
+        // spent none (a free fight, a free turtle choice) is bounded on its own: MaxFreeRuns in a row.
+        var turnsSpent = 0;
+        var freeRuns = 0;
         string? noProgressDetail = null;
-        for (var turn = 1; turn - uncountedTurns <= turnsWanted; turn++)
+        for (var turn = 1; turnsSpent < turnsWanted; turn++)
         {
             if (turn > 1) currentRunId = $"{runId}-{turn}";
             var strategy = new CliCombatStrategy(fightAction, minHpPercent, rules, stopOnTurtle);
@@ -491,6 +492,7 @@ internal static partial class KolibriCli
             });
             recoverySteps.AddRange(result.RecoverySteps);
             recoveryAdventures += result.RecoveryAdventuresSpent;
+            turnsSpent += result.TurnsSpent;
             stopReason = StopReasonName(result, strategy);
             if (result.StopReason == RunStopReason.NeedsCombat) fightStop = stopReason;
             foreach (var encounter in result.Encounters)
@@ -507,20 +509,18 @@ internal static partial class KolibriCli
                 steps.Add(StepDocument(encounter, archived));
             }
             var after = await session.Character.GetStatusAsync(refresh: true);
-            var movedCounter = before.Adventures - after.Adventures - result.RecoveryAdventuresSpent > 0;
-            var chainHadEncounter = result.Encounters.Any(e => e is FightEncounter or FinishedFightEncounter or ChoiceEncounter);
-            var freeTurtle = !movedCounter && result.StopReason == RunStopReason.TurnsDone
-                && result.Encounters.Any(e => e is ChoiceEncounter c && IsTurtleChoice(c));
-            if (result.StopReason == RunStopReason.TurnsDone && !movedCounter && !chainHadEncounter)
+            // Idle = the adventure this run started (not an encounter it finished from before) was no fight and no choice, and the counter,
+            // corrected for recovery rests, did not move at all (a risen counter is not idle).
+            var counterUnchanged = before.Adventures - after.Adventures - result.RecoveryAdventuresSpent == 0;
+            var startedChain = result.StartedAt is { } startedAt ? result.Encounters.Skip(startedAt) : Enumerable.Empty<Encounter>();
+            var chainHadEncounter = startedChain.Any(e => e is FightEncounter or FinishedFightEncounter or ChoiceEncounter);
+            if (result.StopReason == RunStopReason.TurnsDone && result.StartedAt is not null && counterUnchanged && !chainHadEncounter)
             {
                 // adventure.php answered with a page but no turn was used and no fight/choice happened (for example a finished
                 // battlefield): that is not "Complete". The loop stops here instead of repeating forever.
                 stopReason = "NoProgress";
                 noProgressDetail = NoProgressDetail(result);
-                uncountedTurns++;
             }
-            else if (freeTurtle)
-                uncountedTurns++;
             turns.Add(new
             {
                 turn,
@@ -531,25 +531,26 @@ internal static partial class KolibriCli
                 recoveryAdventuresSpent = result.RecoveryAdventuresSpent,
                 adventuresBefore = before.Adventures,
                 adventuresAfter = after.Adventures,
+                turnsSpent = result.TurnsSpent,
                 hp = after.MaxHp > 0 ? $"{after.Hp}/{after.MaxHp}" : null
             });
             if (result.StopReason != RunStopReason.TurnsDone) break;
             if (noProgressDetail is not null) break;
-            if (freeTurtle)
+            if (turnsSpent >= turnsWanted) break;
+            freeRuns = result.TurnsSpent == 0 ? freeRuns + 1 : 0;
+            if (freeRuns > MaxFreeRuns)
             {
-                // A free turtle choice (Turtle Tamer, e.g. 329/942) used no turn: it does not count and is no reason to stop,
-                // but a streak of them is not guessed at either.
-                if (++freeTurtleStreak > MaxFreeTurtleRuns)
-                { loopStop = $"{MaxFreeTurtleRuns} free turtle choices in a row without a turn; stopping instead of looping."; break; }
-                before = after;
-                continue;
+                stopReason = "FreeEncounterLimit";
+                loopStop = $"{MaxFreeRuns} encounters in a row without a turn (free fights or free turtle choices); stopping instead of looping.";
+                break;
             }
-            freeTurtleStreak = 0;
-            if (turn - uncountedTurns == turnsWanted) break;
-            if (!movedCounter && after.Adventures == before.Adventures)
-            { loopStop = "The adventure counter did not change after a completed adventure; stopping instead of guessing."; break; }
             if (after.Adventures <= 0) { loopStop = "No adventures left."; break; }
-            if (DateTimeOffset.UtcNow - loopStarted >= loopDeadline) { loopStop = "The run's time limit was reached."; break; }
+            if (DateTimeOffset.UtcNow - loopStarted >= loopDeadline)
+            {
+                stopReason = "DeadlineReached";
+                loopStop = "The run's time limit was reached.";
+                break;
+            }
             before = after;
         }
 
@@ -575,7 +576,7 @@ internal static partial class KolibriCli
             location,
             role = role.ToString(),
             turnsRequested = turnsWanted,
-            turnsDone = turns.Count - uncountedTurns,
+            turnsDone = turnsSpent,
             recoverySteps = RecoveryDocument(recoverySteps),
             recoveryAdventuresSpent = recoveryAdventures,
             maxRecoveryAdventures,
@@ -596,11 +597,10 @@ internal static partial class KolibriCli
         });
         if (needs is not null || leftover is not null || fightOpen is not null) return 4; // a choice or fight is open: needs the user, not an error
         if (noProgressDetail is not null) return 4; // idle: KoL gave a page but no turn; the script must not keep looping
-        if (loopStop is not null && loopStop.StartsWith("The adventure counter", StringComparison.Ordinal)) return 3;
-        return stopReason is "GatewayStopped" ? 3 : 0;
+        return stopReason is "GatewayStopped" or "FreeEncounterLimit" or "DeadlineReached" ? 3 : 0;
     }
 
-    private const int MaxFreeTurtleRuns = 10;
+    private const int MaxFreeRuns = 10;
 
     /// <summary>A turtle choice (title pattern or marked in the choice table): free for Turtle Tamers, clicked through by default.</summary>
     internal static bool IsTurtleChoice(ChoiceEncounter choice)
@@ -610,7 +610,7 @@ internal static partial class KolibriCli
     private static string NoProgressDetail(RunResult result)
     {
         var last = result.Encounters.LastOrDefault();
-        var title = (last?.Title is { Length: > 0 } t ? t : PageText.Title(last?.Page.Html)) is { Length: > 0 } name ? $"'{name}'" : "an untitled page";
+        var title = (last?.Title is { Length: > 0 } t ? PageText.Redact(t) : PageText.Title(last?.Page.Html)) is { Length: > 0 } name ? $"'{name}'" : "an untitled page";
         var snippet = last is null ? "" : PageText.Plain(last.Page.Html, 160);
         return $"adventure.php answered with {title} but no turn was used (the adventure counter did not change) and no fight or choice happened"
             + (snippet.Length > 0 ? $": {snippet}" : ".")
@@ -655,7 +655,7 @@ internal static partial class KolibriCli
             requestId = (string?)null,
             responseHash = (string?)null,
             abortReason = encounter is BlockedEncounter blocked ? blocked.Reason.ToString() : null,
-            messages = encounter.Title is { } title ? new[] { title } : Array.Empty<string>(),
+            messages = encounter.Title is { } title ? new[] { PageText.Redact(title) } : Array.Empty<string>(),
             requiresRefresh = false,
             complete = encounter is NonCombatEncounter or FinishedFightEncounter,
             monster,

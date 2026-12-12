@@ -61,10 +61,11 @@ public sealed class CliAdventureHardeningTests : IDisposable
     private static string ChoicePage(int id, string title, string text)
         => $"""<html><head><script>var pwd="0123456789abcdef0123456789abcdef";</script></head><body><b>{title}</b><p>{text}</p><form action="choice.php" method="post"><input type="hidden" name="whichchoice" value="{id}"><input type="hidden" name="pwd" value="0123456789abcdef"><input type="submit" name="option" value="1"> <input type="submit" name="option" value="2"></form></body></html>""";
 
-    /// <summary>Adventure sequence by call number: F = fight (costs a turn when it ends), C = the given choice (no turn), N = idle page.</summary>
+    /// <summary>Adventure sequence by call number: F = fight (costs a turn when it ends), f = free fight (no turn), C = the given choice (no turn), N = idle page.</summary>
     private sealed class Script
     {
-        public int Adventures = 50, Calls;
+        public int Adventures = 50, Calls, IdleGain;
+        private bool _freeFight;
 
         public Script(FakeKol kol, string sequence, string? choicePage = null, string? idlePage = null)
         {
@@ -73,9 +74,11 @@ public sealed class CliAdventureHardeningTests : IDisposable
             kol.On("POST adventure.php", (_, _) =>
             {
                 var step = sequence[Math.Min(Calls++, sequence.Length - 1)];
+                _freeFight = step == 'f';
+                if (step == 'N') Adventures += IdleGain;
                 return step switch
                 {
-                    'F' => FakeKol.Redirect("https://www.kingdomofloathing.com/fight.php"),
+                    'F' or 'f' => FakeKol.Redirect("https://www.kingdomofloathing.com/fight.php"),
                     'C' => FakeKol.Redirect("https://www.kingdomofloathing.com/choice.php"),
                     _ => FakeKol.Html(idlePage ?? "<html><head><title>Island War Battlefield</title></head><body><p>There is nobody left to fight here.</p></body></html>")
                 };
@@ -84,7 +87,7 @@ public sealed class CliAdventureHardeningTests : IDisposable
             kol.On("GET choice.php", (_, _) => FakeKol.Html(choicePage ?? ChoicePage(942, "Even Tamer Than Usual", "Tame it!")));
             kol.On("POST fight.php", (_, _) =>
             {
-                Adventures--;
+                if (!_freeFight) Adventures--;
                 return FakeKol.Html("<html><body><!--WINWINWIN--><p>You win the fight!</p></body></html>");
             });
             kol.On("POST choice.php", (_, _) => FakeKol.Html("<html><body><b>Tamed</b><p>It is now a friend.</p></body></html>"));
@@ -161,6 +164,104 @@ public sealed class CliAdventureHardeningTests : IDisposable
     }
 
     [Fact]
+    public async Task A_free_fight_is_no_turn_so_the_next_paid_fight_still_completes_the_single_requested_turn()
+    {
+        var token = await MintTokenAsync();
+        var script = new Script(_kol, "fF");
+
+        var (code, json, error) = await Run("run", "--location", "439", "--max-turns", "1", "--execute", "--approval-token", token);
+
+        Assert.True(code == 0, error + json);
+        Assert.Equal("Complete", json.GetProperty("stopReason").GetString());
+        Assert.Equal(1, json.GetProperty("turnsDone").GetInt32());
+        Assert.Equal(49, script.Adventures);
+        Assert.Equal(2, _kol.Count("POST", "adventure.php"));                           // the free fight did not use up the budget
+        Assert.Equal(2, json.GetProperty("turns").GetArrayLength());
+        Assert.Equal(0, json.GetProperty("turns")[0].GetProperty("turnsSpent").GetInt32());
+    }
+
+    [Fact]
+    public async Task A_series_of_free_encounters_stops_with_its_own_reason_and_a_nonzero_exit()
+    {
+        var token = await MintTokenAsync();
+        var script = new Script(_kol, "f");
+
+        var (code, json, _) = await Run("run", "--location", "439", "--max-turns", "3", "--execute", "--approval-token", token);
+
+        Assert.Equal(3, code);
+        Assert.Equal("FreeEncounterLimit", json.GetProperty("stopReason").GetString());
+        Assert.Equal(0, json.GetProperty("turnsDone").GetInt32());
+        Assert.Equal(50, script.Adventures);
+        Assert.Equal(11, _kol.Count("POST", "adventure.php"));                          // the limit is checked before the 12th start
+        Assert.Contains("without a turn", json.GetProperty("loopStop").GetString());
+    }
+
+    [Fact]
+    public async Task The_time_limit_also_ends_a_series_of_free_turtle_choices()
+    {
+        var token = await MintTokenAsync();
+        var script = new Script(_kol, "C", ChoicePage(942, "Even Tamer Than Usual", "Tame it!"));
+        _kol.On("POST choice.php", (_, _) =>
+        {
+            Thread.Sleep(1200);
+            return FakeKol.Html("<html><body><b>Tamed</b><p>It is now a friend.</p></body></html>");
+        });
+
+        var (code, json, _) = await Run("run", "--location", "439", "--max-turns", "3", "--max-duration-seconds", "1", "--execute", "--approval-token", token);
+
+        Assert.Equal(3, code);
+        Assert.Equal("DeadlineReached", json.GetProperty("stopReason").GetString());
+        Assert.Equal(0, json.GetProperty("turnsDone").GetInt32());
+        Assert.Equal(1, _kol.Count("POST", "adventure.php"));                           // no second start after the deadline
+        Assert.Equal(50, script.Adventures);
+    }
+
+    [Fact]
+    public async Task An_old_open_choice_does_not_hide_an_idle_battlefield()
+    {
+        var token = await MintTokenAsync();
+        _ = new Script(_kol, "N");
+        _kol.On("GET main.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/choice.php"))   // open when the run starts ...
+            .On("GET main.php", "<html><body>quiet</body></html>");                                          // ... nothing afterwards
+
+        var (code, json, _) = await Run("run", "--location", "132", "--max-turns", "1", "--execute", "--approval-token", token);
+
+        Assert.Equal(4, code);
+        Assert.Equal("NoProgress", json.GetProperty("stopReason").GetString());
+        Assert.Equal(0, json.GetProperty("turnsDone").GetInt32());
+        Assert.Contains(_kol.Requests, r => r.Method == "POST" && r.Path == "/choice.php");                  // the old choice was resolved first
+        Assert.Equal(1, _kol.Count("POST", "adventure.php"));
+    }
+
+    [Fact]
+    public async Task A_risen_adventure_counter_is_not_taken_for_an_unchanged_one()
+    {
+        var token = await MintTokenAsync();
+        _ = new Script(_kol, "N") { IdleGain = 1 };
+
+        var (code, json, _) = await Run("run", "--location", "132", "--max-turns", "1", "--execute", "--approval-token", token);
+
+        Assert.NotEqual("NoProgress", json.GetProperty("stopReason").GetString());
+        Assert.Equal(3, code);                                                                              // bounded by the free-run limit instead
+        Assert.Equal("FreeEncounterLimit", json.GetProperty("stopReason").GetString());
+    }
+
+    [Fact]
+    public async Task The_no_progress_detail_hides_a_hash_in_the_page_title()
+    {
+        var token = await MintTokenAsync();
+        _ = new Script(_kol, "N", idlePage: "<html><head><title>Battlefield pwd=ABCDEF12 PHPSESSID=abcdef123456</title></head><body><p>Quiet.</p></body></html>");
+
+        var (code, json, _) = await Run("run", "--location", "132", "--max-turns", "1", "--execute", "--approval-token", token);
+
+        Assert.Equal(4, code);
+        var detail = json.GetProperty("detail").GetString()!;
+        Assert.Contains("Battlefield", detail);
+        Assert.DoesNotContain("ABCDEF12", detail, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("abcdef123456", detail, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task Needs_decision_carries_the_plain_page_text_without_scripts_or_the_session_hash()
     {
         var token = await MintTokenAsync();
@@ -199,6 +300,28 @@ public sealed class CliAdventureHardeningTests : IDisposable
         var next = submit.GetProperty("next");
         Assert.Equal("584", next.GetProperty("choiceId").GetString());
         Assert.Contains("Four buttons.", next.GetProperty("text").GetString());
+    }
+
+    [Theory]
+    [InlineData("pwd=abcd1234 end")]                                              // 8 hex digits: what the session resolver accepts
+    [InlineData("PWD=ABCDEF0123456789 end")]
+    [InlineData("pwdhash=ABCDEF0123456789ABCDEF0123456789 end")]
+    [InlineData("pwd: \"AbCdEf12\" end")]
+    [InlineData("PHPSESSID=abc123def456ghi789 end")]
+    [InlineData("cookie: appserver=s12345678 end")]
+    [InlineData("hash ABCDEF0123456789ABCDEF0123456789 end")]
+    [InlineData("&lt;a href=x?pwd=ABCDEF12&amp;a=1&gt; end")]                     // entity-encoded, decoded before the redaction
+    public void Plain_text_hides_every_hash_and_cookie_form(string text)
+    {
+        var plain = PageText.Plain("<p>door " + text + "</p>");
+        Assert.StartsWith("door", plain);
+        Assert.EndsWith("end", plain);
+        Assert.DoesNotContain("abcd1234", plain, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("ABCDEF", plain, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("abc123def456", plain, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("s12345678", plain, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("a title", PageText.Redact("a title"));
+        Assert.DoesNotContain("ABCDEF12", PageText.Redact("t pwd=ABCDEF12"));
     }
 
     [Fact]
