@@ -536,9 +536,24 @@ internal static partial class KolibriCli
             });
             if (result.StopReason != RunStopReason.TurnsDone) break;
             if (noProgressDetail is not null) break;
+            if (result.TurnsSpent == 0 && result.StartedAt is not null && !chainHadEncounter)
+            {
+                // No turn counted, but also no fight or choice that could have been free: the counter rose (adventures gained, or
+                // spent elsewhere at the same time) or was misread. Counting this as a free run could start many paid adventures.
+                stopReason = "CounterNotMoving";
+                loopStop = "The adventure counter did not go down although no fight or choice happened; stopping instead of guessing.";
+                break;
+            }
             if (turnsSpent >= turnsWanted) break;
+            if (turn >= turnsWanted + MaxFreeRuns)
+            {
+                // Hard cap on adventure.php starts per call, independent of how turns were counted.
+                stopReason = "RunLimit";
+                loopStop = $"Started {turn} adventures for {turnsWanted} requested turns; stopping instead of looping.";
+                break;
+            }
             freeRuns = result.TurnsSpent == 0 ? freeRuns + 1 : 0;
-            if (freeRuns > MaxFreeRuns)
+            if (freeRuns >= MaxFreeRuns)
             {
                 stopReason = "FreeEncounterLimit";
                 loopStop = $"{MaxFreeRuns} encounters in a row without a turn (free fights or free turtle choices); stopping instead of looping.";
@@ -597,7 +612,7 @@ internal static partial class KolibriCli
         });
         if (needs is not null || leftover is not null || fightOpen is not null) return 4; // a choice or fight is open: needs the user, not an error
         if (noProgressDetail is not null) return 4; // idle: KoL gave a page but no turn; the script must not keep looping
-        return stopReason is "GatewayStopped" or "FreeEncounterLimit" or "DeadlineReached" ? 3 : 0;
+        return stopReason is "GatewayStopped" or "FreeEncounterLimit" or "DeadlineReached" or "CounterNotMoving" or "RunLimit" ? 3 : 0;
     }
 
     private const int MaxFreeRuns = 10;

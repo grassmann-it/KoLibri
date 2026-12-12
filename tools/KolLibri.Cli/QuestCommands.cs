@@ -96,7 +96,7 @@ internal static partial class KolibriCli
                 command = $"quest {args[0].ToLowerInvariant()}", executed = true, outcome = "RedirectRefused", redirectFrom = refused.From, redirectTo = refused.To,
                 message = refused.Message, nextCommand = $"kolibri adventure inspect --role {RoleName(ParseRole(GetOption(args, "--role") ?? "main"))}"
             });
-            return 3;
+            return 4; // the first request was sent: the account state is unclear, inspect it
         }
     }
 
@@ -236,7 +236,11 @@ internal static partial class KolibriCli
             if (knobCakes is null) warnings.Add("The Elite Guard Uniform needs a Knob cake; the inventory could not be read, so this is unverified.");
             else if (knobCakes == 0) warnings.Add("The Elite Guard Uniform needs a Knob cake, and there is none in the inventory.");
         }
-        outfitWorn = outfit is not null;
+        // "Worn" means the way in can be used: a Harem disguise without perfume, or an Elite uniform with no Knob cake at all, is refused
+        // before anything is sent. An unreadable cake count stays allowed (warning only).
+        outfitWorn = outfit is not null
+            && !(outfit.Contains("Harem", StringComparison.Ordinal) && !perfume)
+            && !(outfit.Contains("Elite", StringComparison.Ordinal) && knobCakes == 0);
         return new
         {
             outfit, perfumeActive = perfume, knobCakes, accessVia = outfit is null ? null : outfit.Contains("Harem", StringComparison.Ordinal) ? "perfume" : "knob cake",
@@ -293,7 +297,7 @@ internal static partial class KolibriCli
                 WriteJson(new
                 {
                     command = "quest boss", executed = false, role = role.ToString(), kind, outcome = "Refused", prerequisites = checkedPrerequisites,
-                    message = "The throne room needs the Harem Girl Disguise or the Elite Guard Uniform worn. Nothing was sent. Wear one (`outfit --wear ...`) and try again."
+                    message = "The throne room needs the Harem Girl Disguise with the Knob Goblin Perfume effect, or the Elite Guard Uniform with a Knob cake. Nothing was sent. See prerequisites.warnings."
                 });
                 return 3;
             }

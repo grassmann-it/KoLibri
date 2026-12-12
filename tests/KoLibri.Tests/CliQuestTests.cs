@@ -333,7 +333,7 @@ public sealed class CliQuestTests : IDisposable
 
         var (code, json, _) = await RunAsync("quest", "boss", "--kind", "island-war", "--execute", "--approval-token", token);
 
-        Assert.Equal(3, code);
+        Assert.Equal(4, code);
         Assert.Equal("RedirectRefused", json.GetProperty("outcome").GetString());
         Assert.Equal("inv_use.php", json.GetProperty("redirectTo").GetString());
         Assert.Equal(0, _kol.Count("GET", "inv_use.php"));
@@ -360,7 +360,7 @@ public sealed class CliQuestTests : IDisposable
 
         var (code, json, _) = await RunAsync("quest", "council", "--execute", "--approval-token", token);
 
-        Assert.Equal(3, code);
+        Assert.Equal(4, code);
         Assert.Equal("RedirectRefused", json.GetProperty("outcome").GetString());
         Assert.Equal(0, _kol.Count("GET", "fight.php"));
 
@@ -368,7 +368,7 @@ public sealed class CliQuestTests : IDisposable
         _kol.On("GET tiles.php", (_, _) => pages.Count > 0 ? FakeKol.Html(pages.Dequeue()) : FakeKol.Redirect("https://www.kingdomofloathing.com/inv_use.php?whichitem=2"))
             .On("GET inv_use.php", "<html><body>used</body></html>");
         var (code2, json2, _) = await RunAsync("quest", "tiles", "--execute", "--approval-token", token);
-        Assert.Equal(3, code2);
+        Assert.Equal(4, code2);
         Assert.Equal("RedirectRefused", json2.GetProperty("outcome").GetString());
         Assert.Equal(0, _kol.Count("GET", "inv_use.php"));
     }
@@ -446,6 +446,7 @@ public sealed class CliQuestTests : IDisposable
     {
         var token = await MintTokenAsync();
         Wearing("""{"hat":"308","weapon":"310","pants":"309"}""");
+        _kol.On("GET api.php?what=inventory", "{\"4942\":1}");                          // the Elite uniform needs a Knob cake
         _kol.On("GET cobbsknob.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/fight.php")).On("GET fight.php", Won);
 
         var (code, json, _) = await RunAsync("quest", "boss", "--kind", "goblin-king", "--execute", "--approval-token", token);
@@ -453,6 +454,19 @@ public sealed class CliQuestTests : IDisposable
         Assert.Equal(0, code);
         Assert.Equal("Won", json.GetProperty("outcome").GetString());
         Assert.Equal(["GET /cobbsknob.php?action=throneroom", "GET /fight.php"], Sent());
+    }
+
+    [Fact]
+    public async Task Goblin_king_with_the_elite_uniform_but_no_knob_cake_sends_nothing()
+    {
+        var token = await MintTokenAsync();
+        Wearing("""{"hat":"308","weapon":"310","pants":"309"}""");
+
+        var (code, json, _) = await RunAsync("quest", "boss", "--kind", "goblin-king", "--execute", "--approval-token", token);
+
+        Assert.Equal(3, code);
+        Assert.Equal("Refused", json.GetProperty("outcome").GetString());
+        Assert.Equal(0, _kol.Count("GET", "cobbsknob.php"));
     }
 
     [Fact]

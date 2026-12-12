@@ -54,7 +54,9 @@ the run itself started was no fight and no choice and the counter did not move; 
 count as that. Free encounters (free fights, Turtle Tamer choices such as 329 *Don't Be Alarmed, Now* and 942 *Even Tamer Than
 Usual*) use no turn: they are clicked through and not counted (`--stop-on-turtle` still stops at the turtle choices), but at
 most 10 in a row are played; then the run stops with `stopReason: FreeEncounterLimit`. `--max-duration-seconds` is checked
-before every further start, free ones included; reaching it ends the run with `stopReason: DeadlineReached`. Both exit 3.
+before every further start, free ones included; reaching it ends the run with `stopReason: DeadlineReached`. A pass with no turn and no fight or choice (the counter rose or
+could not be read) stops at once with `stopReason: CounterNotMoving`, and no call starts more than `--max-turns` + 10
+adventures (`stopReason: RunLimit`). All of these exit 3.
 `adventure fight --until-end` with no open fight (KoL already ended it) says `No fight is open (already finished?)`,
 sends nothing and exits 0, like `adventure inspect`.
 
@@ -73,7 +75,7 @@ Uniform needs a Knob cake in the inventory; `ready` is true only then).
 Live they need `--execute --approval-token`; the requests are a fixed list (`council.php`, `bigisland.php?action=bossfight`,
 `cobbsknob.php?action=throneroom`, `tiles.php` and `tiles.php?action=jump&whichtile=N`) and nothing else can be sent. KoL's
 redirects are checked too: a boss start may only be followed to `fight.php`, a tile jump to `tiles.php` or `choice.php`, the
-Council nowhere. Anything else ends with `outcome: RedirectRefused` (exit 3) before a request to that target is sent.
+Council nowhere. Anything else ends with `outcome: RedirectRefused` (exit 4: the first request was sent, inspect the account) before a request to that target is sent.
 
 - `quest boss` first reads whether a fight or choice is already open (or the state is unreadable): then it starts nothing and
   sends no fight action (`outcome: AlreadyOpen` / `Unclear`, exit 4). The answer of the boss start is read with the same fight

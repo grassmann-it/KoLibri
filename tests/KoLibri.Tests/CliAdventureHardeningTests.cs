@@ -192,7 +192,7 @@ public sealed class CliAdventureHardeningTests : IDisposable
         Assert.Equal("FreeEncounterLimit", json.GetProperty("stopReason").GetString());
         Assert.Equal(0, json.GetProperty("turnsDone").GetInt32());
         Assert.Equal(50, script.Adventures);
-        Assert.Equal(11, _kol.Count("POST", "adventure.php"));                          // the limit is checked before the 12th start
+        Assert.Equal(10, _kol.Count("POST", "adventure.php"));                          // ten free runs in a row, no 11th start
         Assert.Contains("without a turn", json.GetProperty("loopStop").GetString());
     }
 
@@ -242,8 +242,9 @@ public sealed class CliAdventureHardeningTests : IDisposable
         var (code, json, _) = await Run("run", "--location", "132", "--max-turns", "1", "--execute", "--approval-token", token);
 
         Assert.NotEqual("NoProgress", json.GetProperty("stopReason").GetString());
-        Assert.Equal(3, code);                                                                              // bounded by the free-run limit instead
-        Assert.Equal("FreeEncounterLimit", json.GetProperty("stopReason").GetString());
+        Assert.Equal(3, code);                                                                              // a rising counter is not a free run
+        Assert.Equal("CounterNotMoving", json.GetProperty("stopReason").GetString());
+        Assert.Equal(1, _kol.Count("POST", "adventure.php"));                           // stops right after the first start
     }
 
     [Fact]

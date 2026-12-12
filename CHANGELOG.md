@@ -8,7 +8,7 @@ gained internal hooks the CLI uses: a redirect check for single requests, readin
 - `kolibri quest council|boss|tiles`: visit the Council, start the Island War or Goblin King boss and fight it to the end,
   and solve the Hidden Temple tile puzzle (BANANAS). Previews send nothing; live needs `--execute --approval-token`; the
   requests are a fixed allowlist, every redirect is checked against the step's allowed targets before it is followed
-  (`RedirectRefused`, exit 3), and `tiles` stops at once on `Squish!`. `quest boss` starts nothing while a fight or choice is
+  (`RedirectRefused`, exit 4), and `tiles` stops at once on `Squish!`. `quest boss` starts nothing while a fight or choice is
   already open or unreadable, binds its fight actions to the boss start's answer and the expected boss (`--expect-monster`),
   and exits 4 when the win leaves a choice or fight open. `tiles` accepts only a full 7x9 board with one fully active row and
   a solved page with choice 125; the Goblin King preview checks the Knob cake for the Elite Guard Uniform; stacked loot
@@ -17,7 +17,8 @@ gained internal hooks the CLI uses: a redirect check for single requests, readin
   `Complete`. `turnsDone` and `--max-turns` count adventures really spent, not loop passes (a free fight no longer uses up a
   requested turn; `turnsDone` can be lower than before). Free encounters are capped at 10 in a row (`FreeEncounterLimit`,
   exit 3) and `--max-duration-seconds` is checked before every start (`DeadlineReached`, exit 3; a reached time limit used to
-  report `Complete`). An old open choice resolved at the start no longer hides an idle location.
+  report `Complete`). A pass with no turn and no fight or choice stops at once (`CounterNotMoving`, exit 3), and a call starts at
+  most `--max-turns` + 10 adventures (`RunLimit`, exit 3). An old open choice resolved at the start no longer hides an idle location.
 - Page text in CLI output also hides short and upper-case `pwd`/`pwdhash` values and cookie values, in titles and details too.
 - Turtle choices 329 *Don't Be Alarmed, Now* and 942 *Even Tamer Than Usual* are clicked through by default (they use no
   turn, so they no longer trip the "adventure counter did not change" rule); `--stop-on-turtle` still stops at them.
