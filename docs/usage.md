@@ -48,9 +48,13 @@ See `kolibri adventure run --help` for flag syntax.
 
 A location can be used up (for example a finished Island War battlefield): KoL then answers `adventure.php` with a page that
 uses no turn and shows no fight or choice. `adventure run` stops with `stopReason: NoProgress` (exit 4, `detail` names the
-page) instead of `Complete`, and `turnsDone` counts only real turns, so a script can tell "done" from "nothing to do". Free
-Turtle Tamer choices (329 *Don't Be Alarmed, Now*, 942 *Even Tamer Than Usual*, ...) use no turn: they are clicked through and
-do not count as turns (`--stop-on-turtle` still stops at them).
+page) instead of `Complete`, and `turnsDone` is the number of adventures really spent (the adventure counter, without paid
+rests), which is also what `--max-turns` limits, so a script can tell "done" from "nothing to do". Idle means the adventure
+the run itself started was no fight and no choice and the counter did not move; an old choice the run resolved first does not
+count as that. Free encounters (free fights, Turtle Tamer choices such as 329 *Don't Be Alarmed, Now* and 942 *Even Tamer Than
+Usual*) use no turn: they are clicked through and not counted (`--stop-on-turtle` still stops at the turtle choices), but at
+most 10 in a row are played; then the run stops with `stopReason: FreeEncounterLimit`. `--max-duration-seconds` is checked
+before every further start, free ones included; reaching it ends the run with `stopReason: DeadlineReached`. Both exit 3.
 `adventure fight --until-end` with no open fight (KoL already ended it) says `No fight is open (already finished?)`,
 sends nothing and exits 0, like `adventure inspect`.
 
@@ -64,17 +68,28 @@ kolibri quest tiles --role mallbot --execute --approval-token TOKEN          # H
 ```
 
 Every `quest` command previews without `--execute` (sends nothing; the `goblin-king` preview only reads the status and the
-worn items and warns when the Harem Girl Disguise or Elite Guard Uniform is missing or the Knob Goblin Perfume is not active).
+worn items and warns when the way in is not open: the Harem Girl Disguise needs the Knob Goblin Perfume effect, the Elite Guard
+Uniform needs a Knob cake in the inventory; `ready` is true only then).
 Live they need `--execute --approval-token`; the requests are a fixed list (`council.php`, `bigisland.php?action=bossfight`,
-`cobbsknob.php?action=throneroom`, `tiles.php` and `tiles.php?action=jump&whichtile=N`) and nothing else can be sent.
+`cobbsknob.php?action=throneroom`, `tiles.php` and `tiles.php?action=jump&whichtile=N`) and nothing else can be sent. KoL's
+redirects are checked too: a boss start may only be followed to `fight.php`, a tile jump to `tiles.php` or `choice.php`, the
+Council nowhere. Anything else ends with `outcome: RedirectRefused` (exit 3) before a request to that target is sent.
 
-- `quest boss` reads KoL's end markers on the page it gets (KoL's auto-attack often wins on the first request) and reports
-  `Won`, `Lost`, `Open`, `OpenChoice`, `Ended` or `NoFight`. An open fight is fought to the end with `--fight-action` (default
-  `attack`), `--max-fight-rounds` (30) and `--min-hp-percent` (20); if it stays open the JSON names the command to finish it.
-  Exit 0 won, 3 lost / nothing started / goblin-king refused (no outfit, nothing sent), 4 fight or choice still open.
-- `quest tiles` reads `tiles.php`, takes the active row (`<td class='cell'>`, not `cell greyed`), clicks the tile whose letter
-  is `BANANAS[6 - row]` (bottom row first) and repeats up to 8 times. It stops at once on `Squish!` (exit 3). On *No Visible
-  Means of Support* it succeeds and names `choice submit --choice 125 --option 3` as the next step.
+- `quest boss` first reads whether a fight or choice is already open (or the state is unreadable): then it starts nothing and
+  sends no fight action (`outcome: AlreadyOpen` / `Unclear`, exit 4). The answer of the boss start is read with the same fight
+  parser as `adventure` (KoL's auto-attack often wins on the first request) and reports `Won`, `Lost`, `Open`, `OpenChoice`,
+  `UnexpectedMonster` (an open fight against someone other than the boss is not played; `--expect-monster TEXT` overrides the
+  built-in name, `Wisniewski` / `The Man` / `Goblin King`), `Unclear` or `NoFight`. An open fight on that answer is fought to the
+  end with `--fight-action` (default `attack`), `--max-fight-rounds` (30) and `--min-hp-percent` (20); if it stays open the JSON
+  names the command to finish it. After the fight the state is read again: a win that leaves a choice or fight open exits 4 and
+  names it, an unreadable state gives `openFight: null`. Exit 0 won (nothing open), 3 lost / nothing started / goblin-king
+  refused (no outfit, nothing sent), 4 fight or choice open or unclear.
+- `quest tiles` reads `tiles.php`: seven rows of nine tiles, exactly one row fully active (`<td class='cell'>`, the others
+  `cell greyed`); any other board is not clicked (`Unparsed`, exit 4). It clicks the tile whose letter is `BANANAS[6 - row]`
+  (bottom row first) and repeats up to 8 times. `Squish!` is checked first and stops at once (exit 3). Only a page with the
+  title *No Visible Means of Support* and the open choice 125 counts as solved; it names `choice submit --choice 125 --option 3`
+  as the next step.
+- `quest council` lists items as `acquired` with their stack size (`You acquire <b>2 inflammable leaves</b>` is 2 x `inflammable leaves`).
 
 ### Moods (multi-effect buff upkeep)
 
