@@ -31,10 +31,22 @@ namespace KoLibri
             var snapshot = await _session.ActAsync(() => _session.MallReader.SearchAsync(key, refresh, cancellationToken)).ConfigureAwait(false);
             if (snapshot.IsStale) throw new KolibriException("The mall could not be read just now; only an older copy is available.");
             var name = snapshot.Listings.Select(l => l.ItemName).FirstOrDefault(n => n is not null)
-                       ?? _session.Client.Data.Item(item)?.Name ?? key;
+                       ?? _session.Client.Data.Item(item)?.Name
+                       ?? _session.MallReader.TryGetFallbackItemName(key)
+                       ?? key;
             return ToOffers(key, name, snapshot.Listings.Where(l => l.ItemId == key).ToArray(), snapshot.FetchedAt)
                    ?? new MallOffers(item, name, Array.Empty<MallListing>(), snapshot.FetchedAt);
         }
+
+        internal void RememberFallbackItemName(ItemRef item, string? name)
+        {
+            if (item.Id > 0 && !string.IsNullOrWhiteSpace(name))
+                _session.MallReader.RememberFallbackItemName(item.Id.ToString(CultureInfo.InvariantCulture), name);
+        }
+
+        internal static bool IsUnknownItemNameError(Exception exception)
+            => exception is KolibriException { InnerException: CoreMarkt.MallSearchUnknownItemNameException }
+               or CoreMarkt.MallSearchUnknownItemNameException;
 
         /// <summary>Plant einen Kauf gegen frische Angebote; kein Request an einen Shop.</summary>
         public async Task<PurchaseQuote> QuoteAsync(PurchaseOrder order, CancellationToken cancellationToken = default)
@@ -394,7 +406,10 @@ namespace KoLibri
             var listings = await _session.ActAsync(() => _session.MallReader.FetchOwnShopAsync(refresh, cancellationToken)).ConfigureAwait(false);
             return listings
                 .Select(l => int.TryParse(l.ItemId, NumberStyles.None, CultureInfo.InvariantCulture, out var id)
-                    ? new ShopListing(id, l.DisplayName ?? _session.Client.Data.Item(id)?.Name ?? l.ItemId, l.Quantity, l.Price, l.PurchaseLimit ?? 0)
+                    ? new ShopListing(
+                        id,
+                        !string.IsNullOrWhiteSpace(l.DisplayName) ? l.DisplayName.Trim() : _session.Client.Data.Item(id)?.Name ?? l.ItemId,
+                        l.Quantity, l.Price, l.PurchaseLimit ?? 0)
                     : null)
                 .OfType<ShopListing>()
                 .ToArray();

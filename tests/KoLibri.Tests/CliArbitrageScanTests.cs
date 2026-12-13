@@ -843,4 +843,171 @@ public sealed class CliArbitrageScanTests : IDisposable
         Assert.Contains("MeatReserve", highStep.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()));
         Assert.Equal(0, MallBuyPostCount());
     }
+
+    [Fact]
+    public async Task Scan_skips_unknown_item_name_continues_scanning_and_never_buys_skipped_item()
+    {
+        // 3-item universe: 10881 (known, qualifying hit), 12455 (missing from item data & no shop name -> skipped),
+        // 6016 (known, above max ratio -> scanned, not a hit).
+        var wl = Path.Combine(_state, "wl-unknown.txt");
+        File.WriteAllText(wl, "12455\n");
+
+        _kol.On("GET backoffice.php", ShopHtml(
+                (10881, "11-leaf clover", 200_000, 2),
+                (6016, "orcish rubber", 200_000, 1)))
+            .On("POST mall.php", (_, form) =>
+            {
+                var parsed = HttpUtility.ParseQueryString(form);
+                var query = parsed["pudnuggler"] ?? "";
+                if (query.Contains("11-leaf clover", StringComparison.OrdinalIgnoreCase))
+                    return FakeKol.Html(MallPage((10881, "11-leaf clover", [MallRow(10881, SellerA, "Crazy Gordon", 40_000, 2)])));
+                if (query.Contains("orcish rubber", StringComparison.OrdinalIgnoreCase))
+                    return FakeKol.Html(MallPage((6016, "orcish rubber", [MallRow(6016, SellerB, "Other Shop", 90_000, 2)])));
+                throw new InvalidOperationException($"Unexpected mall search term: {query}");
+            })
+            .On("GET item/10881", RecentPricegunHtml("11-leaf clover", 10, 100_000))
+            .On("GET item/6016", RecentPricegunHtml("orcish rubber", 10, 100_000));
+        WireSuccessfulMallBuy();
+
+        // Read-only scan: 2 scanned items, 1 skipped (12455), Exit 0
+        var (scanCode, scanJson, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--watchlist", wl);
+        Assert.Equal(0, scanCode);
+        Assert.Equal(3, scanJson.GetProperty("universeCount").GetInt32());
+        Assert.Equal([10881, 6016], scanJson.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("itemId").GetInt32()).ToArray());
+        var skippedEntry = Assert.Single(scanJson.GetProperty("skipped").EnumerateArray());
+        Assert.Equal(12455, skippedEntry.GetProperty("itemId").GetInt32());
+        Assert.Equal("name unknown", skippedEntry.GetProperty("reason").GetString());
+        var hit = Assert.Single(scanJson.GetProperty("hits").EnumerateArray());
+        Assert.Equal(10881, hit.GetProperty("itemId").GetInt32());
+
+        // --auto-buy preview: lists skipped item and never previews it
+        var (prevCode, prevJson, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--watchlist", wl, "--auto-buy");
+        Assert.Equal(0, prevCode);
+        Assert.Equal(12455, Assert.Single(prevJson.GetProperty("skipped").EnumerateArray()).GetProperty("itemId").GetInt32());
+        Assert.Equal([10881], prevJson.GetProperty("previews").EnumerateArray().Select(p => p.GetProperty("itemId").GetInt32()).ToArray());
+        Assert.Equal(0, MallBuyPostCount());
+
+        // --auto-buy --execute: buys only the qualifying known item (10881) and never buys skipped item 12455
+        var token = await MintTokenAsync();
+        var (execCode, execJson, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--watchlist", wl,
+            "--auto-buy", "--execute", "--approval-token", token);
+        Assert.Equal(0, execCode);
+        Assert.Equal(3, execJson.GetProperty("universeCount").GetInt32());
+        Assert.Equal(2, execJson.GetProperty("items").GetArrayLength());
+        Assert.Equal(12455, Assert.Single(execJson.GetProperty("skipped").EnumerateArray()).GetProperty("itemId").GetInt32());
+        Assert.Equal(2, execJson.GetProperty("unitsBought").GetInt32());
+        Assert.Equal([10881], execJson.GetProperty("purchases").EnumerateArray().Select(p => p.GetProperty("itemId").GetInt32()).ToArray());
+        Assert.Equal(1, MallBuyPostCount());
+        Assert.DoesNotContain(_kol.Requests, r => r.Path == "mallstore.php" && r.Form.Contains("12455", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Scan_uses_own_shop_display_name_fallback_for_item_missing_from_item_data()
+    {
+        // Item 12455 is NOT in KoLmafia item data, but its display name IS present in mallbot's own shop.
+        // Scan, preview, and execute must all search using that fallback name and NOT skip item 12455.
+        var mallSearchTerms = new List<string>();
+        _kol.On("GET backoffice.php", ShopHtml((12455, "brand new gizmo", 200_000, 1)))
+            .On("POST mall.php", (_, form) =>
+            {
+                var parsed = HttpUtility.ParseQueryString(form);
+                var query = parsed["pudnuggler"] ?? "";
+                mallSearchTerms.Add(query);
+                Assert.Equal("\"brand new gizmo\"", query);
+                return FakeKol.Html(MallPage((12455, "brand new gizmo", [MallRow(12455, SellerA, "Crazy Gordon", 40_000, 2)])));
+            })
+            .On("GET item/12455", RecentPricegunHtml("brand new gizmo", 10, 100_000));
+        WireSuccessfulMallBuy();
+
+        var (scanCode, scanJson, _, _) = await Cli("--experimental", "arbitrage", "scan", "--role", "mallbot");
+        Assert.Equal(0, scanCode);
+        Assert.Equal(1, scanJson.GetProperty("universeCount").GetInt32());
+        Assert.Empty(scanJson.GetProperty("skipped").EnumerateArray());
+        var scannedItem = Assert.Single(scanJson.GetProperty("items").EnumerateArray());
+        Assert.Equal(12455, scannedItem.GetProperty("itemId").GetInt32());
+        Assert.Equal("brand new gizmo", scannedItem.GetProperty("name").GetString());
+        Assert.Single(scanJson.GetProperty("hits").EnumerateArray());
+        Assert.NotEmpty(mallSearchTerms);
+
+        // --auto-buy preview and --execute also succeed using the own-shop fallback name on re-quote
+        var (prevCode, prevJson, _, _) = await Cli("--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy");
+        Assert.Equal(0, prevCode);
+        Assert.Empty(prevJson.GetProperty("skipped").EnumerateArray());
+        Assert.Equal(2, Assert.Single(prevJson.GetProperty("previews").EnumerateArray()).GetProperty("previewedUnits").GetInt32());
+
+        var token = await MintTokenAsync();
+        var (execCode, execJson, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", token);
+        Assert.Equal(0, execCode);
+        Assert.Empty(execJson.GetProperty("skipped").EnumerateArray());
+        Assert.Equal(2, execJson.GetProperty("unitsBought").GetInt32());
+        Assert.Equal(1, MallBuyPostCount());
+    }
+
+    [Fact]
+    public async Task Scan_with_only_unknown_items_returns_exit_0_and_never_buys()
+    {
+        // Own shop row has an empty <b></b> name for unknown item 12455 -> must be skipped, not searched as "12455".
+        _kol.On("GET backoffice.php", ShopHtml((12455, "", 200_000, 1)));
+        WireSuccessfulMallBuy();
+
+        var (prevCode, prevJson, _, _) = await Cli("--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy");
+        Assert.Equal(0, prevCode);
+        Assert.Equal(1, prevJson.GetProperty("universeCount").GetInt32());
+        Assert.Empty(prevJson.GetProperty("items").EnumerateArray());
+        Assert.Empty(prevJson.GetProperty("hits").EnumerateArray());
+        var prevSkip = Assert.Single(prevJson.GetProperty("skipped").EnumerateArray());
+        Assert.Equal(12455, prevSkip.GetProperty("itemId").GetInt32());
+        Assert.Equal("name unknown", prevSkip.GetProperty("reason").GetString());
+        Assert.Equal(0, _kol.Count("POST", "mall.php"));
+
+        var token = await MintTokenAsync();
+        var (execCode, execJson, _, _) = await Cli(
+            "--experimental", "arbitrage", "scan", "--role", "mallbot", "--auto-buy", "--execute", "--approval-token", token);
+        Assert.Equal(0, execCode);
+        Assert.Equal(0, execJson.GetProperty("unitsBought").GetInt32());
+        Assert.Equal(12455, Assert.Single(execJson.GetProperty("skipped").EnumerateArray()).GetProperty("itemId").GetInt32());
+        Assert.Equal(0, _kol.Count("POST", "mall.php"));
+        Assert.Equal(0, MallBuyPostCount());
+    }
+
+    [Fact]
+    public async Task Single_item_commands_remain_strict_for_unknown_item_id()
+    {
+        var (planCode, _, _, planErr) = await Cli("--experimental", "arbitrage", "plan", "--role", "mallbot", "--item", "12455");
+        Assert.Equal(1, planCode);
+        Assert.Contains("Item id 12455 cannot be searched in the mall", planErr);
+        Assert.Equal(0, _kol.Count("POST", "mall.php"));
+
+        var (buyCode, _, _, buyErr) = await Cli("--experimental", "arbitrage", "buy", "--role", "mallbot", "--item", "12455");
+        Assert.Equal(1, buyCode);
+        Assert.Contains("Item id 12455 cannot be searched in the mall", buyErr);
+        Assert.Equal(0, _kol.Count("POST", "mall.php"));
+
+        var (mallCode, _, _, mallErr) = await Cli("mall", "--role", "mallbot", "--item", "12455");
+        Assert.Equal(1, mallCode);
+        Assert.Contains("Item id 12455 cannot be searched in the mall", mallErr);
+        Assert.Equal(0, _kol.Count("POST", "mall.php"));
+    }
+
+    [Fact]
+    public async Task Scan_does_not_swallow_real_mall_parse_errors_or_http_errors()
+    {
+        // Real mall-page MallSearchParseException (unrecognized markup) must still abort the scan with Exit 1.
+        _kol.On("GET backoffice.php", ShopHtml((10881, "11-leaf clover", 200_000, 1)))
+            .On("POST mall.php", "<html><body>Unexpected mall markup</body></html>");
+
+        var (parseCode, _, _, parseErr) = await Cli("--experimental", "arbitrage", "scan", "--role", "mallbot");
+        Assert.Equal(1, parseCode);
+        Assert.Contains("not a search result page", parseErr);
+
+        // HTTP 500 error from mall.php must also abort the scan with Exit 1.
+        _kol.On("POST mall.php", (_, _) => FakeKol.Html("<html>Server error</html>", HttpStatusCode.InternalServerError));
+
+        var (httpCode, _, _, _) = await Cli("--experimental", "arbitrage", "scan", "--role", "mallbot");
+        Assert.Equal(1, httpCode);
+    }
 }

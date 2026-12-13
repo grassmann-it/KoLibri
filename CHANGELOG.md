@@ -30,6 +30,10 @@ gained internal hooks the CLI uses: a redirect check for single requests, readin
 - `choice pending`, `choice submit` (`next`) and `adventure run` (`needsDecision`) show `text`, the plain text of the choice page.
 - `adventure fight --until-end` with no open fight reports `No fight is open (already finished?)` (outcome `NoFight`, exit 0
   like `adventure inspect`) instead of `Unknown`.
+- `arbitrage scan`: uses already-loaded own-shop display names as a fallback when an item id is missing from KoLmafia item data,
+  and skips items whose name still remains unknown instead of aborting the whole scan. Skipped items are listed under
+  `skipped` (`[{itemId, reason: "name unknown"}]`), never bought by `--auto-buy --execute`, and single calls
+  (`mall --item`, `arbitrage plan|buy`) as well as non-unknown-name errors remain strict.
 
 ## 0.5.0 - Early Alpha
 

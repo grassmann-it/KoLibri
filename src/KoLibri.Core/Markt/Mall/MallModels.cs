@@ -70,7 +70,13 @@ public sealed record MallSearchPage(
 }
 
 /// <summary>The mall page did not look like anything the parser knows.</summary>
-public sealed class MallSearchParseException(string message) : Exception(message);
+public class MallSearchParseException(string message) : Exception(message);
+
+/// <summary>A numeric item id could not be searched in the mall because its item name is unknown.</summary>
+public sealed class MallSearchUnknownItemNameException(string itemId, string message) : MallSearchParseException(message)
+{
+    public string ItemId { get; } = itemId;
+}
 
 public sealed record MallSnapshot(
     string ItemId,
@@ -202,6 +208,7 @@ public sealed class KoLMallReadClient : IMallReadClient
     private readonly object _cacheGate = new();
     private readonly ConcurrentDictionary<string, Lazy<Task<MallSearchPage>>> _inflight = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<OwnShopListing> _ownShopCache = [];
+    private readonly Dictionary<string, string> _fallbackItemNames = new(StringComparer.Ordinal);
     private Lazy<Task<IReadOnlyList<OwnShopListing>>>? _ownShopInflight;
     private DateTimeOffset? _lastRequest;
     private DateTimeOffset? _ownShopFetchedAt;
@@ -644,13 +651,47 @@ public sealed class KoLMallReadClient : IMallReadClient
                 || !int.TryParse(quantity.Groups["quantity"].Value, out var parsedQuantity)) continue;
             var limit = OwnLimit.Match(row);
             int? parsedLimit = limit.Success && int.TryParse(limit.Groups["limit"].Value, out var limitValue) ? limitValue : null;
-            var name = OwnName.Match(row).Success ? WebUtility.HtmlDecode(OwnName.Match(row).Groups["name"].Value).Trim() : null;
+            var nameMatch = OwnName.Match(row);
+            var rawName = nameMatch.Success ? WebUtility.HtmlDecode(nameMatch.Groups["name"].Value).Trim() : null;
+            var name = string.IsNullOrWhiteSpace(rawName) ? null : rawName;
             result.Add(new OwnShopListing(item.Groups["item"].Value, parsedPrice, Math.Max(1, parsedQuantity), parsedLimit, DateTimeOffset.UtcNow, name));
         }
         return result;
     }
 
     private static string StripTags(string value) => WebUtility.HtmlDecode(Regex.Replace(value, "<[^>]+>", " "));
+
+    internal void RememberFallbackItemName(string itemId, string? name)
+    {
+        if (string.IsNullOrWhiteSpace(itemId) || string.IsNullOrWhiteSpace(name)) return;
+        var bareId = itemId.Trim();
+        var trimmedName = name.Trim();
+        if (bareId.Length == 0 || string.Equals(trimmedName, bareId, StringComparison.Ordinal)) return;
+        lock (_cacheGate)
+            _fallbackItemNames[bareId] = trimmedName;
+    }
+
+    internal string? TryGetFallbackItemName(string itemId)
+    {
+        var bareId = itemId.Trim();
+        if (bareId.Length == 0) return null;
+        lock (_cacheGate)
+        {
+            if (_fallbackItemNames.TryGetValue(bareId, out var remembered)
+                && !string.IsNullOrWhiteSpace(remembered)
+                && !string.Equals(remembered, bareId, StringComparison.Ordinal))
+                return remembered;
+
+            foreach (var listing in _ownShopCache)
+            {
+                if (string.Equals(listing.ItemId, bareId, StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(listing.DisplayName)
+                    && !string.Equals(listing.DisplayName.Trim(), bareId, StringComparison.Ordinal))
+                    return listing.DisplayName.Trim();
+            }
+        }
+        return null;
+    }
 
     /// <summary>
     /// KoL's mall search is name based: posting a bare number searches for the
@@ -664,7 +705,10 @@ public sealed class KoLMallReadClient : IMallReadClient
         if (bare.Length == 0 || !bare.All(char.IsDigit)) return term;
         var name = _itemNameResolver?.Invoke(bare);
         if (string.IsNullOrWhiteSpace(name))
-            throw new MallSearchParseException(
+            name = TryGetFallbackItemName(bare);
+        if (string.IsNullOrWhiteSpace(name))
+            throw new MallSearchUnknownItemNameException(
+                bare,
                 $"Item id {bare} cannot be searched in the mall: its name is unknown (item data missing). Search by item name instead.");
         return "\"" + name.Trim() + "\"";
     }

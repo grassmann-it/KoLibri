@@ -225,9 +225,15 @@ public sealed class ArbitrageScannerTests
         Assert.Equal([10881, 6016, 42], ids);
 
         var merged = ArbitrageScanner.MergeUniverse(
-            [new ShopListing(10881, "11-leaf clover", 3, 50_000, 0), new ShopListing(99, "Thing", 1, 1000, 0)],
+            [
+                new ShopListing(10881, "11-leaf clover", 3, 50_000, 0),
+                new ShopListing(99, "Thing", 1, 1000, 0),
+                new ShopListing(12455, "12455", 1, 50_000, 0)
+            ],
             ids);
-        Assert.Equal([10881, 99, 6016, 42], merged.Select(u => u.ItemId).ToArray());
+        Assert.Equal([10881, 99, 12455, 6016, 42], merged.Select(u => u.ItemId).ToArray());
+        Assert.Equal("11-leaf clover", merged.Single(u => u.ItemId == 10881).Name);
+        Assert.Null(merged.Single(u => u.ItemId == 12455).Name);
 
         Assert.Throws<ArgumentException>(() => ArbitrageWatchlist.Parse(["10881", "not-a-number"]));
         Assert.Throws<ArgumentException>(() => ArbitrageWatchlist.Parse(["0"]));
