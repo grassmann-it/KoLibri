@@ -581,7 +581,7 @@ namespace KoLibri
         public int MaxRecoveryAdventures { get; init; }
     }
 
-    public enum StopConditionKind { HpBelowPercent, MpBelowPercent, AdventuresAtMost, ItemCountAtLeast, EffectMissing, MeatAtMost, MonsterSeen, EncounterTitle, TurtleEncounter }
+    public enum StopConditionKind { HpBelowPercent, MpBelowPercent, AdventuresAtMost, ItemCountAtLeast, EffectMissing, MeatAtMost, MonsterSeen, EncounterTitle, TurtleEncounter, ItemStalled }
 
     public sealed record StopCondition(StopConditionKind Kind, int Value, int? Id = null)
     {
@@ -591,6 +591,8 @@ namespace KoLibri
         public static StopCondition MpBelowPercent(int percent) => new(StopConditionKind.MpBelowPercent, percent);
         public static StopCondition AdventuresAtMost(int adventures) => new(StopConditionKind.AdventuresAtMost, adventures);
         public static StopCondition ItemCountAtLeast(ItemRef item, int count) => new(StopConditionKind.ItemCountAtLeast, count, item.Id);
+        /// <summary>Stoppt, wenn die Anzahl des Items über turnsWithoutGain gespielte Züge nicht gestiegen ist.</summary>
+        public static StopCondition ItemStalled(ItemRef item, int turnsWithoutGain) => throw new NotImplementedException();
         public static StopCondition EffectMissing(int effectId) => new(StopConditionKind.EffectMissing, 0, effectId);
         /// <summary>Stoppt nach dem Zug, in dem ein Kampf gegen dieses Monster vorkam.</summary>
         public static StopCondition MonsterSeen(string name) => throw new NotImplementedException();

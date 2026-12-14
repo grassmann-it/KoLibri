@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `StopCondition.ItemStalled(item, turnsWithoutGain)` (`StopConditionKind.ItemStalled`): stops an adventure run when the
+  item count does not increase for N played turns (`stopReason: ItemStalled`, exit 0, detail with item, count and turns).
+  Available in the CLI via `--stop-when-item-stalls ITEM:N` or `--stop-item ITEM:TARGET --stall-turns N` (also in
+  `--conditions-file` and MCP `kol_adventure_run_execute` `conditions` with `kind: "ItemStalled"`).
 - `adventure run` (`ChoiceDefaults.Resolver`) now automatically clicks single-option leave choices (such as Hidden City
   shrines 781/783/785/787 showing only option 6 "Step away from the altar" after inserting a stone sphere, or other
   single-option "Leave"/"Walk away" choices without costs), records them in `autoChoices`, and accepts `place.php` as a

@@ -49,3 +49,5 @@ KoLibri.StatValue.Buffed.get -> int
 KoLibri.StatValue.Buffed.init -> void
 KoLibri.StatValue.StatValue() -> void
 KoLibri.StatValue.StatValue(int Buffed, int Base) -> void
+KoLibri.StopConditionKind.ItemStalled = 9 -> KoLibri.StopConditionKind
+static KoLibri.StopCondition.ItemStalled(KoLibri.ItemRef item, int turnsWithoutGain) -> KoLibri.StopCondition!

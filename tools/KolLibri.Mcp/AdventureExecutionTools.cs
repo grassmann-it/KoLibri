@@ -206,10 +206,12 @@ public partial class KolibriMcpServer
             var target = int.TryParse(Text("target"), out var t) ? Math.Max(0, t) : 0;
             if (kind is "itemcount" && op is "" or "atleast" && int.TryParse(Text("key"), out var item) && item > 0)
                 result.Add(StopCondition.ItemCountAtLeast(item, target));
+            else if (kind is "itemstalled" && op is "" or "atleast" or "turns" && int.TryParse(Text("key"), out var stalledItem) && stalledItem > 0 && target >= 1)
+                result.Add(StopCondition.ItemStalled(stalledItem, target));
             else if (kind is "adventuresremaining" or "turnsremaining" && op is "atmost")
                 result.Add(StopCondition.AdventuresAtMost(target));
             else
-                throw new McpInvalidParamsException($"Condition {c.GetRawText()} is not supported in KoLibri 0.5 (supported: ItemCount AtLeast with an item id, AdventuresRemaining AtMost). Nothing was sent.");
+                throw new McpInvalidParamsException($"Condition {c.GetRawText()} is not supported in KoLibri 0.5 (supported: ItemCount AtLeast with an item id, ItemStalled with an item id and target >= 1, AdventuresRemaining AtMost). Nothing was sent.");
         }
         return result;
     }

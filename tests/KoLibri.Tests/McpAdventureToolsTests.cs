@@ -377,4 +377,18 @@ public sealed class McpAdventureToolsTests : IDisposable
         Assert.False(run.GetProperty("executed").GetBoolean());
         Assert.Equal(0, ledger.UsedToday(grants.FindByToken(McpRequestContext.Token)!.Id, Rights.Adventure));
     }
+
+    [Fact]
+    public async Task Live_run_supports_item_stalled_condition()
+    {
+        FightThenWin();
+
+        var stalled = Structured(await Call("kol_adventure_run_execute", """
+            {"locationId":"439","runId":"stall-1","execute":true,"approvalToken":"t","fightActions":"attack",
+             "conditions":[{"kind":"ItemStalled","key":"12051","target":1}]}
+            """));
+
+        Assert.True(stalled.GetProperty("executed").GetBoolean());
+        Assert.Equal("ItemStalled", stalled.GetProperty("stopReason").GetString());
+    }
 }

@@ -167,8 +167,8 @@ internal static partial class KolibriCli
         return policies.Count == 0 ? RecoveryPolicies.None : policies.Count == 1 ? policies[0] : RecoveryPolicies.Combine(policies.ToArray());
     }
 
-    /// <summary>--stop-item ID|NAME:N, --stop-monster NAME, --stop-title REGEX, --stop-on-turtle.</summary>
-    internal static IReadOnlyList<StopCondition> BuildFarmStops(string[] args, GameData data)
+    /// <summary>--stop-item ID|NAME:N, --stop-when-item-stalls ID|NAME:N, --stall-turns N, --stop-monster NAME, --stop-title REGEX, --stop-on-turtle.</summary>
+    internal static IReadOnlyList<StopCondition> BuildFarmStops(string[] args, GameData data, IEnumerable<StopCondition>? fileConditions = null)
     {
         var result = new List<StopCondition>();
         foreach (var text in GetOptions(args, "--stop-item"))
@@ -177,6 +177,29 @@ internal static partial class KolibriCli
             if (separator <= 0 || !int.TryParse(text[(separator + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var count) || count < 1)
                 throw new ArgumentException("--stop-item expects ID|NAME:COUNT (for example knucklebone:200). Nothing was sent.");
             result.Add(StopCondition.ItemCountAtLeast(new ItemRef(ParseItemRef(text[..separator], data, "--stop-item")), count));
+        }
+        foreach (var text in GetOptions(args, "--stop-when-item-stalls"))
+        {
+            var separator = text.LastIndexOf(':');
+            if (separator <= 0 || !int.TryParse(text[(separator + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var turns) || turns < 1)
+                throw new ArgumentException("--stop-when-item-stalls expects ID|NAME:TURNS with TURNS >= 1 (for example 12051:15). Nothing was sent.");
+            result.Add(StopCondition.ItemStalled(new ItemRef(ParseItemRef(text[..separator], data, "--stop-when-item-stalls")), turns));
+        }
+        if (StrictOptions.Value(args, "--stall-turns") is { } stallText)
+        {
+            if (!int.TryParse(stallText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var stallTurns) || stallTurns < 1)
+                throw new ArgumentException("--stall-turns expects a whole number >= 1. Nothing was sent.");
+            var itemTargets = result.Concat(fileConditions ?? Array.Empty<StopCondition>())
+                .Where(c => c.Kind == StopConditionKind.ItemCountAtLeast && c.Id is > 0)
+                .Select(c => c.Id!.Value)
+                .Distinct()
+                .ToArray();
+            if (itemTargets.Length == 0)
+                throw new ArgumentException("--stall-turns requires at least one --stop-item (or use --stop-when-item-stalls ITEM:N). Nothing was sent.");
+            var alreadyStalled = result.Where(c => c.Kind == StopConditionKind.ItemStalled && c.Id is > 0).Select(c => c.Id!.Value).ToHashSet();
+            foreach (var itemId in itemTargets)
+                if (!alreadyStalled.Contains(itemId))
+                    result.Add(StopCondition.ItemStalled(new ItemRef(itemId), stallTurns));
         }
         foreach (var name in GetOptions(args, "--stop-monster"))
         {
@@ -214,11 +237,12 @@ internal static partial class KolibriCli
         }
     }
 
-    /// <summary>The stop conditions the run used (--conditions-file, --stop-item, --stop-monster, --stop-title, --stop-on-turtle).</summary>
+    /// <summary>The stop conditions the run used (--conditions-file, --stop-item, --stop-when-item-stalls, --stall-turns, --stop-monster, --stop-title, --stop-on-turtle).</summary>
     internal static object[] ConditionsDocument(IEnumerable<StopCondition> conditions, GameData data)
         => conditions.Select(c => c.Kind switch
         {
             StopConditionKind.ItemCountAtLeast => (object)new { kind = c.Kind.ToString(), itemId = c.Id, item = c.Id is { } id ? data.Item(new ItemRef(id))?.Name : null, count = c.Value },
+            StopConditionKind.ItemStalled => new { kind = c.Kind.ToString(), itemId = c.Id, item = c.Id is { } id ? data.Item(new ItemRef(id))?.Name : null, stallTurns = c.Value },
             StopConditionKind.MonsterSeen => new { kind = c.Kind.ToString(), monster = c.Pattern },
             StopConditionKind.EncounterTitle => new { kind = c.Kind.ToString(), pattern = c.Pattern },
             StopConditionKind.EffectMissing => new { kind = c.Kind.ToString(), effectId = c.Id },
@@ -295,10 +319,12 @@ internal static partial class KolibriCli
             var key = Text("key");
             if (kind is "itemcount" && op is "" or "atleast" && int.TryParse(key, out var item) && item > 0)
                 result.Add(StopCondition.ItemCountAtLeast(item, target));
+            else if (kind is "itemstalled" && op is "" or "atleast" or "turns" && int.TryParse(key, out var stalledItem) && stalledItem > 0 && target >= 1)
+                result.Add(StopCondition.ItemStalled(stalledItem, target));
             else if (kind is "adventuresremaining" or "turnsremaining" && op is "atmost")
                 result.Add(StopCondition.AdventuresAtMost(target));
             else
-                throw new ArgumentException($"Condition {c.GetRawText()} is not supported in KoLibri 0.5 (supported: ItemCount AtLeast with an item id, AdventuresRemaining AtMost). Nothing was sent.");
+                throw new ArgumentException($"Condition {c.GetRawText()} is not supported in KoLibri 0.5 (supported: ItemCount AtLeast with an item id, ItemStalled with an item id and target >= 1, AdventuresRemaining AtMost). Nothing was sent.");
         }
         return result;
     }
@@ -341,7 +367,7 @@ internal static partial class KolibriCli
             throw new ArgumentException("Adventure preview aliases do not accept --execute. Use 'adventure run' to execute.");
         var positional = StrictOptions.Only(args,
             [.. ContinueValueOptions, "--location", "--adventure", "--snarfblat", "--role", "--run-id",
-                "--approval-token", "--fight-action", "--choice-action", "--upkeep", "--stop-item", "--stop-monster", "--stop-title"],
+                "--approval-token", "--fight-action", "--choice-action", "--upkeep", "--stop-item", "--stop-when-item-stalls", "--stop-monster", "--stop-title"],
             ["--execute", "--no-auto-fight", "--stop-on-turtle", "--no-choice-defaults", "--mood"], allowPositional: true);
         var hasMoodFlag = HasFlag(args, "--mood");
         var moodProfileOption = StrictOptions.Value(args, "--mood-profile");
@@ -377,7 +403,8 @@ internal static partial class KolibriCli
 
         await using var client = CreateClient(env);
         var data = client.Data;
-        var stopWhen = ReadStopConditions(conditions).Concat(BuildFarmStops(args, data)).ToArray();
+        var fileStops = ReadStopConditions(conditions);
+        var stopWhen = fileStops.Concat(BuildFarmStops(args, data, fileStops)).ToArray();
         var recovery = BuildRecovery(args, data);
         MoodProfile? moodProfile = null;
         var maxRecoveryStepsPerTurn = 5;
@@ -438,7 +465,9 @@ internal static partial class KolibriCli
 
         var loopStarted = DateTimeOffset.UtcNow;
         var recoveryAdventures = 0;
-        StopCondition[] runStops = minHpPercent > 0 ? [.. stopWhen, StopCondition.HpBelowPercent(minHpPercent)] : stopWhen;
+        var itemStallConditions = stopWhen.Where(c => c.Kind == StopConditionKind.ItemStalled && c.Id is > 0 && c.Value >= 1).ToArray();
+        var perTurnBaseStops = stopWhen.Where(c => c.Kind != StopConditionKind.ItemStalled).ToArray();
+        StopCondition[] runStops = minHpPercent > 0 ? [.. perTurnBaseStops, StopCondition.HpBelowPercent(minHpPercent)] : perTurnBaseStops;
         // The 0.4 policy file keeps its per-choice defaults; the built-in table (ChoiceDefaults) is the fallback for choices it does not know.
         var config = ChoicePolicyStore(env, client.Options.StateDirectory).Load();
         var configured = MergeChoiceOptions(config, choiceTable);
@@ -473,11 +502,15 @@ internal static partial class KolibriCli
         string? fightStop = null;
         var currentRunId = runId;
         var before = await session.Character.GetStatusAsync(refresh: true);
+        var stallStates = itemStallConditions.Length > 0
+            ? BuildCliStallStates(itemStallConditions, await session.Inventory.GetAsync(refresh: true))
+            : Array.Empty<CliItemStallState>();
         // The budget is real turns (RunResult.TurnsSpent: the adventure counter minus recovery rests), not loop passes. A pass that
         // spent none (a free fight, a free turtle choice) is bounded on its own: MaxFreeRuns in a row.
         var turnsSpent = 0;
         var freeRuns = 0;
         string? noProgressDetail = null;
+        string? stallDetail = null;
         for (var turn = 1; turnsSpent < turnsWanted; turn++)
         {
             if (turn > 1) currentRunId = $"{runId}-{turn}";
@@ -487,7 +520,7 @@ internal static partial class KolibriCli
                 Combat = strategy,
                 Choices = resolver,
                 // Before the first turn the CLI uses the HP floor for combat only. Between turns it stops after recovery.
-                StopWhen = turn == 1 ? stopWhen : runStops,
+                StopWhen = turn == 1 ? perTurnBaseStops : runStops,
                 MaxRoundsPerFight = maxFightRounds,
                 Recovery = recovery,
                 MaxRecoveryStepsPerTurn = maxRecoveryStepsPerTurn,
@@ -524,6 +557,19 @@ internal static partial class KolibriCli
                 stopReason = "NoProgress";
                 noProgressDetail = NoProgressDetail(result);
             }
+            if (result.StopReason == RunStopReason.TurnsDone && noProgressDetail is null && stallStates.Length > 0)
+            {
+                foreach (var state in stallStates)
+                {
+                    var gained = result.Items.Where(i => i.Item.Id == state.ItemId).Sum(i => i.Quantity);
+                    if (state.RecordTurn(gained, result.TurnsSpent))
+                    {
+                        stopReason = "ItemStalled";
+                        stallDetail = Adventurer.FormatItemStalledDetail(state.ItemId, state.Count, state.StalledTurns, state.Limit, data);
+                        break;
+                    }
+                }
+            }
             turns.Add(new
             {
                 turn,
@@ -539,6 +585,7 @@ internal static partial class KolibriCli
             });
             if (result.StopReason != RunStopReason.TurnsDone) break;
             if (noProgressDetail is not null) break;
+            if (stallDetail is not null) break;
             if (result.TurnsSpent == 0 && result.StartedAt is not null && !chainHadEncounter)
             {
                 // No turn counted, but also no fight or choice that could have been free: the counter rose (adventures gained, or
@@ -609,7 +656,7 @@ internal static partial class KolibriCli
             mood = moodDocument,
             turns,
             steps = steps.ToArray(),
-            detail = noProgressDetail ?? result?.Detail,
+            detail = stallDetail ?? noProgressDetail ?? result?.Detail,
             unknownPagePath,
             auditPath = (string?)null
         });
@@ -647,12 +694,37 @@ internal static partial class KolibriCli
         _ => "GatewayStopped"
     };
 
+    private sealed class CliItemStallState(int itemId, int limit, int initialCount)
+    {
+        public int ItemId { get; } = itemId;
+        public int Limit { get; } = limit;
+        public int Count { get; private set; } = initialCount;
+        public int StalledTurns { get; private set; }
+
+        public bool RecordTurn(int gained, int turnsSpent)
+        {
+            if (gained > 0)
+            {
+                Count += gained;
+                StalledTurns = 0;
+                return false;
+            }
+            if (turnsSpent > 0)
+                StalledTurns += turnsSpent;
+            return StalledTurns >= Limit;
+        }
+    }
+
+    private static CliItemStallState[] BuildCliStallStates(StopCondition[] conditions, Inventory baseline)
+        => conditions.Select(c => new CliItemStallState(c.Id!.Value, c.Value, baseline.Count(new ItemRef(c.Id!.Value)))).ToArray();
+
     /// <summary>The stop condition that ended the run, from the library's detail text.</summary>
     private static string ConditionName(string? detail) => detail switch
     {
         _ when detail?.StartsWith("Monster seen", StringComparison.Ordinal) == true => "MonsterSeen",
         _ when detail?.StartsWith("Turtle Tamer", StringComparison.Ordinal) == true => "TurtleEncounter",
         _ when detail?.StartsWith("Encounter '", StringComparison.Ordinal) == true => "EncounterTitle",
+        _ when detail?.StartsWith("Item stalled", StringComparison.Ordinal) == true => "ItemStalled",
         _ => "ConditionsSatisfied"
     };
 
@@ -747,7 +819,7 @@ internal static partial class KolibriCli
     private static readonly string[] ContinueValueOptions =
     {
         "--combat-rules", "--combat-rules-file", "--recover-hp", "--recover-mp", "--max-fight-rounds", "--min-hp-percent", "--max-duration-seconds", "--max-turns", "--turns", "--conditions-file",
-        "--max-recovery-adventures", "--mood-profile"
+        "--max-recovery-adventures", "--mood-profile", "--stall-turns"
     };
 
     /// <summary>The command that continues this run later: same location, snarfblat, rules and limits.</summary>
@@ -760,7 +832,7 @@ internal static partial class KolibriCli
         if (snarfblat is > 0) parts.AddRange(new[] { "--snarfblat", snarfblat.Value.ToString(CultureInfo.InvariantCulture) });
         foreach (var action in GetOptions(args, "--fight-action")) parts.AddRange(new[] { "--fight-action", Quote(action) });
         foreach (var choice in GetOptions(args, "--choice-action")) parts.AddRange(new[] { "--choice-action", Quote(choice) });
-        foreach (var name in new[] { "--upkeep", "--stop-item", "--stop-monster", "--stop-title" })
+        foreach (var name in new[] { "--upkeep", "--stop-item", "--stop-when-item-stalls", "--stop-monster", "--stop-title" })
             foreach (var value in GetOptions(args, name)) parts.AddRange(new[] { name, Quote(value) });
         foreach (var flag in new[] { "--no-auto-fight", "--stop-on-turtle", "--no-choice-defaults", "--mood" })
             if (HasFlag(args, flag)) parts.Add(flag);
@@ -834,7 +906,7 @@ internal static partial class KolibriCli
         Console.WriteLine("      --recover-hp PCT:STEP[,STEP] --recover-mp PCT:STEP[,STEP] --upkeep EFFECT_ID:MINTURNS:STEP (repeatable); STEP = rest | item:ID|NAME | skill:ID|NAME,");
         Console.WriteLine("      --mood [PROFILE] | --mood-profile PROFILE (maintain a saved multi-effect mood profile between turns; --mood alone uses 'default'),");
         Console.WriteLine("      --max-recovery-adventures N (0): paid-rest budget on top of --max-turns. With no budget left, only rests shown as free are sent.");
-        Console.WriteLine("      --stop-item ID|NAME:N --stop-monster NAME --stop-title REGEX (repeatable), --stop-on-turtle (Turtle Tamer encounters are clicked through by default),");
+        Console.WriteLine("      --stop-item ID|NAME:N [--stall-turns N] --stop-when-item-stalls ID|NAME:N --stop-monster NAME --stop-title REGEX (repeatable), --stop-on-turtle (Turtle Tamer encounters are clicked through by default),");
         Console.WriteLine("      --no-choice-defaults (built-in farm choices such as 1060 -> 2 are on by default)");
         Console.WriteLine("      a page that used no turn and showed no fight or choice stops the run with stopReason NoProgress (exit 4); free turtle choices (329, 942, ...) are clicked through and do not count as turns");
         Console.WriteLine("      farm recipe: kolibri adventure run --location 439 --max-turns 50 --combat-rules \"attack\" --recover-hp 40:rest --stop-item knucklebone:200 --execute --approval-token TOKEN");

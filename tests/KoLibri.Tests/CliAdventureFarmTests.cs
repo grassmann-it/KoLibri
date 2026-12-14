@@ -368,7 +368,129 @@ public sealed class CliAdventureFarmTests : IDisposable
         Console.SetOut(output);
         try { await KolibriCli.AdventureCommandAsync(new[] { "--help" }); }
         finally { Console.SetOut(old); }
-        foreach (var text in new[] { "--combat-rules", "--recover-hp", "--stop-item", "--stop-on-turtle", "--no-choice-defaults", "--max-turns 50 --combat-rules \"attack\" --recover-hp 40:rest --stop-item knucklebone:200" })
+        foreach (var text in new[] { "--combat-rules", "--recover-hp", "--stop-item", "--stall-turns", "--stop-when-item-stalls", "--stop-on-turtle", "--no-choice-defaults", "--max-turns 50 --combat-rules \"attack\" --recover-hp 40:rest --stop-item knucklebone:200" })
             Assert.Contains(text, output.ToString());
+    }
+
+    [Fact]
+    public void Item_stall_flags_parse_validate_and_survive_continue_command()
+    {
+        var data = Data();
+        var explicitStall = KolibriCli.BuildFarmStops(["--stop-when-item-stalls", "knucklebone:15"], data);
+        var s = Assert.Single(explicitStall);
+        Assert.Equal(StopConditionKind.ItemStalled, s.Kind);
+        Assert.Equal(Knucklebone, s.Id);
+        Assert.Equal(15, s.Value);
+
+        var paired = KolibriCli.BuildFarmStops(["--stop-item", "12051:914", "--stall-turns", "12"], data);
+        Assert.Equal(2, paired.Count);
+        Assert.Equal(StopConditionKind.ItemCountAtLeast, paired[0].Kind);
+        Assert.Equal(StopConditionKind.ItemStalled, paired[1].Kind);
+        Assert.Equal(Knucklebone, paired[1].Id);
+        Assert.Equal(12, paired[1].Value);
+
+        Assert.Throws<ArgumentException>(() => KolibriCli.BuildFarmStops(["--stop-when-item-stalls", "knucklebone"], data));
+        Assert.Throws<ArgumentException>(() => KolibriCli.BuildFarmStops(["--stop-when-item-stalls", "knucklebone:0"], data));
+        Assert.Throws<ArgumentException>(() => KolibriCli.BuildFarmStops(["--stall-turns", "5"], data));
+        Assert.Throws<ArgumentException>(() => KolibriCli.BuildFarmStops(["--stop-item", "12051:914", "--stall-turns", "0"], data));
+
+        var cmd = KolibriCli.BuildContinueCommand(
+            ["run", "--location", "439", "--stop-item", "12051:914", "--stall-turns", "15", "--stop-when-item-stalls", "knucklebone:10"],
+            "439", KoLibri.Cli.AccountRole.Main, 439);
+        Assert.Contains("--stall-turns 15", cmd);
+        Assert.Contains("--stop-when-item-stalls knucklebone:10", cmd);
+    }
+
+    private sealed class StallFarm
+    {
+        public int Adventures = 50, Calls, Bones;
+        private readonly Func<int, bool> _dropsOnTurn;
+        private const string Fight = """<html><body><span id="monname" monsterid="123">skeleton</span><form action="fight.php" method="post"><input type="hidden" name="onturn" value="1"><button name="action" value="attack">Attack</button></form></body></html>""";
+
+        public StallFarm(FakeKol kol, int initialBones, Func<int, bool> dropsOnTurn)
+        {
+            Bones = initialBones;
+            _dropsOnTurn = dropsOnTurn;
+            kol.On("GET api.php?what=status", (_, _) => FakeKol.Html(string.Create(CultureInfo.InvariantCulture,
+                $$"""{"name":"Tester","playerid":"1001","level":7,"meat":10000,"adventures":{{Adventures}},"hp":100,"maxhp":100,"mp":40,"maxmp":50,"full":0,"fullnessmax":15,"drunk":0,"drunkmax":14,"spleen":0,"spleenmax":15,"pwd":"0123456789abcdef","familiar":"0","equipment":{"hat":"3","weapon":"0"},"effects":{} }""")));
+            kol.On("GET api.php?what=inventory", (_, _) => FakeKol.Html(Bones > 0 ? $"{{\"{Knucklebone}\":{Bones}}}" : "{}"));
+            kol.On("POST adventure.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/fight.php"));
+            kol.On("GET fight.php", (_, _) => FakeKol.Html(Fight));
+            kol.On("POST fight.php", (_, _) =>
+            {
+                Calls++;
+                Adventures--;
+                if (_dropsOnTurn(Calls))
+                {
+                    Bones++;
+                    return FakeKol.Html("<html><body><!--WINWINWIN--><p>You win the fight!</p><p>You acquire an item: <b>knucklebone</b></p></body></html>");
+                }
+                return FakeKol.Html("<html><body><!--WINWINWIN--><p>You win the fight!</p></body></html>");
+            });
+        }
+    }
+
+    [Fact]
+    public async Task Constant_item_count_stops_after_n_turns_with_item_stalled_and_exit_0()
+    {
+        var token = await MintTokenAsync();
+        var farm = new StallFarm(_kol, initialBones: 912, dropsOnTurn: _ => false);
+
+        var (code, json, error) = await Run("run", "--location", "439", "--max-turns", "10",
+            "--stop-item", "12051:914", "--stall-turns", "3", "--execute", "--approval-token", token);
+
+        Assert.True(code == 0, error + json);
+        Assert.Equal("ItemStalled", json.GetProperty("stopReason").GetString());
+        Assert.Equal(3, json.GetProperty("turnsDone").GetInt32());
+        Assert.Equal(47, farm.Adventures);
+        Assert.Equal(3, _kol.Count("POST", "adventure.php"));
+        var detail = json.GetProperty("detail").GetString()!;
+        Assert.Contains("12051", detail);
+        Assert.Contains("912", detail);
+        Assert.Contains("3 turns", detail);
+    }
+
+    [Fact]
+    public async Task Rising_item_count_resets_stall_counter_and_does_not_stop_early()
+    {
+        var token = await MintTokenAsync();
+        // Drops on turns 2, 4, 6 -> never 3 consecutive turns without a gain.
+        var farm = new StallFarm(_kol, initialBones: 814, dropsOnTurn: turn => turn % 2 == 0);
+
+        var (code, json, error) = await Run("run", "--location", "439", "--max-turns", "6",
+            "--stop-when-item-stalls", "knucklebone:3", "--execute", "--approval-token", token);
+
+        Assert.True(code == 0, error + json);
+        Assert.Equal("Complete", json.GetProperty("stopReason").GetString());
+        Assert.Equal(6, json.GetProperty("turnsDone").GetInt32());
+        Assert.Equal(817, farm.Bones);
+    }
+
+    [Fact]
+    public async Task Item_hits_daily_cap_mid_run_then_stalls_and_stops_via_library_run_async()
+    {
+        // Direct library RunAsync: drops on turns 1 and 2 (910 -> 912), then daily cap reached -> stalls for 3 turns and stops at turn 5.
+        _ = new StallFarm(_kol, initialBones: 910, dropsOnTurn: turn => turn <= 2);
+        await using var client = KolibriClient.Create(new KolibriOptions
+        {
+            HttpHandler = _kol,
+            AccountStore = _store,
+            StateDirectory = _state,
+            DataDirectory = RepoData(),
+            DisableLimiterForTests = true
+        });
+        await using var session = await client.OpenAsync("main");
+
+        var result = await session.Adventure.RunAsync(new RunRequest(439, 15)
+        {
+            StopWhen = [StopCondition.ItemCountAtLeast(Knucklebone, 914), StopCondition.ItemStalled(Knucklebone, 3)]
+        });
+
+        Assert.Equal(RunStopReason.Condition, result.StopReason);
+        Assert.Equal(5, result.TurnsSpent);
+        Assert.NotNull(result.Detail);
+        Assert.StartsWith("Item stalled:", result.Detail);
+        Assert.Contains("912", result.Detail);
+        Assert.Contains("3 turns", result.Detail);
     }
 }
