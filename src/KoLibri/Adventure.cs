@@ -307,6 +307,16 @@ namespace KoLibri
                                 encounters.Add(reward);
                                 break;
                             }
+                            if (encounter is ChoiceEncounter chainedChoice)
+                            {
+                                var (chainItems, chainMeat) = Loot(chainedChoice.Page.Html);
+                                if (chainItems.Length > 0)
+                                {
+                                    items.AddRange(chainItems);
+                                    _session.RaiseItems(chainItems, ItemSource.Choice);
+                                }
+                                meat += chainMeat;
+                            }
                             continue;
                         }
                         if (encounter is NonCombatEncounter nonCombat)
@@ -677,7 +687,7 @@ namespace KoLibri
             };
             var page = await _session.SendAsync(HttpMethod.Post, _session.BuildUri("choice.php", null), form.ToArray(), RequestLane.Action, cancellationToken)
                 .ConfigureAwait(false);
-            Encounter next = IsMainPage(page)
+            Encounter next = IsMainPage(page) || IsZoneReturnPage(page)
                 ? await GetOpenEncounterAsync(cancellationToken).ConfigureAwait(false) ?? new NonCombatEncounter(page, null, state.Title, Array.Empty<InventoryItem>(), 0)
                 : ToEncounter(page, null);
             if (next is ChoiceEncounter again && again.ChoiceId == choiceId
@@ -822,6 +832,9 @@ namespace KoLibri
                || html.Contains("id=\"tack\"", StringComparison.OrdinalIgnoreCase);
 
         private static bool IsMainPage(Page page) => page.Url.AbsolutePath.EndsWith("main.php", StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsZoneReturnPage(Page page)
+            => page.Kind == PageKind.Normal && page.Url.AbsolutePath.EndsWith("place.php", StringComparison.OrdinalIgnoreCase);
 
         private static bool IsInterstitial(string html)
             => html.Contains("Daily Reminders", StringComparison.OrdinalIgnoreCase) || html.Contains("New Events", StringComparison.OrdinalIgnoreCase);

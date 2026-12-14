@@ -246,13 +246,16 @@ internal static partial class KolibriCli
     private static object[] RecoveryDocument(IReadOnlyList<RecoveryStep> steps)
         => steps.Select(step => (object)new { kind = step.Kind.ToString(), id = step.Id > 0 ? step.Id : (int?)null, times = step.Times > 1 ? step.Times : (int?)null, reason = step.Reason }).ToArray();
 
-    /// <summary>Asks the first resolver; if it has no option, the second one decides (policy file first, built-in table second).</summary>
+    /// <summary>Asks the first resolver; if it has no option, the second one decides (policy file first, built-in table second). A single-option leave choice still falls through even when another option was configured for the same choice ID.</summary>
     internal sealed class FirstAnswerResolver(IChoiceResolver first, IChoiceResolver second, IReadOnlyDictionary<int, int> configured) : IChoiceResolver
     {
         public ChoiceDecision Resolve(ChoiceContext context)
         {
             var decision = first.Resolve(context);
-            return decision.Option is not null || configured.ContainsKey(context.ChoiceId) ? decision : second.Resolve(context);
+            if (decision.Option is not null) return decision;
+            return !configured.ContainsKey(context.ChoiceId) || ChoiceDefaults.IsSingleLeaveChoice(context)
+                ? second.Resolve(context)
+                : decision;
         }
     }
 
@@ -826,7 +829,7 @@ internal static partial class KolibriCli
         Console.WriteLine("  adventure run --location ID [--snarfblat N] [--role main] [--max-turns N] [--execute --approval-token TOKEN]");
         Console.WriteLine("      fights: default action 'attack' (override with --fight-action attack|run|skill:ID|item:ID, disable with --no-auto-fight),");
         Console.WriteLine("      bounded by --max-fight-rounds N (30) and --min-hp-percent N (20); a fight left open is reported as openFight with the command to finish it");
-        Console.WriteLine("      choices: --choice-action CHOICE:OPTION plus the defaults of `choice policy`; an unknown choice stops with needsDecision (exit 4)");
+        Console.WriteLine("      choices: --choice-action CHOICE:OPTION plus the defaults of `choice policy`; single-option leave choices (e.g. shrines 781/783/785/787 option 6 \"Step away...\") are clicked automatically and logged in autoChoices; other unknown choices stop with needsDecision (exit 4)");
         Console.WriteLine("      farm flags: --combat-rules \"TEXT\" | --combat-rules-file PATH (instead of --fight-action; --min-hp-percent still applies),");
         Console.WriteLine("      --recover-hp PCT:STEP[,STEP] --recover-mp PCT:STEP[,STEP] --upkeep EFFECT_ID:MINTURNS:STEP (repeatable); STEP = rest | item:ID|NAME | skill:ID|NAME,");
         Console.WriteLine("      --mood [PROFILE] | --mood-profile PROFILE (maintain a saved multi-effect mood profile between turns; --mood alone uses 'default'),");

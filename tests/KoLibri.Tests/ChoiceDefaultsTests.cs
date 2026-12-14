@@ -343,4 +343,61 @@ public sealed class ChoiceDefaultsTests
         Assert.NotNull(stream);
         Assert.True(stream!.Length < 500 * 1024, $"choices.json ist {stream.Length / 1024} KB");
     }
+
+    [Theory]
+    [InlineData(781, "An Overgrown Shrine (Northwest)", 6, "Step away from the altar")]
+    [InlineData(783, "An Overgrown Shrine (Southwest)", 6, "Step away from the altar")]
+    [InlineData(785, "An Overgrown Shrine (Northeast)", 6, "Step away from the altar")]
+    [InlineData(787, "An Overgrown Shrine (Southeast)", 6, "Step away from the altar")]
+    [InlineData(9991, "Some Empty Room", 3, "Leave")]
+    [InlineData(9992, "Some Corridor", 1, "Walk away quietly")]
+    public void Single_leave_option_is_clicked_automatically(int choiceId, string title, int option, string text)
+    {
+        var context = new ChoiceContext(null, choiceId, title, [new ChoiceOption(option, text)]);
+        var decision = ChoiceDefaults.Resolver().Resolve(context);
+        Assert.Equal(option, decision.Option);
+        Assert.Equal(ChoiceDecisionSource.BuiltIn, decision.Source);
+        Assert.Contains(choiceId.ToString(), decision.Reason);
+    }
+
+    [Fact]
+    public void Shrine_override_clicks_configured_option_when_visible_and_auto_clicks_single_step_away_afterwards()
+    {
+        var resolver = ChoiceDefaults.Resolver(new Dictionary<int, int> { [781] = 2 });
+
+        var withSphere = new ChoiceContext(346, 781, "An Overgrown Shrine (Northwest)", [
+            new ChoiceOption(2, "Place the moss-covered stone sphere in the depression"),
+            new ChoiceOption(6, "Step away from the altar")
+        ]);
+        var first = resolver.Resolve(withSphere);
+        Assert.Equal(2, first.Option);
+        Assert.Equal(ChoiceDecisionSource.Configured, first.Source);
+
+        var afterSphere = new ChoiceContext(346, 781, "An Overgrown Shrine (Northwest)", [
+            new ChoiceOption(6, "Step away from the altar")
+        ]);
+        var second = resolver.Resolve(afterSphere);
+        Assert.Equal(6, second.Option);
+        Assert.Equal(ChoiceDecisionSource.BuiltIn, second.Source);
+    }
+
+    [Fact]
+    public void Multi_option_shrine_and_costly_or_non_leave_single_options_still_ask()
+    {
+        var multi = new ChoiceContext(346, 781, "An Overgrown Shrine (Northwest)", [
+            new ChoiceOption(2, "Place the moss-covered stone sphere in the depression"),
+            new ChoiceOption(6, "Step away from the altar")
+        ]);
+        Assert.Null(ChoiceDefaults.Resolver().Resolve(multi).Option);
+
+        var costlyLeave = new ChoiceContext(null, 9993, "Toll Booth", [
+            new ChoiceOption(1, "Leave 100 Meat behind")
+        ]);
+        Assert.Null(ChoiceDefaults.Resolver().Resolve(costlyLeave).Option);
+
+        var fightOnly = new ChoiceContext(null, 9994, "Ambush", [
+            new ChoiceOption(1, "Fight the guardian")
+        ]);
+        Assert.Null(ChoiceDefaults.Resolver().Resolve(fightOnly).Option);
+    }
 }

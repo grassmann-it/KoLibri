@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `adventure run` (`ChoiceDefaults.Resolver`) now automatically clicks single-option leave choices (such as Hidden City
+  shrines 781/783/785/787 showing only option 6 "Step away from the altar" after inserting a stone sphere, or other
+  single-option "Leave"/"Walk away" choices without costs), records them in `autoChoices`, and accepts `place.php` as a
+  clean choice exit. Multi-option choices are unchanged.
 - `equip` (`Character.EquipAsync` / `UnequipAsync`) now verifies against the fresh equipment status that the item is actually
   in the target slot instead of reporting success on an unchanged loadout. When a choice adventure or fight is open (redirect,
   choice/fight response body, or open encounter after an unchanged slot), it fails with exit 3 and a clear `problem` naming

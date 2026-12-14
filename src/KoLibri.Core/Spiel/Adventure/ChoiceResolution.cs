@@ -174,7 +174,7 @@ public sealed class ChoiceResolver : IChoiceResolver
     public static readonly IReadOnlyList<BuiltInChoiceRule> BuiltInTable = Array.Empty<BuiltInChoiceRule>();
 
     private static readonly Regex LeaveLabel = new(
-        @"^\s*(leave|ignore|skip|walk away|never ?mind|go away|decline|no thanks|run away|move on|do nothing|turn back|back away|keep walking)\b",
+        @"^\s*(step away|leave|ignore|skip|walk away|never ?mind|go away|decline|no thanks|run away|move on|do nothing|turn back|back away|keep walking|exit)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex CostWords = new(
         @"\b(meat|hp|adventures?|pay|buy|spend|sacrifice|give|trade|fight|attack|lose|drink|eat|use)\b|\d",

@@ -97,9 +97,11 @@ public sealed class ChoiceDefaultTable
 
             if (overrides is not null && overrides.TryGetValue(id, out var forced))
             {
-                return visible.Contains(forced)
-                    ? new ChoiceDecision(forced, ChoiceDecisionSource.Configured, $"Vorgabe für Choice {id}: Option {forced}.")
-                    : Ask(context, $"Vorgegebene Option {forced} für Choice {id} ist auf der Seite nicht sichtbar.");
+                if (visible.Contains(forced))
+                    return new ChoiceDecision(forced, ChoiceDecisionSource.Configured, $"Vorgabe für Choice {id}: Option {forced}.");
+                if (ChoiceDefaults.TrySingleLeaveDecision(context) is { } leaveAfterOverride)
+                    return leaveAfterOverride;
+                return Ask(context, $"Vorgegebene Option {forced} für Choice {id} ist auf der Seite nicht sichtbar.");
             }
 
             var known = table.TryGet(id, out var entry);
@@ -132,6 +134,9 @@ public sealed class ChoiceDefaultTable
                 return new ChoiceDecision(first, ChoiceDecisionSource.BuiltIn,
                     $"turtle: standardmäßig durchklicken (Choice {id}, Option {first}; unbelegt, live prüfen).");
             }
+
+            if (ChoiceDefaults.TrySingleLeaveDecision(context) is { } singleLeave)
+                return singleLeave;
 
             if (!known) return Ask(context, $"Choice {id} ist nicht in der Tabelle.");
             var reason = held ?? $"Für Choice {id} ist keine Standard-Option hinterlegt.";
@@ -194,6 +199,30 @@ public static class ChoiceDefaults
 {
     private const string ResourceName = "KoLibri.Data.choices.json";
     private static readonly Lazy<ChoiceDefaultTable> EmbeddedTable = new(LoadEmbedded);
+
+    private static readonly System.Text.RegularExpressions.Regex SingleLeaveLabel = new(
+        @"^\s*(step away|leave|walk away|go away|back away|turn back|never ?mind|move on|do nothing|ignore|skip|keep walking|exit)\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex LeaveCostWords = new(
+        @"\b(meat|hp|adventures?|pay|buy|spend|sacrifice|give|trade|fight|attack|lose|drink|eat|use)\b|\d",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    internal static bool IsSingleLeaveChoice(ChoiceContext context)
+        => context.Options.Count == 1 && IsSingleLeaveOption(context.Options[0]);
+
+    private static bool IsSingleLeaveOption(ChoiceOption option)
+        => !string.IsNullOrWhiteSpace(option.Text)
+            && SingleLeaveLabel.IsMatch(option.Text)
+            && !LeaveCostWords.IsMatch(option.Text);
+
+    internal static ChoiceDecision? TrySingleLeaveDecision(ChoiceContext context)
+    {
+        if (!IsSingleLeaveChoice(context)) return null;
+        var only = context.Options[0];
+        return new ChoiceDecision(only.Option, ChoiceDecisionSource.BuiltIn,
+            $"Einzige sichtbare Option ist Weggehen (Choice {context.ChoiceId}, Option {only.Option}: „{only.Text.Trim()}“).");
+    }
 
     /// <summary>Die mit der Bibliothek ausgelieferte Tabelle (einmal geladen).</summary>
     public static ChoiceDefaultTable Embedded => EmbeddedTable.Value;
