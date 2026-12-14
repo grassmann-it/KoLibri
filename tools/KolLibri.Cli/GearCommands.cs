@@ -9,7 +9,7 @@ internal static partial class KolibriCli
 
     internal static void PrintGearHelp(TextWriter w)
     {
-        w.WriteLine("  equip --role R (--item ID_OR_NAME [--slot SLOT] | --unequip SLOT) [--execute]   equip or unequip gear (preview without --execute)");
+        w.WriteLine("  equip --role R (--item ID_OR_NAME [--slot SLOT] | --unequip SLOT) [--execute]   equip or unequip gear (preview without --execute; SLOT: hat|back|shirt|weapon|offhand|pants|acc1|acc2|acc3|familiar; accessories pick a free slot if omitted)");
         w.WriteLine("  outfit --role R (--list | --wear NAME_OR_ID | --save NAME) [--execute]         list, wear (incl. custom ID < 0) or save outfits");
         w.WriteLine("  familiar --role R (--list | --use NAME_OR_ID | --equip ITEM | --unequip) [--execute]   terrarium & familiar gear");
         w.WriteLine("  use --role R --item ID_OR_NAME [--qty N] [--execute]                           use an inventory item (preview without --execute)");
@@ -54,6 +54,7 @@ internal static partial class KolibriCli
             await using var _ = client;
             await using var __ = session;
             var result = await session.Character.UnequipAsync(unequipSlot);
+            var problem = result.Status == ActionStatus.Done ? null : result.Rejection ?? $"Unequip did not succeed ({result.Status}).";
             WriteJson(new
             {
                 command = "equip",
@@ -63,6 +64,7 @@ internal static partial class KolibriCli
                 slot = unequipSlot.ToString(),
                 status = result.Status.ToString(),
                 completed = result.Completed,
+                problem,
                 rejection = result.Rejection
             });
             return result.Status == ActionStatus.Done ? 0 : 3;
@@ -78,6 +80,9 @@ internal static partial class KolibriCli
 
         if (!execute)
         {
+            var note = slotArg is null && targetSlot == EquipSlot.Accessory1
+                ? "Preview only. Add --execute to equip (picks a free accessory slot if available, or pass --slot acc1|acc2|acc3)."
+                : "Preview only. Add --execute to equip.";
             WriteJson(new
             {
                 command = "equip",
@@ -88,7 +93,7 @@ internal static partial class KolibriCli
                 itemId,
                 itemName,
                 slot = targetSlot.ToString(),
-                note = "Preview only. Add --execute to equip."
+                note
             });
             return 0;
         }
@@ -96,7 +101,8 @@ internal static partial class KolibriCli
         var (actionClient, actionSession) = await OpenForActionAsync(role);
         await using var __c = actionClient;
         await using var __s = actionSession;
-        var equipResult = await actionSession.Character.EquipAsync(itemId, targetSlot);
+        var (equipResult, actualSlot) = await actionSession.Character.EquipWithSlotAsync(itemId, slotArg is not null ? targetSlot : null);
+        var equipProblem = equipResult.Status == ActionStatus.Done ? null : equipResult.Rejection ?? $"Equip did not succeed ({equipResult.Status}).";
         WriteJson(new
         {
             command = "equip",
@@ -105,9 +111,10 @@ internal static partial class KolibriCli
             action = "equip",
             itemId,
             itemName,
-            slot = targetSlot.ToString(),
+            slot = actualSlot.ToString(),
             status = equipResult.Status.ToString(),
             completed = equipResult.Completed,
+            problem = equipProblem,
             rejection = equipResult.Rejection
         });
         return equipResult.Status == ActionStatus.Done ? 0 : 3;

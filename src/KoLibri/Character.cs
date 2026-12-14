@@ -146,7 +146,10 @@ namespace KoLibri
             }, Succeeded, cancellationToken);
         }
 
-        public Task<ActionResult> EquipAsync(ItemRef item, EquipSlot? slot = null, CancellationToken cancellationToken = default)
+        public async Task<ActionResult> EquipAsync(ItemRef item, EquipSlot? slot = null, CancellationToken cancellationToken = default)
+            => (await EquipWithSlotAsync(item, slot, cancellationToken).ConfigureAwait(false)).Result;
+
+        internal async Task<(ActionResult Result, EquipSlot Slot)> EquipWithSlotAsync(ItemRef item, EquipSlot? slot = null, CancellationToken cancellationToken = default)
         {
             var info = _session.Client.Data.Item(item);
             var inferred = info?.Slot
@@ -155,11 +158,32 @@ namespace KoLibri
                 ?? throw new ArgumentException($"The slot of item {item.Id} is unknown; pass it explicitly.", nameof(slot));
             if (!_session.Client.Data.TryValidateSlot(item, target, out var slotError))
                 throw new ArgumentException(slotError, nameof(slot));
-            return SimpleAsync(GuardedActionKind.Equip, $"equip item {item.Id} ({target})", item, async (actions, status) =>
-                target == EquipSlot.Familiar
+            var autoAccessory = slot is null && target == EquipSlot.Accessory1;
+            var chosen = target;
+            var result = await SimpleAsync(GuardedActionKind.Equip, $"equip item {item.Id} ({target})", item, (actions, status) =>
+            {
+                if (autoAccessory)
+                    chosen = PickFreeAccessorySlot(status);
+                return Task.FromResult<CoreSpiel.CharacterAction>(chosen == EquipSlot.Familiar
                     ? new CoreSpiel.EquipCharacterFamiliar(status.FamiliarId is { } id && int.TryParse(id, out var fam) ? fam
                         : throw new KolibriException("No familiar is active; nothing was equipped."), item.Id)
-                    : new CoreSpiel.EquipInventoryItem(item.Id, Mapping.ToCoreSlot(target)), cancellationToken);
+                    : new CoreSpiel.EquipInventoryItem(item.Id, Mapping.ToCoreSlot(chosen)));
+            }, cancellationToken).ConfigureAwait(false);
+            return (result, chosen);
+        }
+
+        private static EquipSlot PickFreeAccessorySlot(CoreSpiel.KoLStatusSnapshot status)
+        {
+            if (!status.EquipmentKnown && status.Equipment.Count == 0)
+                return EquipSlot.Accessory1;
+            foreach (var (key, slot) in new[] { ("acc1", EquipSlot.Accessory1), ("acc2", EquipSlot.Accessory2), ("acc3", EquipSlot.Accessory3) })
+            {
+                if (!status.Equipment.TryGetValue(key, out var raw)
+                    || !int.TryParse(raw, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var worn)
+                    || worn <= 0)
+                    return slot;
+            }
+            return EquipSlot.Accessory1;
         }
 
         public Task<ActionResult> UnequipAsync(EquipSlot slot, CancellationToken cancellationToken = default)
@@ -266,7 +290,12 @@ namespace KoLibri
                     if (after.RejectionReason is not null)
                         return Result(0, 1, after.RejectionReason, before, after, ItemSource.Other);
                     if (after.UnclearReason is not null)
+                    {
+                        if (request is CoreSpiel.EquipInventoryItem or CoreSpiel.UnequipInventoryItem or CoreSpiel.EquipCharacterFamiliar
+                            && await DetectOpenEncounterReasonAsync(cancellationToken).ConfigureAwait(false) is { } openReason)
+                            return Result(0, 1, openReason, before, after, ItemSource.Other);
                         return Unclear(after.UnclearReason, 0, before, after);
+                    }
                     if (!after.ExplicitConfirmation && VerifyUnchangedWithoutConfirmation(request, before.Status, after.Status) is { } unchanged)
                         return Unclear(unchanged, 0, before, after);
                     return Result(1, 1, null, before, after, ItemSource.Other);
@@ -276,6 +305,28 @@ namespace KoLibri
                     return Unclear(unknown.Message, 0, before);
                 }
             }, Succeeded, cancellationToken);
+        }
+
+        private async Task<string?> DetectOpenEncounterReasonAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                var detection = await new CoreSpiel.OpenChoiceClient(_session.Http, _session.Client.Options.BaseUri)
+                    .DetectAsync(cancellationToken).ConfigureAwait(false);
+                return detection.Kind switch
+                {
+                    CoreSpiel.OpenChoiceKind.Choice => detection.Choice?.ChoiceId is { Length: > 0 } cid
+                        ? $"A choice adventure is open ({cid}); finish it first."
+                        : "A choice adventure is open; finish it first.",
+                    CoreSpiel.OpenChoiceKind.Fight => "A fight is open; finish it first.",
+                    _ => null
+                };
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException
+                || ex is TaskCanceledException or OperationCanceledException && !cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
         }
 
         private async Task<CoreSpiel.CharacterActionClient> OpenAsync(CancellationToken cancellationToken)

@@ -475,10 +475,13 @@ public sealed class ModifierMaximizerTests
         }
 
         // Valid confirmation -> Done (both explicit text AND verified slot change).
+        var wornHat = "3";
         var okKol = new FakeKol()
-            .On("POST inv_equip.php", "<html><body>Your custom outfit has been saved.</body></html>")
-            .On("POST inv_equip.php", "<html><body>You equip an item: bat hat.</body></html>")
-            .On("POST inv_equip.php", "<html><body>Item unequipped.</body></html>");
+            .On("GET api.php?what=status", (_, _) => FakeKol.Html(
+                $$"""{"name":"Tester","playerid":"1001","level":7,"meat":10000,"adventures":50,"hp":100,"maxhp":100,"mp":40,"maxmp":50,"pwd":"0123456789abcdef","familiar":"0","equipment":{"hat":"{{wornHat}}","weapon":"0"},"effects":{} }"""))
+            .On("POST inv_equip.php", (_, _) => FakeKol.Html("<html><body>Your custom outfit has been saved.</body></html>"))
+            .On("POST inv_equip.php", (_, _) => { wornHat = "2624"; return FakeKol.Html("<html><body>You equip an item: bat hat.</body></html>"); })
+            .On("POST inv_equip.php", (_, _) => { wornHat = "0"; return FakeKol.Html("<html><body>Item unequipped.</body></html>"); });
         await using (var client = TestClient.Create(okKol))
         await using (var session = await client.OpenAsync("main"))
         {

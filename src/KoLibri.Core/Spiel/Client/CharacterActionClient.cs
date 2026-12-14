@@ -126,19 +126,21 @@ public sealed class CharacterActionClient
         _security.EnsureResponseUri(uri, response.RequestMessage?.RequestUri);
         KoLHtmlResponseClassifier.ThrowIfLoginPage(response);
         if (response.StatusCode is >= HttpStatusCode.MultipleChoices and < HttpStatusCode.BadRequest)
+        {
+            var openKind = OpenChoiceRedirect.Classify(response);
+            if (openKind != OpenChoiceKind.None)
+            {
+                var openReason = await DescribeOpenEncounterAsync(openKind, cancellationToken).ConfigureAwait(false);
+                var openSnapshot = await ReadAfterActionAsync(action, cancellationToken).ConfigureAwait(false);
+                return openSnapshot with { RejectionReason = openReason };
+            }
             throw new InvalidOperationException("The character action returned a redirect. Refresh the account before trying again.");
+        }
         response.EnsureSuccessStatusCode();
         var responseText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         KoLHtmlResponseClassifier.ThrowIfLoginPage(response, responseText);
-        CharacterActionSnapshot snapshot;
-        try { snapshot = await ReadAsync(cancellationToken).ConfigureAwait(false); }
-        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException
-            or System.Text.Json.JsonException or TimeoutException or IOException or TaskCanceledException
-            && KoLHtmlResponseClassifier.IsActionFailure(ex, cancellationToken))
-        {
-            throw new CharacterActionOutcomeUnknownException(action, ex);
-        }
-        var rejection = ObserveRejection(action, responseText);
+        var snapshot = await ReadAfterActionAsync(action, cancellationToken).ConfigureAwait(false);
+        var rejection = ObserveOpenEncounterInBody(responseText) ?? ObserveRejection(action, responseText);
         if (action is CombineCharacterItems craft && before is not null &&
             (snapshot.Inventory.IsStale || CountItem(snapshot.Inventory, craft.OutputId) <= CountItem(before, craft.OutputId)))
             rejection = "KoL did not confirm a crafted item in inventory.";
@@ -149,7 +151,7 @@ public sealed class CharacterActionClient
         // KoL answers a refused action with HTTP 200 and a short error page. Show its exact text
         // instead of reporting a silent success.
         rejection ??= LooksLikeKoLError(plain) ? $"KoL rejected the action: \"{excerpt}\"" : null;
-        var explicitConfirmation = HasExplicitConfirmation(action, responseText);
+        var explicitConfirmation = rejection is null && HasExplicitConfirmation(action, responseText);
         var unclearReason = rejection is null
             ? ObserveUnclear(action, snapshot.Status, explicitConfirmation, excerpt)
             : null;
@@ -161,6 +163,63 @@ public sealed class CharacterActionClient
             UnclearReason = unclearReason
         };
     }
+
+    private async Task<CharacterActionSnapshot> ReadAfterActionAsync(CharacterAction action, CancellationToken cancellationToken)
+    {
+        try { return await ReadAsync(cancellationToken).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException
+            or System.Text.Json.JsonException or TimeoutException or IOException or TaskCanceledException
+            && KoLHtmlResponseClassifier.IsActionFailure(ex, cancellationToken))
+        {
+            throw new CharacterActionOutcomeUnknownException(action, ex);
+        }
+    }
+
+    private async Task<string> DescribeOpenEncounterAsync(OpenChoiceKind kind, CancellationToken cancellationToken)
+    {
+        if (kind == OpenChoiceKind.Fight)
+            return "A fight is open; finish it first.";
+        try
+        {
+            using var choiceResponse = await _http.GetAsync(new Uri(_http.BaseAddress!, "choice.php"), cancellationToken).ConfigureAwait(false);
+            if (choiceResponse.IsSuccessStatusCode)
+            {
+                var html = await choiceResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                var parsed = OpenChoiceClient.Parse(html);
+                if (parsed.Choice?.ChoiceId is { Length: > 0 } cid)
+                    return $"A choice adventure is open ({cid}); finish it first.";
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException
+            || ex is TaskCanceledException or OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            // Fall back to the generic open-choice message when choice.php cannot be read.
+        }
+        return "A choice adventure is open; finish it first.";
+    }
+
+    private static string? ObserveOpenEncounterInBody(string responseText)
+    {
+        if (string.IsNullOrWhiteSpace(responseText)) return null;
+        if (OpenChoiceClient.LooksLikeChoicePage(responseText))
+        {
+            var parsed = OpenChoiceClient.Parse(responseText);
+            return parsed.Choice?.ChoiceId is { Length: > 0 } cid
+                ? $"A choice adventure is open ({cid}); finish it first."
+                : "A choice adventure is open; finish it first.";
+        }
+        if (LooksLikeFightBody(responseText))
+            return "A fight is open; finish it first.";
+        return null;
+    }
+
+    private static bool LooksLikeFightBody(string html)
+        => html.Contains("name=attack", StringComparison.OrdinalIgnoreCase)
+            || html.Contains("value=\"attack\"", StringComparison.OrdinalIgnoreCase)
+            || html.Contains("name=\"action\" value=\"attack\"", StringComparison.OrdinalIgnoreCase)
+            || html.Contains("id=\"tack\"", StringComparison.OrdinalIgnoreCase)
+            || System.Text.RegularExpressions.Regex.IsMatch(html,
+                @"(?i)\b(during a fight|in the middle of a (fight|combat)|you('re| are) in (a )?(fight|combat))\b");
 
     private static bool HasExplicitConfirmation(CharacterAction action, string response)
         => action switch
@@ -183,29 +242,50 @@ public sealed class CharacterActionClient
     private static string? ObserveUnclear(
         CharacterAction action, KoLStatusSnapshot afterStatus, bool explicitConfirmation, string excerpt)
     {
-        if (explicitConfirmation) return null;
         var suffix = string.IsNullOrWhiteSpace(excerpt) ? "" : $" KoL said: \"{excerpt}\"";
-        return action switch
+        switch (action)
         {
-            SaveCharacterOutfit => "KoL did not confirm that the custom outfit was saved." + suffix,
-            EquipInventoryItem equip => !afterStatus.IsStale
-                && TryReadEquippedSlotId(afterStatus, SlotName(equip.Slot), out var wornId)
-                && wornId == equip.ItemId
+            case SaveCharacterOutfit:
+                return explicitConfirmation
                     ? null
-                    : $"KoL did not confirm equipping item #{equip.ItemId} in {equip.Slot}." + suffix,
-            UnequipInventoryItem unequip => !afterStatus.IsStale
-                && TryReadEquippedSlotId(afterStatus, SlotName(unequip.Slot), out var wornId)
-                && wornId == 0
+                    : "KoL did not confirm that the custom outfit was saved." + suffix;
+            case EquipInventoryItem equip:
+                if (!afterStatus.IsStale && TryReadEquippedSlotId(afterStatus, SlotName(equip.Slot), out var wornId))
+                {
+                    if (wornId == equip.ItemId) return null;
+                    return (wornId > 0
+                        ? $"Item #{equip.ItemId} is not equipped in {equip.Slot} (slot still holds #{wornId})."
+                        : $"Item #{equip.ItemId} is not equipped in {equip.Slot} (slot is empty).") + suffix;
+                }
+                return explicitConfirmation
                     ? null
-                    : $"KoL did not confirm unequipping {unequip.Slot}." + suffix,
-            EquipCharacterFamiliar fam => !afterStatus.IsStale
-                && string.Equals(afterStatus.FamiliarId, fam.FamiliarId.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
-                && TryReadFamiliarEquippedId(afterStatus, out var famWornId)
-                && famWornId == (fam.ItemId ?? 0)
+                    : $"KoL did not confirm equipping item #{equip.ItemId} in {equip.Slot}." + suffix;
+            case UnequipInventoryItem unequip:
+                if (!afterStatus.IsStale && TryReadEquippedSlotId(afterStatus, SlotName(unequip.Slot), out var remainingId))
+                {
+                    if (remainingId == 0) return null;
+                    return $"Slot {unequip.Slot} was not unequipped (slot still holds #{remainingId})." + suffix;
+                }
+                return explicitConfirmation
                     ? null
-                    : $"KoL did not confirm updating familiar #{fam.FamiliarId} equipment." + suffix,
-            _ => null
-        };
+                    : $"KoL did not confirm unequipping {unequip.Slot}." + suffix;
+            case EquipCharacterFamiliar fam:
+                if (!afterStatus.IsStale
+                    && string.Equals(afterStatus.FamiliarId, fam.FamiliarId.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
+                    && TryReadFamiliarEquippedId(afterStatus, out var famWornId))
+                {
+                    var expected = fam.ItemId ?? 0;
+                    if (famWornId == expected) return null;
+                    return expected == 0
+                        ? $"Familiar #{fam.FamiliarId} item was not unequipped (slot still holds #{famWornId})." + suffix
+                        : $"Item #{expected} is not equipped on familiar #{fam.FamiliarId} (slot holds {(famWornId > 0 ? $"#{famWornId}" : "nothing")})." + suffix;
+                }
+                return explicitConfirmation
+                    ? null
+                    : $"KoL did not confirm updating familiar #{fam.FamiliarId} equipment." + suffix;
+            default:
+                return null;
+        }
     }
 
     private static bool TryReadEquippedSlotId(KoLStatusSnapshot status, string slotKey, out int itemId)
