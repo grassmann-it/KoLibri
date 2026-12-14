@@ -90,19 +90,36 @@ public sealed class CliGearTests : IDisposable
         Assert.Equal("OffHand", uJson.GetProperty("slot").GetString());
         Assert.Empty(_kol.Requests);
 
-        // Execute equip by ID
-        _kol.On("POST inv_equip.php", "<html><body>You equip an item: bat hat.</body></html>")
-            .On("POST inv_equip.php", "<html><body>Item unequipped.</body></html>");
+        // Execute equip by ID (status reflects equipped hat #2624, then unequipped #0)
+        var wornHat = "3";
+        _kol.On("GET api.php?what=status", (_, _) => FakeKol.Html(
+            $$"""{"name":"Tester","playerid":"1001","level":7,"meat":10000,"adventures":50,"hp":100,"maxhp":100,"mp":40,"maxmp":50,"pwd":"0123456789abcdef","familiar":"0","equipment":{"hat":"{{wornHat}}","weapon":"0"},"effects":{} }"""));
+        _kol.On("POST inv_equip.php", (_, form) =>
+        {
+            if (form.Contains("action=equip") && form.Contains("whichitem=2624"))
+            {
+                wornHat = "2624";
+                return FakeKol.Html("<html><body>You equip an item: bat hat.</body></html>");
+            }
+            if (form.Contains("action=unequip") && form.Contains("type=hat"))
+            {
+                wornHat = "0";
+                return FakeKol.Html("<html><body>Item unequipped.</body></html>");
+            }
+            return FakeKol.Html("");
+        });
         var (eCode, eJson, eErr) = await RunAsync("equip", "--role", "main", "--item", "2624", "--execute");
         Assert.Equal(0, eCode);
         Assert.Equal(string.Empty, eErr);
         Assert.True(eJson.GetProperty("executed").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, eJson.GetProperty("problem").ValueKind);
         Assert.Contains(_kol.Requests, r => r.Method == "POST" && r.Path.Contains("inv_equip.php") && r.Form.Contains("whichitem=2624"));
 
         // Execute unequip
         var (ueCode, ueJson, _) = await RunAsync("equip", "--role", "main", "--unequip", "hat", "--execute");
         Assert.Equal(0, ueCode);
         Assert.True(ueJson.GetProperty("executed").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, ueJson.GetProperty("problem").ValueKind);
         Assert.Contains(_kol.Requests, r => r.Method == "POST" && r.Path.Contains("inv_equip.php") && r.Form.Contains("action=unequip") && r.Form.Contains("type=hat"));
     }
 
@@ -153,12 +170,13 @@ public sealed class CliGearTests : IDisposable
     [Fact]
     public async Task Familiar_list_use_equip_unequip_and_use_item_work_with_preview_and_execute()
     {
-        _kol.On("GET api.php?what=status",
-            """{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"pwd":"0123456789abcdef","familiar":"15","equipment":{},"effects":{}}""");
+        var famEquip = "0";
+        _kol.On("GET api.php?what=status", (_, _) => FakeKol.Html(
+            $$"""{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"pwd":"0123456789abcdef","familiar":"15","equipment":{"familiarequip":"{{famEquip}}"},"effects":{} }"""));
         _kol.On("GET familiar.php", TerrariumHtml);
-        _kol.On("POST familiar.php", "<html><body>You take Lucky with you.</body></html>")
-            .On("POST familiar.php", "<html><body>You equip Sparkles with the amulet coin.</body></html>")
-            .On("POST familiar.php", "<html><body>Item unequipped.</body></html>");
+        _kol.On("POST familiar.php", (_, _) => FakeKol.Html("<html><body>You take Lucky with you.</body></html>"))
+            .On("POST familiar.php", (_, _) => { famEquip = "9824"; return FakeKol.Html("<html><body>You equip Sparkles with the amulet coin.</body></html>"); })
+            .On("POST familiar.php", (_, _) => { famEquip = "0"; return FakeKol.Html("<html><body>Item unequipped.</body></html>"); });
         _kol.On("POST inv_use.php", "<html><body>You use the seal tooth.</body></html>");
 
         // familiar --list
@@ -211,10 +229,11 @@ public sealed class CliGearTests : IDisposable
     public async Task Maximize_preview_is_strictly_read_only_and_execute_applies_ordered_steps()
     {
         // Current: no hat; Inventory: bat hat (#2624, Item Drop: +5, Mox: 75). Character base Mox = 100.
-        _kol.On("GET api.php?what=status",
-            """{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"muscle":"120","rawmuscle":"10000","mysticality":"120","rawmysticality":"10000","moxie":"120","rawmoxie":"10000","pwd":"0123456789abcdef","familiar":"0","equipment":{},"effects":{},"skills":[]}""");
+        var wornHat = "0";
+        _kol.On("GET api.php?what=status", (_, _) => FakeKol.Html(
+            $$"""{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"muscle":"120","rawmuscle":"10000","mysticality":"120","rawmysticality":"10000","moxie":"120","rawmoxie":"10000","pwd":"0123456789abcdef","familiar":"0","equipment":{"hat":"{{wornHat}}"},"effects":{},"skills":[]}"""));
         _kol.On("GET api.php?what=inventory", """{"2624":1}""");
-        _kol.On("POST inv_equip.php", "<html><body>You equip an item: bat hat.</body></html>");
+        _kol.On("POST inv_equip.php", (_, _) => { wornHat = "2624"; return FakeKol.Html("<html><body>You equip an item: bat hat.</body></html>"); });
 
         var (pCode, pJson, pErr) = await RunAsync("maximize", "--role", "main", "--goal", "+item");
         Assert.Equal(0, pCode);
@@ -294,8 +313,9 @@ public sealed class CliGearTests : IDisposable
     public async Task Maximize_execute_outputs_structured_json_and_exit_3_on_mid_sequence_exception_or_empty_body()
     {
         // Step 1: bat hat (#2624, Hat, Item Drop +5, Mox 75); Step 2: chiptune guitar (#4649, Mini-Hipster #136, Item Drop +25).
-        _kol.On("GET api.php?what=status",
-            """{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"muscle":"120","rawmuscle":"10000","mysticality":"120","rawmysticality":"10000","moxie":"120","rawmoxie":"10000","pwd":"0123456789abcdef","familiar":"136","equipment":{},"effects":{},"skills":[]}""");
+        var wornHat = "0";
+        _kol.On("GET api.php?what=status", (_, _) => FakeKol.Html(
+            $$"""{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"muscle":"120","rawmuscle":"10000","mysticality":"120","rawmysticality":"10000","moxie":"120","rawmoxie":"10000","pwd":"0123456789abcdef","familiar":"136","equipment":{"hat":"{{wornHat}}"},"effects":{},"skills":[]}"""));
         _kol.On("GET api.php?what=inventory", """{"2624":1,"4649":1}""");
 
         // Case 1: Empty HTTP-200 body on Step 1 must stop immediately with Unclear and exit 3 (never run Step 2).
@@ -308,7 +328,7 @@ public sealed class CliGearTests : IDisposable
         Assert.Single(uJson.GetProperty("results").EnumerateArray());
 
         // Case 2: Step 1 (Hat -> bat hat) succeeds; Step 2 (Familiar -> chiptune guitar) throws mid-sequence -> structured JSON + exit 3.
-        _kol.On("POST inv_equip.php", "<html><body>You equip an item: bat hat.</body></html>");
+        _kol.On("POST inv_equip.php", (_, _) => { wornHat = "2624"; return FakeKol.Html("<html><body>You equip an item: bat hat.</body></html>"); });
         _kol.On("POST familiar.php", (_, _) => throw new HttpRequestException("simulated network drop"));
 
         var (code, json, _) = await RunAsync("maximize", "--role", "main", "--goal", "+item", "--execute");
@@ -335,5 +355,129 @@ public sealed class CliGearTests : IDisposable
         Assert.NotEqual(0, eCode);
         Assert.Contains("catalog", eErr, StringComparison.OrdinalIgnoreCase);
         Assert.Empty(_kol.Requests);
+    }
+
+    private const string ShrineChoice781Html = """
+        <html><body><b>An Overgrown Shrine (Northwest)</b>
+        <form action="choice.php" method="post">
+          <input type="hidden" name="whichchoice" value="781">
+          <input type="hidden" name="option" value="6">
+          <input class="button" type="submit" value="Step away from the altar">
+        </form></body></html>
+        """;
+
+    [Theory]
+    [InlineData("redirect")]
+    [InlineData("choice-body")]
+    [InlineData("stale-status")]
+    public async Task Equip_fails_and_names_open_choice_781_instead_of_reporting_success(string mode)
+    {
+        _kol.On("GET api.php?what=status",
+            """{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"pwd":"0123456789abcdef","familiar":"0","equipment":{"weapon":"10","acc1":"199"},"effects":{}}""");
+        _kol.On("GET main.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/choice.php"));
+        _kol.On("GET choice.php", ShrineChoice781Html);
+        _kol.On("POST inv_equip.php", (_, _) => mode switch
+        {
+            "redirect" => FakeKol.Redirect("https://www.kingdomofloathing.com/choice.php"),
+            "choice-body" => FakeKol.Html(ShrineChoice781Html),
+            _ => FakeKol.Html("<html><body>You equip an item: half-size scalpel.</body></html>")
+        });
+
+        var (code, json, _) = await RunAsync("equip", "--role", "main", "--item", "half-size scalpel", "--execute");
+        Assert.NotEqual(0, code);
+        Assert.Equal("Weapon", json.GetProperty("slot").GetString());
+        Assert.Equal("Rejected", json.GetProperty("status").GetString());
+        var problem = json.GetProperty("problem").GetString();
+        Assert.NotNull(problem);
+        Assert.Contains("choice adventure is open (781); finish it first", problem, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("redirect")]
+    [InlineData("stale-status")]
+    public async Task Equip_fails_and_names_open_fight_when_fight_is_active(string mode)
+    {
+        _kol.On("GET api.php?what=status",
+            """{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"pwd":"0123456789abcdef","familiar":"0","equipment":{"weapon":"10"},"effects":{}}""");
+        _kol.On("GET main.php", (_, _) => FakeKol.Redirect("https://www.kingdomofloathing.com/fight.php"));
+        _kol.On("POST inv_equip.php", (_, _) => mode == "redirect"
+            ? FakeKol.Redirect("https://www.kingdomofloathing.com/fight.php")
+            : FakeKol.Html("<html><body>Nothing changed.</body></html>"));
+
+        var (code, json, _) = await RunAsync("equip", "--role", "main", "--item", "half-size scalpel", "--execute");
+        Assert.NotEqual(0, code);
+        var problem = json.GetProperty("problem").GetString();
+        Assert.NotNull(problem);
+        Assert.Contains("fight is open; finish it first", problem, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Equip_fails_with_clear_problem_when_slot_still_holds_old_item_and_no_encounter_is_open()
+    {
+        _kol.On("GET api.php?what=status",
+            """{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"pwd":"0123456789abcdef","familiar":"0","equipment":{"weapon":"10"},"effects":{}}""");
+        _kol.On("GET main.php", "<html><body>Welcome to the Kingdom of Loathing.</body></html>");
+        _kol.On("POST inv_equip.php", "<html><body>You equip an item: half-size scalpel.</body></html>");
+
+        var (code, json, _) = await RunAsync("equip", "--role", "main", "--item", "half-size scalpel", "--execute");
+        Assert.NotEqual(0, code);
+        Assert.Equal("Unclear", json.GetProperty("status").GetString());
+        var problem = json.GetProperty("problem").GetString();
+        Assert.NotNull(problem);
+        Assert.Contains("not equipped in Weapon", problem, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("#10", problem);
+    }
+
+    [Fact]
+    public async Task Equip_accessory_without_slot_uses_free_accessory_slots_and_preview_sends_nothing()
+    {
+        // Preview without --execute sends zero requests.
+        var (pCode, pJson, _) = await RunAsync("equip", "--role", "main", "--item", "badass belt");
+        Assert.Equal(0, pCode);
+        Assert.True(pJson.GetProperty("previewOnly").GetBoolean());
+        Assert.Empty(_kol.Requests);
+
+        string acc1 = "0", acc2 = "0", acc3 = "0";
+        _kol.On("GET api.php?what=status", (_, _) => FakeKol.Html(
+            $$"""{"name":"Tester","playerid":"1001","level":13,"meat":5000,"adventures":40,"hp":100,"maxhp":100,"mp":50,"maxmp":50,"pwd":"0123456789abcdef","familiar":"0","equipment":{"acc1":"{{acc1}}","acc2":"{{acc2}}","acc3":"{{acc3}}"},"effects":{} }"""));
+        _kol.On("POST inv_equip.php", (_, form) =>
+        {
+            var q = System.Web.HttpUtility.ParseQueryString(form);
+            var item = q["whichitem"] ?? "0";
+            switch (q["slot"])
+            {
+                case "1": acc1 = item; break;
+                case "2": acc2 = item; break;
+                case "3": acc3 = item; break;
+            }
+            return FakeKol.Html("<html><body>You equip an item.</body></html>");
+        });
+
+        // 1st accessory -> Accessory1
+        var (c1, j1, _) = await RunAsync("equip", "--role", "main", "--item", "badass belt", "--execute");
+        Assert.Equal(0, c1);
+        Assert.Equal("Accessory1", j1.GetProperty("slot").GetString());
+        Assert.Equal("677", acc1);
+
+        // 2nd accessory without --slot -> Accessory2 (does not overwrite Accessory1!)
+        var (c2, j2, _) = await RunAsync("equip", "--role", "main", "--item", "baconstone ring", "--execute");
+        Assert.Equal(0, c2);
+        Assert.Equal("Accessory2", j2.GetProperty("slot").GetString());
+        Assert.Equal("677", acc1);
+        Assert.Equal("718", acc2);
+
+        // 3rd accessory without --slot -> Accessory3
+        var (c3, j3, _) = await RunAsync("equip", "--role", "main", "--item", "batskin belt", "--execute");
+        Assert.Equal(0, c3);
+        Assert.Equal("Accessory3", j3.GetProperty("slot").GetString());
+        Assert.Equal("191", acc3);
+
+        // Explicit --slot acc1 replaces Accessory1
+        var (c4, j4, _) = await RunAsync("equip", "--role", "main", "--item", "shiny ring", "--slot", "acc1", "--execute");
+        Assert.Equal(0, c4);
+        Assert.Equal("Accessory1", j4.GetProperty("slot").GetString());
+        Assert.Equal("199", acc1);
+        Assert.Equal("718", acc2);
+        Assert.Equal("191", acc3);
     }
 }

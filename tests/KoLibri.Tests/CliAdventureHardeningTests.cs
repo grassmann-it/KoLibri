@@ -337,4 +337,133 @@ public sealed class CliAdventureHardeningTests : IDisposable
         Assert.True(text.Length <= 100);
         Assert.Equal("", PageText.Plain(null));
     }
+
+    private static string Fixture(params string[] parts)
+        => File.ReadAllText(Path.Combine([AppContext.BaseDirectory, "Fixtures", .. parts]));
+
+    [Fact]
+    public async Task Shrine_choice_781_with_only_option_6_is_clicked_automatically_and_completes()
+    {
+        var token = await MintTokenAsync();
+        var shrineLeaveOnly = Fixture("choice", "shrine-781-leave-only.html");
+        var adventures = 50;
+        var choiceOpen = false;
+        _kol.On("GET api.php?what=status", (_, _) => FakeKol.Html(string.Create(CultureInfo.InvariantCulture,
+            $$"""{"name":"Tester","playerid":"1001","level":13,"meat":10000,"adventures":{{adventures}},"hp":100,"maxhp":100,"mp":40,"maxmp":50,"full":0,"fullnessmax":15,"drunk":0,"drunkmax":14,"spleen":0,"spleenmax":15,"pwd":"0123456789abcdef","familiar":"0","equipment":{"hat":"3","weapon":"0"},"effects":{} }""")));
+        _kol.On("GET main.php", (_, _) => choiceOpen
+            ? FakeKol.Redirect("https://www.kingdomofloathing.com/choice.php")
+            : FakeKol.Html("<html><body>Welcome to the Kingdom of Loathing.</body></html>"));
+        _kol.On("POST adventure.php", (_, _) =>
+        {
+            choiceOpen = true;
+            return FakeKol.Redirect("https://www.kingdomofloathing.com/choice.php");
+        });
+        _kol.On("GET choice.php", (_, _) => FakeKol.Html(shrineLeaveOnly));
+        _kol.On("POST choice.php", (_, form) =>
+        {
+            Assert.Contains("whichchoice=781", form);
+            Assert.Contains("option=6", form);
+            choiceOpen = false;
+            adventures--;
+            return FakeKol.Redirect("https://www.kingdomofloathing.com/place.php?whichplace=hiddencity");
+        });
+        _kol.On("GET place.php", "<html><body><b>The Hidden City</b></body></html>");
+
+        var (code, json, error) = await Run("run", "--location", "346", "--max-turns", "1", "--execute", "--approval-token", token);
+
+        Assert.True(code == 0, error + json);
+        Assert.Equal("Complete", json.GetProperty("stopReason").GetString());
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("needsDecision").ValueKind);
+        var auto = Assert.Single(json.GetProperty("autoChoices").EnumerateArray());
+        Assert.Equal("781", auto.GetProperty("choiceId").GetString());
+        Assert.Equal(6, auto.GetProperty("option").GetInt32());
+        Assert.Equal("BuiltIn", auto.GetProperty("source").GetString());
+    }
+
+    [Fact]
+    public async Task Shrine_choice_781_with_choice_action_2_auto_clicks_follow_up_option_6_and_completes()
+    {
+        var token = await MintTokenAsync();
+        const string shrineWithSphere = """
+            <html><body><b>An Overgrown Shrine (Northwest)</b>
+            <form name="choiceform2" action="choice.php" method="post">
+              <input type="hidden" name="whichchoice" value="781">
+              <input type="hidden" name="option" value="2">
+              <input class="button" type="submit" value="Place the moss-covered stone sphere in the depression">
+            </form>
+            <form name="choiceform6" action="choice.php" method="post">
+              <input type="hidden" name="whichchoice" value="781">
+              <input type="hidden" name="option" value="6">
+              <input class="button" type="submit" value="Step away from the altar">
+            </form></body></html>
+            """;
+        var shrineLeaveOnly = Fixture("choice", "shrine-781-leave-only.html");
+        var adventures = 50;
+        var stage = 0; // 0 = none, 1 = choice 781 with 2 & 6, 2 = choice 781 with only 6
+        _kol.On("GET api.php?what=status", (_, _) => FakeKol.Html(string.Create(CultureInfo.InvariantCulture,
+            $$"""{"name":"Tester","playerid":"1001","level":13,"meat":10000,"adventures":{{adventures}},"hp":100,"maxhp":100,"mp":40,"maxmp":50,"full":0,"fullnessmax":15,"drunk":0,"drunkmax":14,"spleen":0,"spleenmax":15,"pwd":"0123456789abcdef","familiar":"0","equipment":{"hat":"3","weapon":"0"},"effects":{} }""")));
+        _kol.On("GET main.php", (_, _) => stage > 0
+            ? FakeKol.Redirect("https://www.kingdomofloathing.com/choice.php")
+            : FakeKol.Html("<html><body>Welcome.</body></html>"));
+        _kol.On("POST adventure.php", (_, _) =>
+        {
+            stage = 1;
+            return FakeKol.Redirect("https://www.kingdomofloathing.com/choice.php");
+        });
+        _kol.On("GET choice.php", (_, _) => FakeKol.Html(stage == 1 ? shrineWithSphere : shrineLeaveOnly));
+        _kol.On("POST choice.php", (_, form) =>
+        {
+            if (form.Contains("option=2"))
+            {
+                stage = 2;
+                adventures--;
+                return FakeKol.Html(shrineLeaveOnly);
+            }
+            Assert.Contains("option=6", form);
+            stage = 0;
+            return FakeKol.Redirect("https://www.kingdomofloathing.com/place.php?whichplace=hiddencity");
+        });
+        _kol.On("GET place.php", "<html><body><b>The Hidden City</b></body></html>");
+
+        var (code, json, error) = await Run("run", "--location", "346", "--max-turns", "1",
+            "--choice-action", "781:2", "--execute", "--approval-token", token);
+
+        Assert.True(code == 0, error + json);
+        Assert.Equal("Complete", json.GetProperty("stopReason").GetString());
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("needsDecision").ValueKind);
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("openChoice").ValueKind);
+        var autos = json.GetProperty("autoChoices").EnumerateArray().ToArray();
+        Assert.Equal(2, autos.Length);
+        Assert.Equal(2, autos[0].GetProperty("option").GetInt32());
+        Assert.Equal("Configured", autos[0].GetProperty("source").GetString());
+        Assert.Equal(6, autos[1].GetProperty("option").GetInt32());
+        Assert.Equal("BuiltIn", autos[1].GetProperty("source").GetString());
+    }
+
+    [Fact]
+    public async Task Multi_option_shrine_781_without_choice_action_still_stops_with_needs_decision()
+    {
+        var token = await MintTokenAsync();
+        const string shrineWithSphere = """
+            <html><body><b>An Overgrown Shrine (Northwest)</b>
+            <form name="choiceform2" action="choice.php" method="post">
+              <input type="hidden" name="whichchoice" value="781">
+              <input type="hidden" name="option" value="2">
+              <input class="button" type="submit" value="Place the moss-covered stone sphere in the depression">
+            </form>
+            <form name="choiceform6" action="choice.php" method="post">
+              <input type="hidden" name="whichchoice" value="781">
+              <input type="hidden" name="option" value="6">
+              <input class="button" type="submit" value="Step away from the altar">
+            </form></body></html>
+            """;
+        _ = new Script(_kol, "C", shrineWithSphere);
+
+        var (code, json, _) = await Run("run", "--location", "346", "--max-turns", "1", "--execute", "--approval-token", token);
+
+        Assert.Equal(4, code);
+        Assert.Equal("NeedsDecision", json.GetProperty("stopReason").GetString());
+        Assert.Equal("781", json.GetProperty("needsDecision").GetProperty("choiceId").GetString());
+        Assert.Empty(json.GetProperty("autoChoices").EnumerateArray());
+    }
 }

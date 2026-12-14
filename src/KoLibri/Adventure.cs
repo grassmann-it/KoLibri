@@ -166,8 +166,12 @@ namespace KoLibri
             {
                 start = last = await _session.StatusAsync(cancellationToken).ConfigureAwait(false);
                 // One inventory read per run: the starting stock; loot of the run is added from the encounters.
-                if (request.StopWhen.Any(c => c.Kind == StopConditionKind.ItemCountAtLeast))
+                if (request.StopWhen.Any(c => c.Kind is StopConditionKind.ItemCountAtLeast or StopConditionKind.ItemStalled))
                     baseline = await _session.Inventory.GetAsync(true, cancellationToken).ConfigureAwait(false);
+                var stallTrackers = request.StopWhen
+                    .Where(c => c.Kind == StopConditionKind.ItemStalled && c.Id is > 0 && c.Value >= 1)
+                    .Select(c => new ItemStallTracker(c.Id!.Value, c.Value, baseline?.Count(new ItemRef(c.Id!.Value)) ?? 0))
+                    .ToArray();
                 // An encounter left open (browser click, earlier stop) is finished before a new turn starts.
                 var pending = await GetOpenEncounterAsync(cancellationToken).ConfigureAwait(false);
                 var turnsStarted = 0;
@@ -175,6 +179,8 @@ namespace KoLibri
                 {
                     Encounter encounter;
                     var chainStart = encounters.Count;
+                    var itemsBeforeTurn = items.Count;
+                    var startedThisPass = pending is null;
                     if (pending is not null)
                     {
                         encounter = pending;
@@ -307,6 +313,16 @@ namespace KoLibri
                                 encounters.Add(reward);
                                 break;
                             }
+                            if (encounter is ChoiceEncounter chainedChoice)
+                            {
+                                var (chainItems, chainMeat) = Loot(chainedChoice.Page.Html);
+                                if (chainItems.Length > 0)
+                                {
+                                    items.AddRange(chainItems);
+                                    _session.RaiseItems(chainItems, ItemSource.Choice);
+                                }
+                                meat += chainMeat;
+                            }
                             continue;
                         }
                         if (encounter is NonCombatEncounter nonCombat)
@@ -327,6 +343,18 @@ namespace KoLibri
                     last = await _session.StatusAsync(cancellationToken).ConfigureAwait(false);
                     if (TurnStop(request.StopWhen, encounters, chainStart) is { } seen)
                         return Finish(RunStopReason.Condition, seen);
+                    if (stallTrackers.Length > 0)
+                    {
+                        var turnDelta = startedThisPass ? Math.Max(0, previous.Adventures - last.Adventures) : 0;
+                        foreach (var tracker in stallTrackers)
+                        {
+                            var gained = 0;
+                            for (var i = itemsBeforeTurn; i < items.Count; i++)
+                                if (items[i].Item.Id == tracker.ItemId) gained += items[i].Quantity;
+                            if (tracker.RecordTurn(gained, turnDelta))
+                                return Finish(RunStopReason.Condition, FormatItemStalledDetail(tracker.ItemId, tracker.Count, tracker.StalledTurns, tracker.Limit, _session.Client.Data));
+                        }
+                    }
                     if (turnsStarted > 0 && last.Adventures == previous.Adventures && encounters.Count > 0
                         && encounters[^1] is not ChoiceEncounter && !IsFreeEncounter(encounters[^1])
                         && !HasTurtleChoice(encounters, chainStart))
@@ -677,7 +705,7 @@ namespace KoLibri
             };
             var page = await _session.SendAsync(HttpMethod.Post, _session.BuildUri("choice.php", null), form.ToArray(), RequestLane.Action, cancellationToken)
                 .ConfigureAwait(false);
-            Encounter next = IsMainPage(page)
+            Encounter next = IsMainPage(page) || IsZoneReturnPage(page)
                 ? await GetOpenEncounterAsync(cancellationToken).ConfigureAwait(false) ?? new NonCombatEncounter(page, null, state.Title, Array.Empty<InventoryItem>(), 0)
                 : ToEncounter(page, null);
             if (next is ChoiceEncounter again && again.ChoiceId == choiceId
@@ -822,6 +850,9 @@ namespace KoLibri
                || html.Contains("id=\"tack\"", StringComparison.OrdinalIgnoreCase);
 
         private static bool IsMainPage(Page page) => page.Url.AbsolutePath.EndsWith("main.php", StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsZoneReturnPage(Page page)
+            => page.Kind == PageKind.Normal && page.Url.AbsolutePath.EndsWith("place.php", StringComparison.OrdinalIgnoreCase);
 
         private static bool IsInterstitial(string html)
             => html.Contains("Daily Reminders", StringComparison.OrdinalIgnoreCase) || html.Contains("New Events", StringComparison.OrdinalIgnoreCase);
@@ -1013,6 +1044,34 @@ namespace KoLibri
             return null;
         }
 
+        internal static string FormatItemStalledDetail(int itemId, int count, int stalledTurns, int limit, GameData data)
+        {
+            var name = data.Item(new ItemRef(itemId))?.Name;
+            var label = string.IsNullOrWhiteSpace(name) ? $"item {itemId}" : $"item {itemId} ({name})";
+            return $"Item stalled: {label} stayed at {count} for {stalledTurns} turns (limit {limit}).";
+        }
+
+        private sealed class ItemStallTracker(int itemId, int limit, int initialCount)
+        {
+            public int ItemId { get; } = itemId;
+            public int Limit { get; } = limit;
+            public int Count { get; private set; } = initialCount;
+            public int StalledTurns { get; private set; }
+
+            public bool RecordTurn(int gained, int turnsSpent)
+            {
+                if (gained > 0)
+                {
+                    Count += gained;
+                    StalledTurns = 0;
+                    return false;
+                }
+                if (turnsSpent > 0)
+                    StalledTurns += turnsSpent;
+                return StalledTurns >= Limit;
+            }
+        }
+
         /// <summary>The monster of an open or an already finished fight; null for other encounters.</summary>
         private static string? MonsterOf(Encounter encounter) => encounter switch
         {
@@ -1139,7 +1198,7 @@ namespace KoLibri
         public int MaxRecoveryAdventures { get; init; }
     }
 
-    public enum StopConditionKind { HpBelowPercent, MpBelowPercent, AdventuresAtMost, ItemCountAtLeast, EffectMissing, MeatAtMost, MonsterSeen, EncounterTitle, TurtleEncounter }
+    public enum StopConditionKind { HpBelowPercent, MpBelowPercent, AdventuresAtMost, ItemCountAtLeast, EffectMissing, MeatAtMost, MonsterSeen, EncounterTitle, TurtleEncounter, ItemStalled }
 
     public sealed record StopCondition(StopConditionKind Kind, int Value, int? Id = null)
     {
@@ -1150,6 +1209,12 @@ namespace KoLibri
         public static StopCondition MpBelowPercent(int percent) => new(StopConditionKind.MpBelowPercent, percent);
         public static StopCondition AdventuresAtMost(int adventures) => new(StopConditionKind.AdventuresAtMost, adventures);
         public static StopCondition ItemCountAtLeast(ItemRef item, int count) => new(StopConditionKind.ItemCountAtLeast, count, item.Id);
+        /// <summary>Stoppt, wenn die Anzahl von <paramref name="item"/> über <paramref name="turnsWithoutGain"/> gespielte Züge nicht gestiegen ist.</summary>
+        public static StopCondition ItemStalled(ItemRef item, int turnsWithoutGain)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(turnsWithoutGain, 1);
+            return new(StopConditionKind.ItemStalled, turnsWithoutGain, item.Id);
+        }
         public static StopCondition EffectMissing(int effectId) => new(StopConditionKind.EffectMissing, 0, effectId);
         /// <summary>Stoppt nach dem Zug, in dem ein Kampf gegen dieses Monster (Name, ohne Groß-/Kleinschreibung) vorkam.</summary>
         public static StopCondition MonsterSeen(string name)

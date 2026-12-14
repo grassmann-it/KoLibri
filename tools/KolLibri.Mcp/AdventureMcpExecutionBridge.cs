@@ -64,6 +64,7 @@ public sealed class AdventureMcpExecutionBridge : IDisposable
         var stopReason = result.GatewayLimitReached ? "StepLimitReached" : result.StopReason switch
         {
             RunStopReason.TurnsDone => "Complete",
+            RunStopReason.Condition when result.Detail?.StartsWith("Item stalled", StringComparison.Ordinal) == true => "ItemStalled",
             RunStopReason.Condition => "ConditionsSatisfied",
             RunStopReason.NeedsChoice => "NeedsDecision",
             RunStopReason.NeedsCombat when strategy.HadNoAction => "GatewayStopped",

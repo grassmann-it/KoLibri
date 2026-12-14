@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `StopCondition.ItemStalled(item, turnsWithoutGain)` (`StopConditionKind.ItemStalled`): stops an adventure run when the
+  item count does not increase for N played turns (`stopReason: ItemStalled`, exit 0, detail with item, count and turns).
+  Available in the CLI via `--stop-when-item-stalls ITEM:N` or `--stop-item ITEM:TARGET --stall-turns N` (also in
+  `--conditions-file` and MCP `kol_adventure_run_execute` `conditions` with `kind: "ItemStalled"`).
+- `adventure run` (`ChoiceDefaults.Resolver`) now automatically clicks single-option leave choices (such as Hidden City
+  shrines 781/783/785/787 showing only option 6 "Step away from the altar" after inserting a stone sphere, or other
+  single-option "Leave"/"Walk away" choices without costs), records them in `autoChoices`, and accepts `place.php` as a
+  clean choice exit. Multi-option choices are unchanged.
+- `equip` (`Character.EquipAsync` / `UnequipAsync`) now verifies against the fresh equipment status that the item is actually
+  in the target slot instead of reporting success on an unchanged loadout. When a choice adventure or fight is open (redirect,
+  choice/fight response body, or open encounter after an unchanged slot), it fails with exit 3 and a clear `problem` naming
+  the open choice ID (e.g. `A choice adventure is open (781); finish it first.`) or fight. Equipping an accessory without
+  `--slot` picks the first free accessory slot (`Accessory1`–`Accessory3`) instead of overwriting `Accessory1`.
+
 Quest-CLI hardening after the first live story run (2026-12-12). CLI only; the public library API is unchanged (the library
 gained internal hooks the CLI uses: a redirect check for single requests, reading a page as an encounter, and the start index of a run's own adventure).
 
