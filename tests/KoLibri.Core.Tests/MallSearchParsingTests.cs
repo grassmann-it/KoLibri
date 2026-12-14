@@ -205,7 +205,65 @@ public sealed class MallSearchParsingTests
     {
         var handler = new CapturingHandler(SearchPage);
         var client = new KoLMallReadClient(new HttpClient(handler));
-        await Assert.ThrowsAsync<MallSearchParseException>(() => client.SearchAsync("10881"));
+        var ex = await Assert.ThrowsAsync<MallSearchUnknownItemNameException>(() => client.SearchAsync("10881"));
+        Assert.IsAssignableFrom<MallSearchParseException>(ex);
+        Assert.Equal("10881", ex.ItemId);
         Assert.Empty(handler.Bodies);
+    }
+
+    private sealed class RoutingHandler(Func<HttpRequestMessage, string, HttpResponseMessage> handle) : HttpMessageHandler
+    {
+        public List<(HttpMethod Method, string Path, string Body)> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(ct);
+            Requests.Add((request.Method, request.RequestUri?.AbsolutePath ?? "", body));
+            return handle(request, body);
+        }
+    }
+
+    [Fact]
+    public async Task A_search_by_unknown_item_id_uses_already_loaded_own_shop_name_as_fallback()
+    {
+        const string ownShopHtml = """
+            <table>
+              <tr class="deets"><td><input type="text" name="price[12455]" value="100000"></td>
+              <td><b>brand new gizmo</b></td><td>2</td>
+              <td><span class="tohide">100,000</span><input type="text" class="hideit price" value="100000"></td>
+              <td><input name="limit[12455]" value="0"></td></tr>
+              <tr class="deets"><td><input type="text" name="price[12456]" value="50000"></td>
+              <td><b></b></td><td>1</td>
+              <td><span class="tohide">50,000</span><input type="text" class="hideit price" value="50000"></td>
+              <td><input name="limit[12456]" value="0"></td></tr>
+            </table>
+            """;
+        var gizmoPage = Header("12455", "brand new gizmo") + Row("56226", "12455", "3", "<td class=\"small\"></td>", 40_000) + "</table>";
+        var handler = new RoutingHandler((req, _) => new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(req.Method == HttpMethod.Get ? ownShopHtml : gizmoPage)
+        });
+        var client = new KoLMallReadClient(new HttpClient(handler), policy: new MallReadPolicy { MinimumRequestInterval = TimeSpan.Zero });
+
+        // Before own shop is loaded, unknown item 12455 still throws.
+        await Assert.ThrowsAsync<MallSearchUnknownItemNameException>(() => client.SearchAsync("12455"));
+        Assert.Empty(handler.Requests);
+
+        // Once own shop is loaded, 12455 resolves from its own-shop display name...
+        var shop = await client.FetchOwnShopAsync();
+        Assert.Equal("brand new gizmo", shop.Single(x => x.ItemId == "12455").DisplayName);
+        Assert.Null(shop.Single(x => x.ItemId == "12456").DisplayName);
+
+        var snapshot = await client.SearchAsync("12455");
+        var offer = Assert.Single(snapshot.Listings);
+        Assert.Equal("12455", offer.ItemId);
+        Assert.Equal(40_000, offer.Price);
+        var postBody = Uri.UnescapeDataString(handler.Requests.Last().Body.Replace('+', ' '));
+        Assert.Contains("pudnuggler=\"brand new gizmo\"", postBody);
+
+        // ...while 12456 (empty display name in own shop) still throws without posting to mall.php.
+        var postsBefore = handler.Requests.Count(r => r.Method == HttpMethod.Post);
+        await Assert.ThrowsAsync<MallSearchUnknownItemNameException>(() => client.SearchAsync("12456"));
+        Assert.Equal(postsBefore, handler.Requests.Count(r => r.Method == HttpMethod.Post));
     }
 }

@@ -211,7 +211,8 @@ internal static partial class KolibriCli
                 settings = report.Settings,
                 universeCount = report.UniverseCount,
                 items = report.Items,
-                hits = report.Hits
+                hits = report.Hits,
+                skipped = report.Skipped
             });
             return 0;
         }
@@ -234,6 +235,7 @@ internal static partial class KolibriCli
                     universeCount = report.UniverseCount,
                     items = report.Items,
                     hits = report.Hits,
+                    skipped = report.Skipped,
                     previews = Array.Empty<object>()
                 });
                 return 0;
@@ -253,6 +255,7 @@ internal static partial class KolibriCli
                 universeCount = report.UniverseCount,
                 items = report.Items,
                 hits = report.Hits,
+                skipped = report.Skipped,
                 purchases = Array.Empty<object>(),
                 executions = Array.Empty<object>(),
                 unitsBought = 0,
@@ -313,6 +316,7 @@ internal static partial class KolibriCli
                 universeCount = report.UniverseCount,
                 items = report.Items,
                 hits = report.Hits,
+                skipped = report.Skipped,
                 previews
             });
             return 0;
@@ -425,6 +429,7 @@ internal static partial class KolibriCli
             universeCount = report.UniverseCount,
             items = report.Items,
             hits = report.Hits,
+            skipped = report.Skipped,
             purchases,
             executions,
             unitsBought,

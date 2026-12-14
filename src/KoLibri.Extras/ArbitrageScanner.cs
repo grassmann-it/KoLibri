@@ -330,6 +330,8 @@ public sealed record ArbitrageScanItemResult
     internal IReadOnlyList<MallOffer>? MallOffersSnapshot { get; init; }
 }
 
+public sealed record ArbitrageScanSkippedItem(int ItemId, string Reason);
+
 public sealed record ArbitrageScanReport(
     long StartMeat,
     long DayStartMeat,
@@ -337,7 +339,10 @@ public sealed record ArbitrageScanReport(
     ArbitrageScanOptions Settings,
     int UniverseCount,
     IReadOnlyList<ArbitrageScanItemResult> Items,
-    IReadOnlyList<ArbitrageScanItemResult> Hits);
+    IReadOnlyList<ArbitrageScanItemResult> Hits)
+{
+    public IReadOnlyList<ArbitrageScanSkippedItem> Skipped { get; init; } = Array.Empty<ArbitrageScanSkippedItem>();
+}
 
 /// <summary>
 /// Scans a universe of items (own shop + optional watchlist) against live Mall offers and the trailing 30-day
@@ -392,7 +397,10 @@ public static class ArbitrageScanner
         foreach (var listing in ownShopListings)
         {
             if (listing.Item.Id > 0 && seen.Add(listing.Item.Id))
-                entries.Add(new ArbitrageScanUniverseEntry(listing.Item.Id, string.IsNullOrWhiteSpace(listing.Name) ? null : listing.Name));
+            {
+                var name = IsUsableItemName(listing.Name, listing.Item.Id) ? listing.Name.Trim() : null;
+                entries.Add(new ArbitrageScanUniverseEntry(listing.Item.Id, name));
+            }
         }
         foreach (var itemId in watchlistItemIds)
         {
@@ -438,16 +446,30 @@ public static class ArbitrageScanner
 
         var nowUtc = (clock ?? TimeProvider.System).GetUtcNow();
         var inputs = new List<ArbitrageScanItemInput>(universe.Count);
+        var skipped = new List<ArbitrageScanSkippedItem>();
         foreach (var entry in universe)
         {
-            var offers = await session.Mall.GetOffersAsync(entry.ItemId, refresh, cancellationToken).ConfigureAwait(false);
+            if (IsUsableItemName(entry.Name, entry.ItemId))
+                session.Mall.RememberFallbackItemName(entry.ItemId, entry.Name);
+
+            MallOffers offers;
+            try
+            {
+                offers = await session.Mall.GetOffersAsync(entry.ItemId, refresh, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (Mall.IsUnknownItemNameError(exception))
+            {
+                skipped.Add(new ArbitrageScanSkippedItem(entry.ItemId, "name unknown"));
+                continue;
+            }
+
             var hasCompetitor = offers.Listings.Any(l => IsCompetitorListing(l, ownStoreIds, ownStoreNames));
             PriceHistory? history = null;
             if (hasCompetitor)
                 history = await session.Mall.GetPriceHistoryAsync(entry.ItemId, cancellationToken).ConfigureAwait(false);
 
-            var name = !string.IsNullOrWhiteSpace(entry.Name)
-                ? entry.Name
+            var name = IsUsableItemName(entry.Name, entry.ItemId)
+                ? entry.Name!.Trim()
                 : !string.IsNullOrWhiteSpace(offers.Name)
                     ? offers.Name
                     : entry.ItemId.ToString(CultureInfo.InvariantCulture);
@@ -455,7 +477,18 @@ public static class ArbitrageScanner
             inputs.Add(new ArbitrageScanItemInput(entry.ItemId, name, offers, history));
         }
 
-        return Evaluate(inputs, startMeat, dayStartMeat, spentToday, ownStoreIds, ownStoreNames, options, nowUtc);
+        var report = Evaluate(inputs, startMeat, dayStartMeat, spentToday, ownStoreIds, ownStoreNames, options, nowUtc);
+        return report with
+        {
+            UniverseCount = universe.Count,
+            Skipped = skipped
+        };
+    }
+
+    private static bool IsUsableItemName(string? name, int itemId)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        return !string.Equals(name.Trim(), itemId.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal);
     }
 
     /// <summary>Pure deterministic evaluation of scanned Mall offers and Pricegun histories (no I/O).</summary>
